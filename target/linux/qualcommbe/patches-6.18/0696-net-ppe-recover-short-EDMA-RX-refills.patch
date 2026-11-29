@@ -1,0 +1,484 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Sun, 29 Nov 2026 21:47:05 +0800
+Subject: [PATCH] net: ethernet: qualcomm: ppe: recover short EDMA RX refills
+
+Account for buffers that could not be posted after a receive batch.
+Repay the deficit in bounded batches from the RX descriptor ring's
+NAPI. A delayed retry can schedule the same NAPI even when no receive
+interrupt can arrive. Tear down the retry after masking interrupts
+and before draining NAPI so it cannot outlive the ring.
+
+Require a complete initial fill, using sleepable allocations during
+setup and unwinding through the existing ring cleanup on failure.
+Report pending and recovered buffers in the existing RX diagnostics.
+
+The QSDK13, QSDK14 and R50 EDMA drivers informed the refill accounting.
+Keep the retry and DMA ownership within the local EDMA/NAPI lifecycle.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c
+@@ -612,7 +612,7 @@
+ 
+ 	/* Allocate RxDesc ring descriptors */
+ 	for (ring_idx = 0; ring_idx < rx->num_rings; ring_idx++) {
+-		u32 index, queue_id = EDMA_RX_QUEUE_START;
++		u32 queue_id = EDMA_RX_QUEUE_START;
+ 		struct edma_rxdesc_ring *rxdesc_ring = NULL;
+ 		u32 ret;
+ 
+@@ -630,14 +630,7 @@
+ 			goto rxdesc_mem_alloc_fail;
+ 		}
+ 
+-		/* Create a mapping between RX Desc ring and Rx fill ring.
+-		 * Number of fill rings are lesser than the descriptor rings
+-		 * Share the fill rings across descriptor rings.
+-		 */
+-		index = rxfill->ring_start +
+-				(ring_idx % rxfill->num_rings);
+-		rxdesc_ring->rxfill = &edma_ctx->rxfill_rings[index
+-						- rxfill->ring_start];
++		rxdesc_ring->rxfill = &edma_ctx->rxfill_rings[ring_idx];
+ 
+ 		ret = edma_cfg_rx_desc_ring_dma_alloc(rxdesc_ring);
+ 		if (ret) {
+@@ -662,11 +655,12 @@
+ 	return -ENOMEM;
+ }
+ 
+-static void edma_cfg_rx_fill_ring_configure(struct edma_rxfill_ring *rxfill_ring)
++static int edma_cfg_rx_fill_ring_configure(struct edma_rxfill_ring *rxfill_ring)
+ {
+ 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
+ 	struct regmap *regmap = ppe_dev->regmap;
+ 	u32 ring_sz, reg;
++	int posted;
+ 
+ 	reg = EDMA_BASE_OFFSET + EDMA_REG_RXFILL_BA(rxfill_ring->ring_id);
+ 	regmap_write(regmap, reg, (u32)(rxfill_ring->dma & EDMA_RING_DMA_MASK));
+@@ -675,7 +669,15 @@
+ 	reg = EDMA_BASE_OFFSET + EDMA_REG_RXFILL_RING_SIZE(rxfill_ring->ring_id);
+ 	regmap_write(regmap, reg, ring_sz);
+ 
+-	edma_rx_alloc_buffer(rxfill_ring, rxfill_ring->count - 1);
++	posted = edma_rx_alloc_buffer(rxfill_ring, rxfill_ring->count - 1,
++				      GFP_KERNEL);
++	if (posted != rxfill_ring->count - 1) {
++		dev_err(ppe_dev->dev, "RX fill ring %u posted %d of %u buffers\n",
++			rxfill_ring->ring_id, posted, rxfill_ring->count - 1);
++		return -ENOMEM;
++	}
++
++	return 0;
+ }
+ 
+ static void edma_cfg_rx_desc_ring_flow_control(u32 threshold_xoff, u32 threshold_xon)
+@@ -745,6 +747,10 @@
+ 	struct edma_ring_info *rx = hw_info->rx;
+ 	int ret;
+ 
++	/* Each RX fill ring has a single NAPI producer. */
++	if (rx->num_rings != rxfill->num_rings)
++		return -EINVAL;
++
+ 	edma_ctx->rxfill_rings = kzalloc((sizeof(*edma_ctx->rxfill_rings) *
+ 					 rxfill->num_rings),
+ 					 GFP_KERNEL);
+@@ -825,9 +831,13 @@
+ 	struct edma_ring_info *rxfill = hw_info->rxfill;
+ 	struct edma_ring_info *rx = hw_info->rx;
+ 	u32 i;
++	int ret;
+ 
+-	for (i = 0; i < rxfill->num_rings; i++)
+-		edma_cfg_rx_fill_ring_configure(&edma_ctx->rxfill_rings[i]);
++	for (i = 0; i < rxfill->num_rings; i++) {
++		ret = edma_cfg_rx_fill_ring_configure(&edma_ctx->rxfill_rings[i]);
++		if (ret)
++			return ret;
++	}
+ 
+ 	for (i = 0; i < rx->num_rings; i++)
+ 		edma_cfg_rx_desc_ring_configure(&edma_ctx->rx_rings[i]);
+@@ -908,6 +918,7 @@
+ 		if (!rxdesc_ring->napi_enabled)
+ 			continue;
+ 
++		cancel_delayed_work_sync(&rxdesc_ring->refill_work);
+ 		napi_disable(&rxdesc_ring->napi);
+ 		rxdesc_ring->napi_enabled = false;
+ 	}
+@@ -948,6 +959,7 @@
+ 	struct edma_ring_info *rx = hw_info->rx;
+ 	u32 i;
+ 
++	edma_cfg_rx_napi_disable();
+ 	for (i = 0; i < rx->num_rings; i++) {
+ 		struct edma_rxdesc_ring *rxdesc_ring;
+ 
+@@ -956,10 +968,6 @@
+ 		if (!rxdesc_ring->napi_added)
+ 			continue;
+ 
+-		if (rxdesc_ring->napi_enabled) {
+-			napi_disable(&rxdesc_ring->napi);
+-			rxdesc_ring->napi_enabled = false;
+-		}
+ 		netif_napi_del(&rxdesc_ring->napi);
+ 		rxdesc_ring->napi_added = false;
+ 	}
+@@ -993,6 +1001,7 @@
+ 	for (i = 0; i < rx->num_rings; i++) {
+ 		struct edma_rxdesc_ring *rxdesc_ring = &edma_ctx->rx_rings[i];
+ 
++		INIT_DELAYED_WORK(&rxdesc_ring->refill_work, edma_rx_refill_work);
+ 		netif_napi_add_weight(edma_ctx->dummy_dev, &rxdesc_ring->napi,
+ 				      edma_rx_napi_poll, napi_budget);
+ 		rxdesc_ring->napi_added = true;
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_debugfs.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_debugfs.c
+@@ -89,6 +89,7 @@
+ 			rxdesc_stats[i].src_port_inval = stats->src_port_inval;
+ 			rxdesc_stats[i].src_port_inval_type = stats->src_port_inval_type;
+ 			rxdesc_stats[i].src_port_inval_netdev = stats->src_port_inval_netdev;
++			rxdesc_stats[i].refill_recovered = stats->refill_recovered;
+ 		} while (u64_stats_fetch_retry(&stats->syncp, start));
+ 	}
+ 
+@@ -104,6 +105,11 @@
+ 		seq_printf(m, "\t\t rxdesc[%d]:src_port_inval_netdev = %llu\n",
+ 			   i + rx->ring_start,
+ 			   rxdesc_stats[i].src_port_inval_netdev);
++		seq_printf(m, "\t\t rxdesc[%d]:refill_pending = %u\n",
++			   i + rx->ring_start,
++			   READ_ONCE(edma_ctx->rx_rings[i].refill_pending));
++		seq_printf(m, "\t\t rxdesc[%d]:refill_recovered = %llu\n",
++			   i + rx->ring_start, rxdesc_stats[i].refill_recovered);
+ 		seq_puts(m, "\n");
+ 	}
+ 
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
+@@ -10,6 +10,7 @@
+ #include <linux/etherdevice.h>
+ #include <linux/irqreturn.h>
+ #include <linux/ipv6.h>
++#include <linux/jiffies.h>
+ #include <linux/kernel.h>
+ #include <linux/netdevice.h>
+ #include <linux/platform_device.h>
+@@ -23,6 +24,8 @@
+ #include "ppe_regs.h"
+ #include "ppe_vp.h"
+ 
++#define EDMA_RX_REFILL_RETRY_MS	20
++
+ /* Both the single- and multi-buffer receive paths deliver virtual-port
+  * frames; forward-declared as the multi-buffer path precedes the body.
+  */
+@@ -30,21 +33,30 @@
+ 			       struct sk_buff *skb);
+ 
+ 
+-static struct sk_buff *edma_rx_alloc_skb(unsigned int len)
++static struct sk_buff *edma_rx_alloc_skb(unsigned int len, gfp_t gfp)
+ {
+ 	struct sk_buff *skb;
+ 
+ 	if (!edma_ctx->rx_slab)
+-		return dev_alloc_skb(len);
++		return __dev_alloc_skb(len, gfp);
+ 
+-	skb = __alloc_skb(len + NET_SKB_PAD, GFP_ATOMIC,
++	skb = __alloc_skb(len + NET_SKB_PAD, gfp,
+ 			  SKB_ALLOC_RX, NUMA_NO_NODE);
+ 	if (skb)
+ 		skb_reserve(skb, NET_SKB_PAD);
+ 	return skb;
+ }
+ 
+-static int edma_rx_alloc_buffer_list(struct edma_rxfill_ring *rxfill_ring, int alloc_count)
++/**
++ * edma_rx_alloc_buffer - Post buffers to an RX fill ring.
++ * @rxfill_ring: Target fill ring
++ * @alloc_count: Number of buffers requested
++ * @gfp: Allocation flags for the calling context
++ *
++ * Return: Number of buffers posted.
++ */
++int edma_rx_alloc_buffer(struct edma_rxfill_ring *rxfill_ring, int alloc_count,
++			 gfp_t gfp)
+ {
+ 	struct edma_rxfill_stats *rxfill_stats = &rxfill_ring->rxfill_stats;
+ 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
+@@ -54,13 +66,12 @@
+ 	struct edma_rxfill_desc *rxfill_desc;
+ 	u32 buf_len = rxfill_ring->buf_len;
+ 	struct device *dev = ppe_dev->dev;
+-	u16 prod_idx, start_idx;
++	u16 prod_idx;
+ 	u16 num_alloc = 0;
+ 	u32 dma_map_size;
+ 	u32 reg;
+ 
+ 	prod_idx = rxfill_ring->prod_idx;
+-	start_idx = prod_idx;
+ 	dma_map_size = rx_alloc_size - EDMA_RX_SKB_HEADROOM - NET_IP_ALIGN;
+ 
+ 	while (likely(alloc_count--)) {
+@@ -70,7 +81,7 @@
+ 
+ 		rxfill_desc = EDMA_RXFILL_DESC(rxfill_ring, prod_idx);
+ 
+-		skb = edma_rx_alloc_skb(rx_alloc_size);
++		skb = edma_rx_alloc_skb(rx_alloc_size, gfp);
+ 		if (unlikely(!skb)) {
+ 			u64_stats_update_begin(&rxfill_stats->syncp);
+ 			++rxfill_stats->alloc_failed;
+@@ -89,7 +100,7 @@
+ 				break;
+ 			}
+ 		} else {
+-			pg = alloc_page(GFP_ATOMIC);
++			pg = alloc_page(gfp);
+ 			if (unlikely(!pg)) {
+ 				u64_stats_update_begin(&rxfill_stats->syncp);
+ 				++rxfill_stats->page_alloc_failed;
+@@ -148,20 +159,6 @@
+ 				 DMA_FROM_DEVICE);
+ }
+ 
+-/**
+- * edma_rx_alloc_buffer - EDMA Rx alloc buffer.
+- * @rxfill_ring: EDMA Rxfill ring
+- * @alloc_count: Number of rings to alloc
+- *
+- * Alloc Rx buffers for RxFill ring.
+- *
+- * Return the number of rings allocated.
+- */
+-int edma_rx_alloc_buffer(struct edma_rxfill_ring *rxfill_ring, int alloc_count)
+-{
+-	return edma_rx_alloc_buffer_list(rxfill_ring, alloc_count);
+-}
+-
+ static inline uint8_t edma_rx_checksum_verify(struct edma_rxdesc_pri *rxdesc_pri,
+ 					      struct sk_buff *skb)
+ {
+@@ -689,6 +686,32 @@
+ 	return NULL;
+ }
+ 
++/* Only this RX descriptor ring's NAPI produces buffers after setup. */
++static void edma_rx_refill(struct edma_rxdesc_ring *ring, int count)
++{
++	int posted;
++
++	posted = edma_rx_alloc_buffer(ring->rxfill, count, GFP_ATOMIC);
++	if (unlikely(posted < count))
++		WRITE_ONCE(ring->refill_pending, ring->refill_pending + count - posted);
++}
++
++static void edma_rx_refill_retry(struct edma_rxdesc_ring *ring)
++{
++	struct edma_rxdesc_stats *stats = &ring->rxdesc_stats;
++	unsigned int count = min(ring->refill_pending, EDMA_RX_MAX_PROCESS);
++	int posted;
++
++	posted = edma_rx_alloc_buffer(ring->rxfill, count, GFP_ATOMIC);
++	if (!posted)
++		return;
++
++	WRITE_ONCE(ring->refill_pending, ring->refill_pending - posted);
++	u64_stats_update_begin(&stats->syncp);
++	stats->refill_recovered += posted;
++	u64_stats_update_end(&stats->syncp);
++}
++
+ static int edma_rx_reap(struct edma_rxdesc_ring *rxdesc_ring, int budget)
+ {
+ 	struct edma_rxdesc_stats *rxdesc_stats = &rxdesc_ring->rxdesc_stats;
+@@ -696,7 +719,7 @@
+ 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
+ 	struct edma_rxdesc_pri *next_rxdesc_pri;
+ 	struct regmap *regmap = ppe_dev->regmap;
+-	u32 prod_idx, cons_idx, end_idx;
++	u32 prod_idx, cons_idx;
+ 	u32 work_to_do, work_done = 0;
+ 	struct sk_buff *next_skb;
+ 	u32 work_leftover, reg;
+@@ -719,8 +742,10 @@
+ 	if (work_to_do > budget)
+ 		work_to_do = budget;
+ 
++	if (!work_to_do)
++		return 0;
++
+ 	rxdesc_ring->work_leftover -= work_to_do;
+-	end_idx = (cons_idx + work_to_do) & EDMA_RX_RING_SIZE_MASK;
+ 	next_rxdesc_pri = EDMA_RXDESC_PRI_DESC(rxdesc_ring, cons_idx);
+ 
+ 	/* Get opaque from RXDESC. */
+@@ -835,7 +860,7 @@
+ 			reg = EDMA_BASE_OFFSET + EDMA_REG_RXDESC_CONS_IDX(rxdesc_ring->ring_id);
+ 			regmap_write(regmap, reg, cons_idx);
+ 			rxdesc_ring->cons_idx = cons_idx;
+-			edma_rx_alloc_buffer_list(rxdesc_ring->rxfill, EDMA_RX_MAX_PROCESS);
++			edma_rx_refill(rxdesc_ring, EDMA_RX_MAX_PROCESS);
+ 		}
+ 	}
+ 
+@@ -846,7 +871,7 @@
+ 		reg = EDMA_BASE_OFFSET + EDMA_REG_RXDESC_CONS_IDX(rxdesc_ring->ring_id);
+ 		regmap_write(regmap, reg, cons_idx);
+ 		rxdesc_ring->cons_idx = cons_idx;
+-		edma_rx_alloc_buffer_list(rxdesc_ring->rxfill, work_leftover);
++		edma_rx_refill(rxdesc_ring, work_leftover);
+ 	}
+ 
+ 	edma_rx_flush_list(&rx_list);
+@@ -871,10 +896,18 @@
+ 	int work_done = 0;
+ 	u32 status, reg;
+ 
++	if (unlikely(!budget))
++		return 0;
++
++	if (unlikely(rxdesc_ring->refill_pending))
++		edma_rx_refill_retry(rxdesc_ring);
++
+ 	do {
+-		work_done += edma_rx_reap(rxdesc_ring, budget - work_done);
+-		if (likely(work_done >= budget))
+-			return work_done;
++		int reaped = edma_rx_reap(rxdesc_ring, budget - work_done);
++
++		work_done += reaped;
++		if (work_done >= budget || !reaped)
++			break;
+ 
+ 		/* Check if there are more packets to process. */
+ 		reg = EDMA_BASE_OFFSET + EDMA_REG_RXDESC_INT_STAT(rxdesc_ring->ring_id);
+@@ -882,9 +915,17 @@
+ 		status = status & EDMA_RXDESC_RING_INT_STATUS_MASK;
+ 	} while (likely(status));
+ 
+-	/* Hold through completion: stop cannot race the final IRQ rearm. */
++	if (likely(work_done >= budget && !rxdesc_ring->refill_pending))
++		return work_done;
++
++	/* Serialize retry and interrupt rearming with teardown. */
+ 	spin_lock_irqsave(&rxdesc_ring->irq_lock, flags);
+-	if (napi_complete_done(napi, work_done) && rxdesc_ring->irq_enabled) {
++	if (rxdesc_ring->irq_enabled && rxdesc_ring->refill_pending)
++		schedule_delayed_work(&rxdesc_ring->refill_work,
++				      msecs_to_jiffies(EDMA_RX_REFILL_RETRY_MS));
++
++	if (work_done < budget && napi_complete_done(napi, work_done) &&
++	    rxdesc_ring->irq_enabled) {
+ 		reg = EDMA_BASE_OFFSET + EDMA_REG_RXDESC_INT_MASK(rxdesc_ring->ring_id);
+ 		regmap_write(regmap, reg, edma_ctx->intr_info.intr_mask_rx);
+ 	}
+@@ -893,18 +934,8 @@
+ 	return work_done;
+ }
+ 
+-/**
+- * edma_rx_handle_irq - EDMA Rx handle irq.
+- * @irq: Interrupt to handle
+- * @ctx: Context
+- *
+- * Process RX IRQ and schedule NAPI.
+- *
+- * Return IRQ_HANDLED(1) on success.
+- */
+-irqreturn_t edma_rx_handle_irq(int irq, void *ctx)
++static void edma_rx_schedule_poll(struct edma_rxdesc_ring *rxdesc_ring)
+ {
+-	struct edma_rxdesc_ring *rxdesc_ring = (struct edma_rxdesc_ring *)ctx;
+ 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
+ 	struct regmap *regmap = ppe_dev->regmap;
+ 	unsigned long flags;
+@@ -919,6 +950,20 @@
+ 	}
+ 
+ 	spin_unlock_irqrestore(&rxdesc_ring->irq_lock, flags);
++}
++
++void edma_rx_refill_work(struct work_struct *work)
++{
++	struct edma_rxdesc_ring *ring = container_of(to_delayed_work(work),
++						    struct edma_rxdesc_ring,
++						    refill_work);
++
++	if (READ_ONCE(ring->refill_pending))
++		edma_rx_schedule_poll(ring);
++}
+ 
++irqreturn_t edma_rx_handle_irq(int irq, void *ctx)
++{
++	edma_rx_schedule_poll(ctx);
+ 	return IRQ_HANDLED;
+ }
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_rx.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_rx.h
+@@ -6,6 +6,7 @@
+ #define __EDMA_RX__
+ 
+ #include <linux/netdevice.h>
++#include <linux/workqueue.h>
+ 
+ #define EDMA_RXFILL_RING_PER_CORE_MAX	1
+ #define EDMA_RXDESC_RING_PER_CORE_MAX	1
+@@ -144,12 +145,14 @@
+  * @src_port_inval: Invalid source port number
+  * @src_port_inval_type: Source type is not PORT ID
+  * @src_port_inval_netdev: Invalid net device for the source port
++ * @refill_recovered: Buffers posted by a refill retry
+  * @syncp: Synchronization pointer
+  */
+ struct edma_rxdesc_stats {
+ 	u64 src_port_inval;
+ 	u64 src_port_inval_type;
+ 	u64 src_port_inval_netdev;
++	u64 refill_recovered;
+ 	struct u64_stats_sync syncp;
+ };
+ 
+@@ -259,6 +262,8 @@
+  * @sdesc: Secondary descriptor ring virtual address
+  * @rxdesc_stats: Rx descriptor ring statistics
+  * @rxfill: RxFill ring used
++ * @refill_pending: Consumed buffers that NAPI still needs to replace
++ * @refill_work: Schedules NAPI when no RX interrupt arrives
+  * @napi_added: Flag to indicate NAPI add status
+  * @pdma: Primary descriptor ring physical address
+  * @sdma: Secondary descriptor ring physical address
+@@ -276,6 +281,7 @@
+ 	struct edma_rxdesc_sec *sdesc;
+ 	struct edma_rxdesc_stats rxdesc_stats;
+ 	struct edma_rxfill_ring *rxfill;
++	u32 refill_pending;
+ 	bool napi_added;
+ 	bool napi_enabled;
+ 	/* Serialize poll completion/IRQ scheduling with the final stop mask. */
+@@ -286,6 +292,7 @@
+ 	struct sk_buff *head;
+ 	struct sk_buff *last;
+ 	int vp_punt_src;	/* source VP of an in-progress punt reassembly, or -1 */
++	struct delayed_work refill_work;
+ };
+ 
+ extern int edma_rx_napi_budget;
+@@ -294,6 +301,8 @@
+ 
+ irqreturn_t edma_rx_handle_irq(int irq, void *ctx);
+ void edma_rx_dma_unmap(struct edma_rxfill_ring *ring, dma_addr_t dma);
+-int edma_rx_alloc_buffer(struct edma_rxfill_ring *rxfill_ring, int alloc_count);
++int edma_rx_alloc_buffer(struct edma_rxfill_ring *rxfill_ring, int alloc_count,
++			 gfp_t gfp);
++void edma_rx_refill_work(struct work_struct *work);
+ int edma_rx_napi_poll(struct napi_struct *napi, int budget);
+ #endif
