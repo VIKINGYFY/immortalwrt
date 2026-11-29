@@ -1,0 +1,63 @@
+From: Julius Bairaktaris <julius@bairaktaris.de>
+Date: Sun, 29 Nov 2026 10:18:03 +0800
+Subject: [PATCH] wifi: mac80211: fix airtime estimate overflow
+
+Scale RX and expected TX airtime in 64 bits so low rates and
+large aggregates do not wrap the duration before division. Keep
+the full AQL estimate until it is clamped to the TX info field.
+
+Merged from:
+  523-wifi-mac80211-compute-the-airtime-estimate-in-64-bits.patch (edb7d7d2f010)
+  525-wifi-mac80211-clamp-the-AQL-airtime-estimate-before-narrowing-it.patch (226f87dac6b5)
+
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+---
+--- a/net/mac80211/airtime.c
++++ b/net/mac80211/airtime.c
+@@ -4,6 +4,7 @@
+  * Copyright (C) 2021-2022 Intel Corporation
+  */
+ 
++#include <linux/math64.h>
+ #include <net/mac80211.h>
+ #include "ieee80211_i.h"
+ #include "sta_info.h"
+@@ -614,9 +615,7 @@
+ 	if (!duration)
+ 		return 0;
+ 
+-	duration *= len;
+-	duration /= AVG_PKT_SIZE;
+-	duration /= 1024;
++	duration = div_u64(mul_u32_u32(duration, len), AVG_PKT_SIZE * 1024);
+ 
+ 	return duration + overhead;
+ }
+@@ -811,8 +810,7 @@
+ 	else
+ 		agg_shift = 6;
+ 
+-	duration *= len;
+-	duration /= AVG_PKT_SIZE;
++	duration = div_u64(mul_u32_u32(duration, len), AVG_PKT_SIZE);
+ 	duration += (overhead * 1024 >> agg_shift);
+ 
+ 	return duration;
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -1421,12 +1421,12 @@
+ };
+ 
+ static inline u16
+-ieee80211_info_set_tx_time_est(struct ieee80211_tx_info *info, u16 tx_time_est)
++ieee80211_info_set_tx_time_est(struct ieee80211_tx_info *info, u32 tx_time_est)
+ {
+ 	/* We only have 10 bits in tx_time_est, so store airtime
+ 	 * in increments of 4us and clamp the maximum to 2**12-1
+ 	 */
+-	info->tx_time_est = min_t(u16, tx_time_est, 4095) >> 2;
++	info->tx_time_est = min_t(u32, tx_time_est, 4095) >> 2;
+ 	return info->tx_time_est << 2;
+ }
+ 
