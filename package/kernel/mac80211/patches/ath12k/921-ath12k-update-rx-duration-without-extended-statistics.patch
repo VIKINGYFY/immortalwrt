@@ -1,0 +1,45 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Sun, 29 Nov 2026 21:47:05 +0800
+Subject: [PATCH] wifi: ath12k: update station RX duration without extended statistics
+
+Station RX duration is reported through nl80211 independently of the
+optional per-peer RX histogram. Accumulate it on the peer for both SU
+and MU PPDUs before checking for an extended statistics allocation.
+Continue tracking time in the histogram when enabled.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/dp_mon.c
++++ b/drivers/net/wireless/ath/ath12k/dp_mon.c
+@@ -793,6 +793,7 @@
+ 
+ 	peer->rssi_comb = ppdu_info->rssi_comb;
+ 	ewma_avg_rssi_add(&peer->avg_rssi, ppdu_info->rssi_comb);
++	peer->rx_duration += ppdu_info->rx_duration;
+ 	if (!rx_stats)
+ 		return;
+ 
+@@ -840,7 +841,6 @@
+ 	rx_stats->dcm_count += ppdu_info->dcm;
+ 
+ 	rx_stats->rx_duration += ppdu_info->rx_duration;
+-	peer->rx_duration = rx_stats->rx_duration;
+ 
+ 	if (ppdu_info->nss > 0 && ppdu_info->nss <= HAL_RX_MAX_NSS) {
+ 		rx_stats->pkt_stats.nss_count[ppdu_info->nss - 1] += num_msdu;
+@@ -968,6 +968,7 @@
+ 
+ 	peer->rssi_comb = ppdu_info->rssi_comb;
+ 	ewma_avg_rssi_add(&peer->avg_rssi, ppdu_info->rssi_comb);
++	peer->rx_duration += ppdu_info->rx_duration;
+ 	rx_stats = peer->peer_stats.rx_stats;
+ 	if (!rx_stats)
+ 		return;
+@@ -1012,7 +1013,6 @@
+ 		rx_stats->ru_alloc_cnt[user_stats->ul_ofdma_ru_size] += num_msdu;
+ 
+ 	rx_stats->rx_duration += ppdu_info->rx_duration;
+-	peer->rx_duration = rx_stats->rx_duration;
+ 
+ 	if (user_stats->nss > 0 && user_stats->nss <= HAL_RX_MAX_NSS) {
+ 		rx_stats->pkt_stats.nss_count[user_stats->nss - 1] += num_msdu;
