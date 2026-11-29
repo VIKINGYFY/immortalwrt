@@ -219,6 +219,8 @@
 #define EDMA_TX_MAX_SEGS	32
 #define EDMA_TX_MIN_SEG		16
 #define EDMA_TX_RING_THRESH	(EDMA_TX_MAX_SEGS + 1)
+/* Smallest TCP payload the engine can produce with TSO. */
+#define EDMA_TX_MIN_MSS		256
 
 /* A ring index wraps by masking, so a ring is a power of two. The size
  * registers are sixteen bits wide, but a fill ring pins a page per entry and
@@ -438,6 +440,9 @@ struct edma_priv {
 	 * from each of the bases 0, 4 and 8.
 	 */
 	u8 rss_indir[EDMA_RSS_QUEUES];
+	/* Serializes RSS updates and queue-to-ring ownership transitions. */
+	spinlock_t qid2rid_lock;
+	bool fw_owns_queues;
 
 	int misc_irq;
 
