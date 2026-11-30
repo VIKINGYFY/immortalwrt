@@ -1,0 +1,299 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Mon, 30 Nov 2026 20:50:54 +0800
+Subject: [PATCH] spi: spi-qpic-snand: select and report ECC
+
+The SPI NAND minimum ECC requirement does not identify the QPIC layout
+used to write the flash. Use the explicit DT strength first, then a
+valid nandeccbits= value supplied by the boot loader. Without a hint,
+select the strongest layout that fits, preserving the BCH4 layout on
+known boards and parts that are written with it even with larger OOB.
+
+Qualcomm QPIC BCH4 and BCH8 use 16 and 20 OOB bytes per 512-byte
+step, respectively. Reject a layout that does not fit before publishing
+the ECC context. A fixed step size of 512 also allows the DT strength
+to be supplied on its own. Report the active strength and its source.
+
+This allows the ESMT 2048+64 and GigaDevice 2048+128 variants of Xiaomi
+BE6500 to use the same device tree and retain their boot flash layouts.
+
+QPIC reports corrected bytes in the buffer status register. Log once
+at info level that the bitflip counts are estimated. Keep the ECC
+statistics, bitflip threshold and uncorrectable error reporting.
+
+Link: https://github.com/VIKINGYFY/OpenWRT-CI/issues/442
+Link: https://github.com/openwrt/openwrt/pull/24763
+Link: https://github.com/openwrt/openwrt/pull/26453
+Link: https://git.kernel.org/linus/2a252105e03411e9a5fed78ad4a99e3b6dc98afd
+Link: https://github.com/VIKINGYFY/u-boot-2016/blob/54a2eb299d190abfabca58fe061bd7dcaa2e6c19/drivers/mtd/nand/qpic_nand.c
+
+Merged from:
+  413-spi-spi-qpic-snand-select-ECC-from-boot-layout.patch (5116da5d4bb)
+  414-spi-spi-qpic-snand-describe-ecc-estimates.patch (06a4b09cc15)
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/spi/spi-qpic-snand.c
++++ b/drivers/spi/spi-qpic-snand.c
+@@ -245,63 +245,145 @@
+ 	.free = qcom_spi_ooblayout_free,
+ };
+ 
++#define QPIC_ECC_DATA_BYTES	(NANDC_STEP_SIZE + 4)
++#define QPIC_ECC_BBM_BYTES	1
++
++struct qpic_ecc_layout {
++	unsigned int mode;
++	unsigned int parity_bytes;
++	unsigned int spare_bytes;
++};
++
++static const struct qpic_ecc_layout qpic_bch4 = {
++	.mode = ECC_MODE_4BIT,
++	.parity_bytes = 7,
++	.spare_bytes = 4,
++};
++
++static const struct qpic_ecc_layout qpic_bch8 = {
++	.mode = ECC_MODE_8BIT,
++	.parity_bytes = 13,
++	.spare_bytes = 2,
++};
++
++static bool qcom_spi_ecc_fits(const struct mtd_info *mtd,
++			      const struct qpic_ecc_layout *layout,
++			      unsigned int steps)
++{
++	unsigned int oob_per_step = QPIC_ECC_DATA_BYTES - NANDC_STEP_SIZE +
++				    layout->parity_bytes + layout->spare_bytes +
++				    QPIC_ECC_BBM_BYTES;
++
++	return mtd->oobsize >= steps * oob_per_step;
++}
++
++static unsigned int qcom_spi_boot_ecc_strength __ro_after_init;
++
++#ifndef MODULE
++static int __init qcom_spi_boot_ecc_setup(char *arg)
++{
++	unsigned int strength;
++
++	if (kstrtouint(arg, 10, &strength) || (strength != 4 && strength != 8))
++		return 0;
++
++	qcom_spi_boot_ecc_strength = strength;
++	return 1;
++}
++__setup("nandeccbits=", qcom_spi_boot_ecc_setup);
++#endif
++
++static bool qcom_spi_uses_bch4(struct nand_device *nand)
++{
++	const struct spinand_device *spinand = nand_to_spinand(nand);
++	const u8 *id = spinand->id.data;
++	static const char *const bch4_boards[] = {
++		"elecom,wrc-x3000gs2",
++		"elecom,wrc-x3000gst2",
++		"iodata,wn-dax3000gr",
++		"tplink,archer-ax55-v1",
++		"tplink,re700x",
++		"zyxel,scr50axe",
++		NULL,
++	};
++
++	/* The vendor images use BCH4 even on parts with larger OOB areas. */
++	if (of_machine_compatible_match(bch4_boards))
++		return true;
++
++	/* The Qualcomm 2016 bootloader table uses BCH4 for these IDs. */
++	return (id[0] == 0xc8 && id[1] == 0x45) || /* GD5F4GQ6RExxG */
++	       (id[0] == 0xa1 && id[1] == 0xa5);   /* FM25LS01 */
++}
++
+ static int qcom_spi_ecc_init_ctx_pipelined(struct nand_device *nand)
+ {
+ 	struct qcom_nand_controller *snandc = nand_to_qcom_snand(nand);
+-	struct nand_ecc_props *reqs = &nand->ecc.requirements;
+-	struct nand_ecc_props *user = &nand->ecc.user_conf;
++	const struct nand_ecc_props *user = &nand->ecc.user_conf;
+ 	struct nand_ecc_props *conf = &nand->ecc.ctx.conf;
+ 	struct mtd_info *mtd = nanddev_to_mtd(nand);
++	const struct qpic_ecc_layout *layout;
++	const char *source = "device tree";
++	unsigned int strength = user->strength;
+ 	int cwperpage, bad_block_byte, ret;
+ 	struct qpic_ecc *ecc_cfg;
+ 
+-	cwperpage = mtd->writesize / NANDC_STEP_SIZE;
+-	snandc->qspi->num_cw = cwperpage;
+-
+-	ecc_cfg = kzalloc(sizeof(*ecc_cfg), GFP_KERNEL);
+-	if (!ecc_cfg)
+-		return -ENOMEM;
+-
+-	if (user->step_size && user->strength) {
+-		ecc_cfg->step_size = user->step_size;
+-		ecc_cfg->strength = user->strength;
+-	} else if (reqs->step_size && reqs->strength) {
+-		ecc_cfg->step_size = reqs->step_size;
+-		ecc_cfg->strength = reqs->strength;
+-	} else {
+-		/* use defaults */
+-		ecc_cfg->step_size = NANDC_STEP_SIZE;
+-		ecc_cfg->strength = 4;
+-	}
+-
+-	if (ecc_cfg->step_size != NANDC_STEP_SIZE) {
++	if (user->step_size && user->step_size != NANDC_STEP_SIZE) {
+ 		dev_err(snandc->dev,
+ 			"only %u bytes ECC step size is supported\n",
+ 			NANDC_STEP_SIZE);
+-		ret = -EOPNOTSUPP;
+-		goto err_free_ecc_cfg;
++		return -EOPNOTSUPP;
++	}
++
++	cwperpage = mtd->writesize / NANDC_STEP_SIZE;
++	if (!cwperpage || mtd->writesize % NANDC_STEP_SIZE)
++		return -EINVAL;
++
++	if (!strength) {
++		bool bch8_fits = qcom_spi_ecc_fits(mtd, &qpic_bch8, cwperpage);
++
++		strength = qcom_spi_boot_ecc_strength;
++		if (strength == 8 && !bch8_fits) {
++			dev_warn(snandc->dev,
++				 "ignoring nandeccbits=8 with %u-byte OOB\n",
++				 mtd->oobsize);
++			strength = 0;
++		}
++
++		if (strength) {
++			source = "boot loader";
++		} else if (bch8_fits && qcom_spi_uses_bch4(nand)) {
++			strength = 4;
++			source = "vendor layout";
++		} else {
++			strength = bch8_fits ? 8 : 4;
++			source = "OOB geometry";
++		}
+ 	}
+ 
+-	switch (ecc_cfg->strength) {
++	switch (strength) {
+ 	case 4:
+-		ecc_cfg->ecc_mode = ECC_MODE_4BIT;
+-		ecc_cfg->ecc_bytes_hw = 7;
+-		ecc_cfg->spare_bytes = 4;
++		layout = &qpic_bch4;
+ 		break;
+-
+ 	case 8:
+-		ecc_cfg->ecc_mode = ECC_MODE_8BIT;
+-		ecc_cfg->ecc_bytes_hw = 13;
+-		ecc_cfg->spare_bytes = 2;
++		layout = &qpic_bch8;
+ 		break;
+-
+ 	default:
++		dev_err(snandc->dev, "unsupported ECC strength %u\n", strength);
++		return -EOPNOTSUPP;
++	}
++
++	if (!qcom_spi_ecc_fits(mtd, layout, cwperpage)) {
+ 		dev_err(snandc->dev,
+-			"only 4 or 8 bits ECC strength is supported\n");
+-		ret = -EOPNOTSUPP;
+-		goto err_free_ecc_cfg;
++			"%u-bit ECC does not fit %u-byte OOB for %u-byte pages\n",
++			strength, mtd->oobsize, mtd->writesize);
++		return -EINVAL;
+ 	}
+ 
++	ecc_cfg = kzalloc(sizeof(*ecc_cfg), GFP_KERNEL);
++	if (!ecc_cfg)
++		return -ENOMEM;
++
+ 	snandc->qspi->oob_buf = kmalloc(mtd->writesize + mtd->oobsize,
+ 					GFP_KERNEL);
+ 	if (!snandc->qspi->oob_buf) {
+@@ -311,20 +393,20 @@
+ 
+ 	memset(snandc->qspi->oob_buf, 0xff, mtd->writesize + mtd->oobsize);
+ 
+-	nand->ecc.ctx.priv = ecc_cfg;
+-	snandc->qspi->mtd = mtd;
+-
+-	ecc_cfg->bbm_size = 1;
++	ecc_cfg->step_size = NANDC_STEP_SIZE;
++	ecc_cfg->strength = strength;
++	ecc_cfg->ecc_mode = layout->mode;
++	ecc_cfg->ecc_bytes_hw = layout->parity_bytes;
++	ecc_cfg->spare_bytes = layout->spare_bytes;
++	ecc_cfg->bbm_size = QPIC_ECC_BBM_BYTES;
+ 	ecc_cfg->bch_enabled = true;
+ 	ecc_cfg->bytes = ecc_cfg->ecc_bytes_hw + ecc_cfg->spare_bytes + ecc_cfg->bbm_size;
+ 
+ 	ecc_cfg->steps = cwperpage;
+-	ecc_cfg->cw_data = 516;
++	ecc_cfg->cw_data = QPIC_ECC_DATA_BYTES;
+ 	ecc_cfg->cw_size = ecc_cfg->cw_data + ecc_cfg->bytes;
+ 	bad_block_byte = mtd->writesize - ecc_cfg->cw_size * (cwperpage - 1) + 1;
+ 
+-	mtd_set_ooblayout(mtd, &qcom_spi_ooblayout);
+-
+ 	/*
+ 	 * Free the temporary BAM transaction allocated initially by
+ 	 * qcom_nandc_alloc(), and allocate a new one based on the
+@@ -338,7 +420,7 @@
+ 	if (!snandc->bam_txn) {
+ 		dev_err(snandc->dev, "failed to allocate BAM transaction\n");
+ 		ret = -ENOMEM;
+-		goto err_free_ecc_cfg;
++		goto err_free_oob_buf;
+ 	}
+ 
+ 	ecc_cfg->cfg0 = FIELD_PREP(CW_PER_PAGE_MASK, (cwperpage - 1)) |
+@@ -388,13 +470,20 @@
+ 	snandc->regs->erased_cw_detect_cfg_clr = cpu_to_le32(CLR_ERASED_PAGE_DET);
+ 	snandc->regs->erased_cw_detect_cfg_set = cpu_to_le32(SET_ERASED_PAGE_DET);
+ 
+-	dev_dbg(snandc->dev, "ECC strength: %u bits per %u bytes\n",
+-		ecc_cfg->strength, ecc_cfg->step_size);
+-
++	nand->ecc.ctx.priv = ecc_cfg;
++	snandc->qspi->mtd = mtd;
++	snandc->qspi->num_cw = cwperpage;
+ 	snandc->qspi->ecc = ecc_cfg;
++	mtd_set_ooblayout(mtd, &qcom_spi_ooblayout);
++
++	dev_info(snandc->dev, "using %u-bit ECC per %u bytes (%s)\n",
++		 strength, NANDC_STEP_SIZE, source);
+ 
+ 	return 0;
+ 
++err_free_oob_buf:
++	kfree(snandc->qspi->oob_buf);
++	snandc->qspi->oob_buf = NULL;
+ err_free_ecc_cfg:
+ 	kfree(ecc_cfg);
+ 	return ret;
+@@ -406,6 +495,8 @@
+ 	struct qpic_ecc *ecc_cfg = nand_to_ecc_ctx(nand);
+ 
+ 	snandc->qspi->ecc = NULL;
++	kfree(snandc->qspi->oob_buf);
++	snandc->qspi->oob_buf = NULL;
+ 	kfree(ecc_cfg);
+ }
+ 
+@@ -689,8 +780,8 @@
+ 			 * despite that it is inaccurate in most cases.
+ 			 */
+ 			if (stat && stat != ecc_cfg->strength)
+-				dev_warn_once(snandc->dev,
+-					      "Warning: due to hw limitation, the reported number of the corrected bits may be inaccurate\n");
++				dev_info_once(snandc->dev,
++					      "ECC bitflip counts are estimated from corrected bytes\n");
+ 
+ 			snandc->qspi->ecc_stats.corrected += stat;
+ 			max_bitflips = max(max_bitflips, stat);
