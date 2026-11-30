@@ -2404,6 +2404,15 @@ int qca_edma_cpu_queues_to_ring(struct net_device *conduit, unsigned int ring)
 }
 EXPORT_SYMBOL_GPL(qca_edma_cpu_queues_to_ring);
 
+static void edma_irq_clear_hints(void *data)
+{
+	struct edma_queue *q = data;
+
+	irq_update_affinity_hint(q->txcmpl_irq, NULL);
+	irq_update_affinity_hint(q->rxfill_irq, NULL);
+	irq_update_affinity_hint(q->rxdesc_irq, NULL);
+}
+
 static int edma_irq_init(struct edma_priv *priv)
 {
 	struct platform_device *pdev = priv->pdev;
@@ -2422,7 +2431,7 @@ static int edma_irq_init(struct edma_priv *priv)
 
 	for (i = 0; i < priv->num_queues; i++) {
 		struct edma_queue *q = &priv->q[i];
-		const struct cpumask *cpu = cpumask_of(i % num_possible_cpus());
+		unsigned int cpu = i % num_possible_cpus();
 
 		q->txcmpl_irq = platform_get_irq(pdev, edma_irq_index(i, 0));
 		if (q->txcmpl_irq < 0)
@@ -2457,9 +2466,16 @@ static int edma_irq_init(struct edma_priv *priv)
 		if (ret)
 			return ret;
 
-		irq_set_affinity_and_hint(q->txcmpl_irq, cpu);
-		irq_set_affinity_and_hint(q->rxfill_irq, cpu);
-		irq_set_affinity_and_hint(q->rxdesc_irq, cpu);
+		/* Devres runs in reverse order, before the queue IRQs are freed. */
+		ret = devm_add_action_or_reset(dev, edma_irq_clear_hints, q);
+		if (ret)
+			return ret;
+
+		if (cpu >= nr_cpu_ids || !cpu_online(cpu))
+			cpu = cpumask_first(cpu_online_mask);
+		irq_set_affinity_and_hint(q->txcmpl_irq, cpumask_of(cpu));
+		irq_set_affinity_and_hint(q->rxfill_irq, cpumask_of(cpu));
+		irq_set_affinity_and_hint(q->rxdesc_irq, cpumask_of(cpu));
 	}
 
 	return 0;

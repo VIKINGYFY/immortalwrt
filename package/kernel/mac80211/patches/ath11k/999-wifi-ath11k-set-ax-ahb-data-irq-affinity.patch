@@ -1,0 +1,82 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Mon, 30 Nov 2026 09:42:49 +0800
+Subject: [PATCH] wifi: ath11k: set AX AHB data IRQ affinity in the driver
+
+Apply the AX REO, WBM and PPDU affinity defaults to the IRQs selected
+by the AHB driver. Use the same setup with host and NSS ring masks.
+Clear the hints during removal and partial setup unwind.
+
+Merged from:
+  smp_affinity - Qualcomm AX startup IRQ placement
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath11k/ahb.c
++++ b/drivers/net/wireless/ath/ath11k/ahb.c
+@@ -12,6 +12,7 @@
+ #include <linux/of_reserved_mem.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/iommu.h>
++#include <linux/interrupt.h>
+ #include "ahb.h"
+ #include "debug.h"
+ #include "hif.h"
+@@ -454,8 +455,12 @@
+ {
+ 	int j;
+ 
+-	for (j = 0; j < irq_grp->num_irq; j++)
+-		free_irq(ab->irq_num[irq_grp->irqs[j]], irq_grp);
++	for (j = 0; j < irq_grp->num_irq; j++) {
++		int irq = ab->irq_num[irq_grp->irqs[j]];
++
++		irq_update_affinity_hint(irq, NULL);
++		free_irq(irq, irq_grp);
++	}
+ 
+ 	netif_napi_del(&irq_grp->napi);
+ 	free_netdev(irq_grp->napi_ndev);
+@@ -547,6 +552,35 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++static void ath11k_ahb_set_irq_affinity(struct ath11k_base *ab, int irq,
++				       int index)
++{
++	unsigned int cpu;
++
++	/* IPQ9574 uses this driver on the BE target, with its own policy. */
++	if (ab->hw_rev == ATH11K_HW_IPQ9574_HW10)
++		return;
++
++	switch (index) {
++	case reo2host_destination_ring4 ... reo2host_destination_ring1:
++		cpu = reo2host_destination_ring1 - index;
++		break;
++	case wbm2host_tx_completions_ring3 ... wbm2host_tx_completions_ring1:
++		cpu = wbm2host_tx_completions_ring1 - index + 1;
++		break;
++	case ppdu_end_interrupts_mac3 ... ppdu_end_interrupts_mac1:
++		cpu = ppdu_end_interrupts_mac1 - index + 1;
++		break;
++	default:
++		return;
++	}
++
++	if (cpu >= nr_cpu_ids || !cpu_online(cpu))
++		cpu = cpumask_first(cpu_online_mask);
++	if (irq_can_set_affinity(irq))
++		irq_set_affinity_and_hint(irq, cpumask_of(cpu));
++}
++
+ static int ath11k_ahb_config_ext_irq(struct ath11k_base *ab)
+ {
+ 	struct ath11k_hw_params *hw = &ab->hw_params;
+@@ -633,6 +667,7 @@
+ 				goto err_request_irq;
+ 			}
+ 			ab->irq_num[irq_idx] = irq;
++			ath11k_ahb_set_irq_affinity(ab, irq, irq_idx);
+ 		}
+ 
+ 		irq_grp->num_irq = num_irq;
