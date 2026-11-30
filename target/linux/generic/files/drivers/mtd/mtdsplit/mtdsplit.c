@@ -39,11 +39,15 @@ int mtd_get_squashfs_len(struct mtd_info *master,
 	int err;
 
 	err = mtd_read(master, offset, sizeof(sb), &retlen, (void *)&sb);
-	if (err || (retlen != sizeof(sb))) {
+	if ((err && !mtd_is_bitflip(err)) || retlen != sizeof(sb)) {
 		pr_alert("error occured while reading from \"%s\"\n",
 			 master->name);
 		return -EIO;
 	}
+
+	/* Let UBI handle a rootfs partition carrying an erase counter header. */
+	if (be32_to_cpu((__force __be32)sb.s_magic) == UBI_EC_MAGIC)
+		return -ENODEV;
 
 	if (le32_to_cpu(sb.s_magic) != SQUASHFS_MAGIC) {
 		pr_alert("no squashfs found in \"%s\"\n", master->name);
