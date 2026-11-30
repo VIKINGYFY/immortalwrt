@@ -1,0 +1,82 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Mon, 30 Nov 2026 21:53:21 +0800
+Subject: [PATCH] PCI: mediatek-gen3: handle no link during receiver detection
+
+An empty downstream slot can leave the controller in Detect.Quiet
+or Detect.Active after the normal link timeout. During probe, report
+that no link was detected and return -ENODEV for these states, using
+the existing power-down path. Keep timeouts from later LTSSM states
+and from resume as errors.
+
+Use dev_err_probe() for clock lookup failures so an early supplier
+deferral records the reason without reporting a probe failure.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+---
+
+--- a/drivers/pci/controller/pcie-mediatek-gen3.c
++++ b/drivers/pci/controller/pcie-mediatek-gen3.c
+@@ -66,7 +66,8 @@
+ #define PCIE_LTSSM_STATUS_REG		0x150
+ #define PCIE_LTSSM_STATE_MASK		GENMASK(28, 24)
+ #define PCIE_LTSSM_STATE(val)		((val & PCIE_LTSSM_STATE_MASK) >> 24)
+-#define PCIE_LTSSM_STATE_L2_IDLE	0x14
++#define PCIE_LTSSM_STATE_DETECT_ACTIVE	0x01
++#define PCIE_LTSSM_STATE_L2_IDLE		0x14
+ 
+ #define PCIE_LINK_STATUS_REG		0x154
+ #define PCIE_PORT_LINKUP		BIT(8)
+@@ -409,7 +410,7 @@
+ 	writel_relaxed(val, pcie->base + PCIE_INT_ENABLE_REG);
+ }
+ 
+-static int mtk_pcie_startup_port(struct mtk_gen3_pcie *pcie)
++static int mtk_pcie_startup_port(struct mtk_gen3_pcie *pcie, bool probing)
+ {
+ 	struct resource_entry *entry;
+ 	struct pci_host_bridge *host = pci_host_bridge_from_priv(pcie);
+@@ -516,6 +517,13 @@
+ 		ltssm_index = PCIE_LTSSM_STATE(val);
+ 		ltssm_state = ltssm_index >= ARRAY_SIZE(ltssm_str) ?
+ 			      "Unknown state" : ltssm_str[ltssm_index];
++		if (probing && ltssm_index <= PCIE_LTSSM_STATE_DETECT_ACTIVE) {
++			dev_info(pcie->dev,
++				 "no PCIe link detected, LTSSM state: %s (%#x)\n",
++				 ltssm_state, val);
++			return -ENODEV;
++		}
++
+ 		dev_err(pcie->dev,
+ 			"PCIe link down, current LTSSM state: %s (%#x)\n",
+ 			ltssm_state, val);
+@@ -924,10 +932,8 @@
+ 	}
+ 
+ 	pcie->num_clks = devm_clk_bulk_get_all(dev, &pcie->clks);
+-	if (pcie->num_clks < 0) {
+-		dev_err(dev, "failed to get clocks\n");
+-		return pcie->num_clks;
+-	}
++	if (pcie->num_clks < 0)
++		return dev_err_probe(dev, pcie->num_clks, "failed to get clocks\n");
+ 
+ 	ret = of_property_read_u32(dev->of_node, "num-lanes", &num_lanes);
+ 	if (ret == 0) {
+@@ -1190,7 +1196,7 @@
+ 	}
+ 
+ 	/* Try link up */
+-	err = mtk_pcie_startup_port(pcie);
++	err = mtk_pcie_startup_port(pcie, true);
+ 	if (err)
+ 		goto err_setup;
+ 
+@@ -1342,7 +1348,7 @@
+ 	if (err)
+ 		return err;
+ 
+-	err = mtk_pcie_startup_port(pcie);
++	err = mtk_pcie_startup_port(pcie, false);
+ 	if (err) {
+ 		mtk_pcie_power_down(pcie);
+ 		return err;

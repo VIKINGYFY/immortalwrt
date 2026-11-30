@@ -1,0 +1,25 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Mon, 30 Nov 2026 21:53:21 +0800
+Subject: [PATCH] clk: bulk: avoid reporting probe deferral as an error
+
+A clock provider may register after its consumers reach probe.
+Return -EPROBE_DEFER and release acquired clocks as before. Keep error
+diagnostics for other clock lookup failures.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+---
+
+--- a/drivers/clk/clk-bulk.c
++++ b/drivers/clk/clk-bulk.c
+@@ -28,8 +28,9 @@
+ 		clks[i].clk = of_clk_get(np, i);
+ 		if (IS_ERR(clks[i].clk)) {
+ 			ret = PTR_ERR(clks[i].clk);
+-			pr_err("%pOF: Failed to get clk index: %d ret: %d\n",
+-			       np, i, ret);
++			if (ret != -EPROBE_DEFER)
++				pr_err("%pOF: Failed to get clk index: %d ret: %d\n",
++				       np, i, ret);
+ 			clks[i].clk = NULL;
+ 			goto err;
+ 		}
