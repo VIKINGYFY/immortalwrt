@@ -378,6 +378,7 @@ struct edma_queue {
 	bool rx_more;	/* Discard the remaining descriptors of this frame. */
 	bool tx_kick;
 
+	/* Held below the netdev TX queue lock with BHs or IRQs off. */
 	spinlock_t tx_lock;
 
 	/* Counted here rather than in netdev->stats, which cannot say which of
