@@ -692,7 +692,8 @@ static int ppe_flow_qca_port_by_ifindex(struct qca_ppe_priv *priv,
 
 	*vid = 0;
 	dsa_switch_for_each_user_port(dp, &priv->ds) {
-		if (!dp->user || !netdev_uses_dsa(dp->user))
+		if (!dp->user || !net_eq(dev_net(dp->user), &init_net) ||
+		    !netdev_uses_dsa(dp->user))
 			continue;
 
 		cpu_dp = dp->user->dsa_ptr;
@@ -702,7 +703,8 @@ static int ppe_flow_qca_port_by_ifindex(struct qca_ppe_priv *priv,
 
 		dsa_tree_for_each_user_port(cdp, cpu_dp->dst) {
 			if (cdp->cpu_dp != cpu_dp || !cdp->user ||
-			    cdp->user->ifindex != ifindex)
+			    cdp->user->ifindex != ifindex ||
+			    !net_eq(dev_net(cdp->user), &init_net))
 				continue;
 
 			*vid = ppe_flow_8021q_vid(cdp, flow_vid);
@@ -734,7 +736,8 @@ static int ppe_flow_port_by_ifindex(struct qca_ppe_priv *priv, int ifindex,
 		eth_zero_addr(ingress_mac);
 
 	dsa_switch_for_each_user_port(dp, &priv->ds)
-		if (dp->user && dp->user->ifindex == ifindex)
+		if (dp->user && dp->user->ifindex == ifindex &&
+		    net_eq(dev_net(dp->user), &init_net))
 			return dp->index;
 
 	rcu_read_lock();
@@ -3710,7 +3713,8 @@ static int ppe_flow_offload_replace(struct ppe_flow_block *fb,
 		}
 	}
 
-	if (!data.odev || !is_valid_ether_addr(data.eth.h_source) ||
+	if (!data.odev || !net_eq(dev_net(data.odev), &init_net) ||
+	    !is_valid_ether_addr(data.eth.h_source) ||
 	    !is_valid_ether_addr(data.eth.h_dest))
 		return ppe_flow_reject(priv, rule, PPE_REJECT_L2);
 	steer = ppe_flow_fw_carries(priv, data.odev);
@@ -4063,6 +4067,12 @@ int ppe_setup_ft_block(struct qca_ppe_priv *priv,
 
 	switch (f->command) {
 	case FLOW_BLOCK_BIND:
+		/* The PPE receive, shaper and NSS paths resolve ifindexes
+		 * in the initial namespace. Keep other flowtables in software.
+		 */
+		if (!net_eq(f->net, &init_net))
+			return -EOPNOTSUPP;
+
 		block_cb = flow_block_cb_lookup(f->block, ppe_flow_block_cb,
 						priv);
 		if (block_cb) {
