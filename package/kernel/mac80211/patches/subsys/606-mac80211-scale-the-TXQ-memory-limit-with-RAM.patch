@@ -1,0 +1,45 @@
+From: Hsiu-Chi Tsai <hctsai@linux.com>
+Date: Sun, 29 Nov 2026 23:43:56 +0800
+Subject: [PATCH] wifi: mac80211: scale the default TXQ memory limit with RAM
+
+Cap the default per-wiphy FQ memory limit at 1/32 of usable system RAM.
+Keep the existing 16 MiB and 4 MiB ceilings and apply explicit wiphy
+settings through ieee80211_txq_set_params() as before.
+
+Link: https://github.com/openwrt/openwrt/pull/25733
+Original-commit: 9920fdb5887c6ab45a56d5f9f4b356dd3ce0ebd5
+
+Signed-off-by: Hsiu-Chi Tsai <hctsai@linux.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+---
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/mm.h>
+ #include <linux/slab.h>
+ #include <linux/skbuff.h>
+ #include <linux/if_vlan.h>
+@@ -1719,6 +1720,7 @@ int ieee80211_txq_setup_flows(struct iee
+ 	int i;
+ 	bool supp_vht = false;
+ 	enum nl80211_band band;
++	u64 limit;
+ 
+ 	ret = fq_init(fq, 4096);
+ 	if (ret)
+@@ -1741,6 +1743,11 @@ int ieee80211_txq_setup_flows(struct iee
+ 	if (!supp_vht)
+ 		fq->memory_limit = 4 << 20; /* 4 Mbytes */
+ 
++	/* Keep the default queues within 1/32 of usable RAM. */
++	limit = (u64)totalram_pages() * PAGE_SIZE / 32;
++	if (limit < fq->memory_limit)
++		fq->memory_limit = limit;
++
+ 	codel_params_init(&local->cparams);
+ 	local->cparams.interval = MS2TIME(100);
+ 	local->cparams.target = MS2TIME(20);
