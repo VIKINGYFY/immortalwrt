@@ -1,0 +1,391 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Mon, 30 Nov 2026 09:35:41 +0800
+Subject: [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+
+Use the same match-data object for PPE ports and interconnects, EDMA
+rings, Direct Switch channels and queue profiles. Keep the existing
+IPQ5332 and IPQ9574 parameter values and use common initialization.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/edma.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma.c
+@@ -146,7 +146,7 @@
+ };
+ 
+ /* HW info for IPQ5332. */
+-static struct edma_hw_info ipq5332_hw_info = {
++struct edma_hw_info edma_ipq5332_hw_info = {
+ 	.rxfill = &ipq5332_rxfill_ring_info,
+ 	.rx = &ipq5332_rx_ring_info,
+ 	.tx = &ipq5332_tx_ring_info,
+@@ -157,7 +157,7 @@
+ };
+ 
+ /* HW info for IPQ9574. */
+-static struct edma_hw_info ipq9574_hw_info = {
++struct edma_hw_info edma_ipq9574_hw_info = {
+ 	.rxfill = &ipq9574_rxfill_ring_info,
+ 	.rx = &ipq9574_rx_ring_info,
+ 	.tx = &ipq9574_tx_ring_info,
+@@ -1013,10 +1013,7 @@
+ 	if (!edma_ctx)
+ 		return -ENOMEM;
+ 
+-	if (of_device_is_compatible(dev->of_node, "qcom,ipq5332-ppe"))
+-		edma_ctx->hw_info = &ipq5332_hw_info;
+-	else
+-		edma_ctx->hw_info = &ipq9574_hw_info;
++	edma_ctx->hw_info = ppe_dev->variant->edma;
+ 
+ 	edma_ctx->ppe_dev = ppe_dev;
+ 	edma_ctx->has_vports = ppe_dev->variant->has_vports;
+--- a/drivers/net/ethernet/qualcomm/ppe/edma.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma.h
+@@ -72,6 +72,9 @@
+ 	u32 num_rings;
+ };
+ 
++extern struct edma_hw_info edma_ipq5332_hw_info;
++extern struct edma_hw_info edma_ipq9574_hw_info;
++
+ /**
+  * struct edma_hw_info - EDMA hardware data structure.
+  * @rxfill: Rx Fill ring information
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe.c
+@@ -204,23 +204,18 @@
+ 
+ static int qcom_ppe_probe(struct platform_device *pdev)
+ {
+-	const struct icc_bulk_data *ppe_icc_data;
++	const struct ppe_variant *variant;
+ 	struct device *dev = &pdev->dev;
+-	int ret, num_icc, num_ports;
++	int ret;
+ 	struct ppe_device *ppe_dev;
+ 	void __iomem *base;
+ 
+-	if (of_device_is_compatible(dev->of_node, "qcom,ipq5332-ppe")) {
+-		ppe_icc_data = ipq5332_icc_data;
+-		num_icc = ARRAY_SIZE(ipq5332_icc_data);
+-		num_ports = 3;
+-	} else {
+-		ppe_icc_data = ipq9574_icc_data;
+-		num_icc = ARRAY_SIZE(ipq9574_icc_data);
+-		num_ports = PPE_PORT_MAX;
+-	}
++	variant = of_device_get_match_data(dev);
++	if (!variant)
++		return -ENODEV;
+ 
+-	ppe_dev = devm_kzalloc(dev, struct_size(ppe_dev, icc_paths, num_icc),
++	ppe_dev = devm_kzalloc(dev, struct_size(ppe_dev, icc_paths,
++					      variant->num_icc_paths),
+ 			       GFP_KERNEL);
+ 	if (!ppe_dev)
+ 		return -ENOMEM;
+@@ -234,12 +229,10 @@
+ 		return dev_err_probe(dev, PTR_ERR(ppe_dev->regmap),
+ 				     "PPE initialize regmap failed\n");
+ 	ppe_dev->dev = dev;
+-	ppe_dev->variant = of_device_get_match_data(dev);
+-	if (!ppe_dev->variant)
+-		return -ENODEV;
+-	ppe_dev->clk_rate = ppe_dev->variant->ppe_clock_hz;
+-	ppe_dev->num_ports = num_ports;
+-	ppe_dev->num_icc_paths = num_icc;
++	ppe_dev->variant = variant;
++	ppe_dev->clk_rate = variant->ppe_clock_hz;
++	ppe_dev->num_ports = variant->num_ports;
++	ppe_dev->num_icc_paths = variant->num_icc_paths;
+ 	mutex_init(&ppe_dev->qos_lock);
+ 
+ 	ret = ppe_port_mac_prepare(ppe_dev);
+@@ -247,7 +240,7 @@
+ 		return dev_err_probe(dev, ret,
+ 				     "PPE port MAC addresses not ready\n");
+ 
+-	ret = ppe_clock_init_and_reset(ppe_dev, ppe_icc_data);
++	ret = ppe_clock_init_and_reset(ppe_dev, variant->icc_data);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "PPE clock config failed\n");
+ 
+@@ -336,6 +329,12 @@
+ 
+ static const struct ppe_variant ppe_variant_ipq5332 = {
+ 	.name			= "IPQ5332",
++	.icc_data		= ipq5332_icc_data,
++	.edma			= &edma_ipq5332_hw_info,
++	.queue_profile		= &ppe_ipq5332_queue_profile,
++	.num_icc_paths		= ARRAY_SIZE(ipq5332_icc_data),
++	.num_ports		= 3,
++	.num_ds_nodes		= 2,
+ 	.ppe_clock_hz		= 200000000,
+ 	.num_pppoe_sessions	= 64,
+ 	.num_flow_entries	= 2048,
+@@ -349,6 +348,12 @@
+ 
+ static const struct ppe_variant ppe_variant_ipq9574 = {
+ 	.name			= "IPQ9574",
++	.icc_data		= ipq9574_icc_data,
++	.edma			= &edma_ipq9574_hw_info,
++	.queue_profile		= &ppe_ipq9574_queue_profile,
++	.num_icc_paths		= ARRAY_SIZE(ipq9574_icc_data),
++	.num_ports		= PPE_PORT_MAX,
++	.num_ds_nodes		= 3,
+ 	.ppe_clock_hz		= PPE_CLK_RATE,
+ 	.num_pppoe_sessions	= 64,
+ 	.num_flow_entries	= 4096,
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe.h
+@@ -19,6 +19,8 @@
+ struct ppe_bridge;
+ struct ppe_flowtable;
+ struct ppe_vp;
++struct edma_hw_info;
++struct ppe_queue_profile;
+ 
+ /* Hardware port identifiers are eight bits wide; carrier state must
+  * survive from physical-port setup through later virtual-port use.
+@@ -35,6 +37,12 @@
+ struct ppe_variant {
+ 	const char *name;
+ 	unsigned long ppe_clock_hz;
++	const struct icc_bulk_data *icc_data;
++	struct edma_hw_info *edma;
++	const struct ppe_queue_profile *queue_profile;
++	unsigned int num_icc_paths;
++	unsigned int num_ports;
++	unsigned int num_ds_nodes;
+ 
+ 	/* PPPoE session table depth: 64 on APPE/MPPE, 16 on HPPE. The bank
+ 	 * base addresses live in the APPE/MPPE tunnel block; an HPPE port must
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_config.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_config.c
+@@ -184,7 +184,6 @@
+  * tables differ from the APPE block in IPQ9574. These values match the MPPE
+  * hardware initialization in QSDK.
+  */
+-static const int ipq5332_ppe_bm_group_config = 360;
+ 
+ static const struct ppe_bm_port_config ipq5332_ppe_bm_port_config[] = {
+ 	{
+@@ -213,7 +212,6 @@
+ 	},
+ };
+ 
+-static const int ipq5332_ppe_qm_group_config = 500;
+ 
+ static const struct ppe_qm_queue_config ipq5332_ppe_qm_queue_config[] = {
+ 	{
+@@ -289,7 +287,6 @@
+  * rest of the pool of 1550 buffers are assigned to the general 'group0'
+  * which is shared among all ports of the PPE.
+  */
+-static const int ipq9574_ppe_bm_group_config = 1550;
+ 
+ /* The buffer configurations per PPE port. There are 15 BM ports and
+  * 4 BM groups supported by PPE. BM port (0-7) is for EDMA port 0,
+@@ -359,7 +356,6 @@
+  * assigned to the general 'group0', which is the group assigned to all
+  * queues by default.
+  */
+-static const int ipq9574_ppe_qm_group_config = 2000;
+ 
+ /* Default QM settings for unicast and multicast queues for IPQ9754. */
+ static const struct ppe_qm_queue_config ipq9574_ppe_qm_queue_config[] = {
+@@ -560,6 +556,45 @@
+ 	{0x98, 6, 5, true, 2},
+ };
+ 
++struct ppe_queue_profile {
++	const struct ppe_bm_port_config *bm_ports;
++	const struct ppe_qm_queue_config *qm_queues;
++	const struct ppe_scheduler_bm_config *bm_schedule;
++	const struct ppe_scheduler_qm_config *qm_schedule;
++	unsigned int bm_group_limit;
++	unsigned int qm_group_limit;
++	unsigned int num_bm_ports;
++	unsigned int num_qm_queues;
++	unsigned int num_bm_schedule;
++	unsigned int num_qm_schedule;
++};
++
++const struct ppe_queue_profile ppe_ipq5332_queue_profile = {
++	.bm_ports = ipq5332_ppe_bm_port_config,
++	.qm_queues = ipq5332_ppe_qm_queue_config,
++	.bm_schedule = ipq5332_ppe_sch_bm_config,
++	.qm_schedule = ipq5332_ppe_sch_qm_config,
++	.bm_group_limit = 360,
++	.qm_group_limit = 500,
++	.num_bm_ports = ARRAY_SIZE(ipq5332_ppe_bm_port_config),
++	.num_qm_queues = ARRAY_SIZE(ipq5332_ppe_qm_queue_config),
++	.num_bm_schedule = ARRAY_SIZE(ipq5332_ppe_sch_bm_config),
++	.num_qm_schedule = ARRAY_SIZE(ipq5332_ppe_sch_qm_config),
++};
++
++const struct ppe_queue_profile ppe_ipq9574_queue_profile = {
++	.bm_ports = ipq9574_ppe_bm_port_config,
++	.qm_queues = ipq9574_ppe_qm_queue_config,
++	.bm_schedule = ipq9574_ppe_sch_bm_config,
++	.qm_schedule = ipq9574_ppe_sch_qm_config,
++	.bm_group_limit = 1550,
++	.qm_group_limit = 2000,
++	.num_bm_ports = ARRAY_SIZE(ipq9574_ppe_bm_port_config),
++	.num_qm_queues = ARRAY_SIZE(ipq9574_ppe_qm_queue_config),
++	.num_bm_schedule = ARRAY_SIZE(ipq9574_ppe_sch_bm_config),
++	.num_qm_schedule = ARRAY_SIZE(ipq9574_ppe_sch_qm_config),
++};
++
+ static const struct ppe_scheduler_port_config ppe_port_sch_config[] = {
+ 	{
+ 		.port		= 0,
+@@ -3181,24 +3216,16 @@
+ /* Configure the buffer threshold for the port flow control function. */
+ static int ppe_config_bm(struct ppe_device *ppe_dev)
+ {
++	const struct ppe_queue_profile *profile = ppe_dev->variant->queue_profile;
+ 	const struct ppe_bm_port_config *port_cfg;
+ 	unsigned int i, bm_port_id, port_cfg_cnt;
+ 	unsigned int group_config;
+ 	u32 reg, val;
+ 	int ret;
+-	bool ipq5332;
+ 
+-	ipq5332 = of_device_is_compatible(ppe_dev->dev->of_node,
+-					  "qcom,ipq5332-ppe");
+-	if (ipq5332) {
+-		group_config = ipq5332_ppe_bm_group_config;
+-		port_cfg = ipq5332_ppe_bm_port_config;
+-		port_cfg_cnt = ARRAY_SIZE(ipq5332_ppe_bm_port_config);
+-	} else {
+-		group_config = ipq9574_ppe_bm_group_config;
+-		port_cfg = ipq9574_ppe_bm_port_config;
+-		port_cfg_cnt = ARRAY_SIZE(ipq9574_ppe_bm_port_config);
+-	}
++	group_config = profile->bm_group_limit;
++	port_cfg = profile->bm_ports;
++	port_cfg_cnt = profile->num_bm_ports;
+ 
+ 	/* Configure the allocated buffer number only for group 0.
+ 	 * The buffer number of group 1-3 is already cleared to 0
+@@ -3236,25 +3263,17 @@
+  */
+ static int ppe_config_qm(struct ppe_device *ppe_dev)
+ {
++	const struct ppe_queue_profile *profile = ppe_dev->variant->queue_profile;
+ 	const struct ppe_qm_queue_config *queue_cfg;
+ 	int ret, i, queue_id, queue_cfg_count;
+ 	unsigned int group_config;
+ 	u32 reg, multicast_queue_cfg[5];
+ 	u32 unicast_queue_cfg[4];
+ 	u32 group_cfg[3];
+-	bool ipq5332;
+ 
+-	ipq5332 = of_device_is_compatible(ppe_dev->dev->of_node,
+-					  "qcom,ipq5332-ppe");
+-	if (ipq5332) {
+-		group_config = ipq5332_ppe_qm_group_config;
+-		queue_cfg = ipq5332_ppe_qm_queue_config;
+-		queue_cfg_count = ARRAY_SIZE(ipq5332_ppe_qm_queue_config);
+-	} else {
+-		group_config = ipq9574_ppe_qm_group_config;
+-		queue_cfg = ipq9574_ppe_qm_queue_config;
+-		queue_cfg_count = ARRAY_SIZE(ipq9574_ppe_qm_queue_config);
+-	}
++	group_config = profile->qm_group_limit;
++	queue_cfg = profile->qm_queues;
++	queue_cfg_count = profile->num_qm_queues;
+ 
+ 	/* Assign the buffer number to the group 0 by default. */
+ 	reg = PPE_AC_GRP_CFG_TBL_ADDR;
+@@ -3413,22 +3432,14 @@
+  */
+ static int ppe_config_scheduler(struct ppe_device *ppe_dev)
+ {
++	const struct ppe_queue_profile *profile = ppe_dev->variant->queue_profile;
+ 	const struct ppe_scheduler_port_config *port_cfg;
+ 	const struct ppe_scheduler_qm_config *qm_cfg;
+ 	const struct ppe_scheduler_bm_config *bm_cfg;
+ 	int ret, i, count;
+ 	u32 val, reg;
+-	bool ipq5332;
+-
+-	ipq5332 = of_device_is_compatible(ppe_dev->dev->of_node,
+-					  "qcom,ipq5332-ppe");
+-	if (ipq5332) {
+-		count = ARRAY_SIZE(ipq5332_ppe_sch_bm_config);
+-		bm_cfg = ipq5332_ppe_sch_bm_config;
+-	} else {
+-		count = ARRAY_SIZE(ipq9574_ppe_sch_bm_config);
+-		bm_cfg = ipq9574_ppe_sch_bm_config;
+-	}
++	count = profile->num_bm_schedule;
++	bm_cfg = profile->bm_schedule;
+ 
+ 	/* Configure the depth of BM scheduler entries. */
+ 	val = FIELD_PREP(PPE_BM_SCH_CTRL_SCH_DEPTH, count);
+@@ -3458,13 +3469,8 @@
+ 			goto sch_config_fail;
+ 	}
+ 
+-	if (ipq5332) {
+-		count = ARRAY_SIZE(ipq5332_ppe_sch_qm_config);
+-		qm_cfg = ipq5332_ppe_sch_qm_config;
+-	} else {
+-		count = ARRAY_SIZE(ipq9574_ppe_sch_qm_config);
+-		qm_cfg = ipq9574_ppe_sch_qm_config;
+-	}
++	count = profile->num_qm_schedule;
++	qm_cfg = profile->qm_schedule;
+ 
+ 	/* Configure the depth of QM scheduler entries. */
+ 	val = FIELD_PREP(PPE_PSCH_SCH_DEPTH_CFG_SCH_DEPTH, count);
+@@ -3874,10 +3880,8 @@
+ 	 */
+ 	ppe_dev->fdb_cmd_id = 1;
+ 
+-	if (of_device_is_compatible(ppe_dev->dev->of_node,
+-				    "qcom,ipq5332-ppe"))
+-		dev_info(ppe_dev->dev,
+-			 "using IPQ5332 MPPE BM/QM scheduler profile\n");
++	dev_dbg(ppe_dev->dev, "using %s BM/QM scheduler profile\n",
++		ppe_dev->variant->name);
+ 
+ 	ret = ppe_config_bm(ppe_dev);
+ 	if (ret)
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_config.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_config.h
+@@ -13,6 +13,9 @@
+ 
+ struct ppe_port;
+ 
++extern const struct ppe_queue_profile ppe_ipq5332_queue_profile;
++extern const struct ppe_queue_profile ppe_ipq9574_queue_profile;
++
+ /* There are different table index ranges for configuring queue base ID of
+  * the destination port, CPU code and service code.
+  */
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
+@@ -1160,8 +1160,7 @@
+ 	char name[24];
+ 	int node, i, ret = 0;
+ 
+-	if (!of_device_is_compatible(ppe_dev->dev->of_node, "qcom,ipq5332-ppe") &&
+-	    !of_device_is_compatible(ppe_dev->dev->of_node, "qcom,ipq9574-ppe"))
++	if (!ppe_dev->variant->num_ds_nodes)
+ 		return 0;
+ 	provider = kzalloc(sizeof(*provider), GFP_KERNEL);
+ 	if (!provider)
+@@ -1170,8 +1169,7 @@
+ 	/* Ring 0 is reserved; IPQ9574 host RX fill rings start at 4, leaving
+ 	 * rings 1..3 for three discrete radios. IPQ5332 exposes two DS rings.
+ 	 */
+-	provider->num_nodes = of_device_is_compatible(ppe_dev->dev->of_node,
+-						    "qcom,ipq9574-ppe") ? 3 : 2;
++	provider->num_nodes = ppe_dev->variant->num_ds_nodes;
+ 	/* QSDK's SPF-bypass service retains L3/flow lookup, but prevents
+ 	 * bridge forwarding of unauthorised/missing wireless flows.
+ 	 */
