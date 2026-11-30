@@ -1,5 +1,5 @@
 From: Felix Fietkau <nbd@nbd.name>
-Date: Thu, 05 Nov 2026 15:55:19 +0800
+Date: Sun, 29 Nov 2026 23:39:30 +0800
 Subject: [PATCH] wifi: mac80211: estimate expected throughput when the driver omits it
 
 Create ieee80211_rate_expected_tx_airtime helper function, which returns
@@ -10,14 +10,26 @@ Estimate the tx throughput based on the expected per-packet tx time. This
 is useful for mesh implementations that rely on expected throughput, e.g.
 802.11s or batman-adv.
 
+Preserve the full intermediate product in the expected-transmit-time
+helper before dividing it.
+
+Split from:
+  604-mac80211-fix-airtime-estimate-overflow.patch - wifi: mac80211: fix airtime estimate overflow
+
 Merged from:
+  360-mac80211-throughput-estimation.patch - wifi: mac80211: estimate expected throughput when the driver omits it
+  604-mac80211-fix-airtime-estimate-overflow.patch - wifi: mac80211: fix airtime estimate overflow
+
+Previous merged from (360-mac80211-throughput-estimation.patch):
   360-mac80211-factor-out-part-of-ieee80211_calc_expected_.patch
   361-mac80211-estimate-expected-throughput-if-not-provide.patch
 
-Based on work by:
-  Felix Fietkau <nbd@nbd.name>
+Previous merged from (604-mac80211-fix-airtime-estimate-overflow.patch):
+  523-wifi-mac80211-compute-the-airtime-estimate-in-64-bits.patch (edb7d7d2f010)
+  525-wifi-mac80211-clamp-the-AQL-airtime-estimate-before-narrowing-it.patch (226f87dac6b5)
 
 Signed-off-by: Felix Fietkau <nbd@nbd.name>
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/net/mac80211/airtime.c
@@ -31,7 +43,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		return -1;
  
  	if (rate->flags & IEEE80211_TX_RC_160_MHZ_WIDTH)
-@@ -753,6 +753,53 @@ u32 ieee80211_calc_tx_airtime(struct iee
+@@ -753,6 +753,52 @@ u32 ieee80211_calc_tx_airtime(struct iee
  }
  EXPORT_SYMBOL_GPL(ieee80211_calc_tx_airtime);
  
@@ -75,8 +87,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	else
 +		agg_shift = 6;
 +
-+	duration *= len;
-+	duration /= AVG_PKT_SIZE;
++	duration = div_u64(mul_u32_u32(duration, len), AVG_PKT_SIZE);
 +	duration += (overhead * 1024 >> agg_shift);
 +
 +	return duration;
@@ -85,7 +96,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  u32 ieee80211_calc_expected_tx_airtime(struct ieee80211_hw *hw,
  				       struct ieee80211_vif *vif,
  				       struct ieee80211_sta *pubsta,
-@@ -775,45 +822,15 @@ u32 ieee80211_calc_expected_tx_airtime(s
+@@ -775,45 +821,15 @@ u32 ieee80211_calc_expected_tx_airtime(s
  	if (pubsta) {
  		struct sta_info *sta = container_of(pubsta, struct sta_info,
  						    sta);

@@ -1,5 +1,5 @@
 From: Felix Fietkau <nbd@nbd.name>
-Date: Thu, 05 Nov 2026 15:55:19 +0800
+Date: Sun, 29 Nov 2026 23:39:30 +0800
 Subject: [PATCH] wifi: mac80211: account broadcast AQL and expose pending TXQ airtime
 
 Excessive broadcast traffic with little competing unicast traffic can
@@ -11,14 +11,22 @@ Add a function to allow drivers to query the pending AQL airtime for a
 given txq, for both unicast and broadcast. This will be used for mt76 to
 limit buffering in AP mode for power-save stations.
 
+Return pending AQL charges from freed Ethernet-encapsulated frames using
+the original interface to find the station.
+
 Merged from:
+  320-mac80211-aql-accounting-contracts.patch - wifi: mac80211: account broadcast AQL and expose pending TXQ airtime
+  603-mac80211-return-pending-airtime-for-freed-8023-frames.patch - wifi: mac80211: return pending airtime for freed 802.3 frames
+
+Previous merged from (320-mac80211-aql-accounting-contracts.patch):
   320-mac80211-add-AQL-support-for-broadcast-packets.patch
   321-wifi-mac80211-add-ieee80211_txq_aql_pending.patch
 
-Based on work by:
-  Felix Fietkau <nbd@nbd.name>
+Previous split from (603-mac80211-return-pending-airtime-for-freed-8023-frames.patch):
+  cf495c344322 (mac80211: return the airtime of a freed 802.3 frame to its station)
 
 Signed-off-by: Felix Fietkau <nbd@nbd.name>
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/include/net/cfg80211.h
@@ -180,7 +188,28 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
 --- a/net/mac80211/status.c
 +++ b/net/mac80211/status.c
-@@ -774,7 +774,7 @@ static void ieee80211_report_used_skb(st
+@@ -766,15 +766,26 @@ static void ieee80211_report_used_skb(st
+ 		acked = false;
+ 
+ 	if (tx_time_est) {
+-		struct sta_info *sta;
++		struct sta_info *sta = NULL;
+ 
+ 		rcu_read_lock();
+ 
+-		sta = sta_info_get_by_addrs(local, hdr->addr1, hdr->addr2);
++		if (info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) {
++			struct ieee80211_sub_if_data *sdata = NULL;
++
++			if (skb->dev)
++				sdata = ieee80211_sdata_from_skb(local, skb);
++			if (!sdata ||
++			    ieee80211_lookup_ra_sta(sdata, skb, &sta, false) ||
++			    IS_ERR(sta))
++				sta = NULL;
++		} else {
++			sta = sta_info_get_by_addrs(local, hdr->addr1, hdr->addr2);
++		}
  		ieee80211_sta_update_pending_airtime(local, sta,
  						     skb_get_queue_mapping(skb),
  						     tx_time_est,
@@ -189,7 +218,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		rcu_read_unlock();
  	}
  
-@@ -1186,10 +1186,11 @@ void ieee80211_tx_status_ext(struct ieee
+@@ -1186,10 +1197,11 @@ void ieee80211_tx_status_ext(struct ieee
  		/* Do this here to avoid the expensive lookup of the sta
  		 * in ieee80211_report_used_skb().
  		 */
