@@ -1,15 +1,29 @@
 From: Suruchi Agarwal <quic_suruchia@quicinc.com>
-Date: Wed, 11 Nov 2026 16:11:45 +0800
+Date: Sun, 29 Nov 2026 23:39:30 +0800
 Subject: [PATCH] net: ppe: implement EDMA TX rings and completion
 
 Provide transmit ring setup and completion in the final base-driver form without a separate blanket PPE rewrite.
 
+Program the validated transmit mitigation timer when configuring
+completion rings.
+
+Use software segmentation for short TCP GSO when introducing the
+descriptor MSS constraints.
+
 Split from:
+  0644-02-net-ethernet-qualcomm-ppe-use-configured-mitigation-timers.patch - net: ethernet: qualcomm: ppe: use configured mitigation timers
+
+Merged from:
+  0334-net-ppe-edma-tx-datapath.patch - net: ppe: implement EDMA TX rings and completion
+  0644-02-net-ethernet-qualcomm-ppe-use-configured-mitigation-timers.patch - net: ethernet: qualcomm: ppe: use configured mitigation timers
+  0695-net-ppe-fall-back-to-software-for-short-TCP-GSO.patch - net: ethernet: qualcomm: ppe: fall back for short TCP GSO
+
+Previous split from (0334-net-ppe-edma-tx-datapath.patch):
   0334-net-ethernet-qualcomm-Add-Tx-Ethernet-DMA-support.patch - net: ethernet: qualcomm: Add Tx Ethernet DMA support
   0337-net-ppe-edma-runtime-tuning.patch - net: ethernet: qualcomm: expose EDMA driver and RPS tuning
   0342-net-qualcomm-Update-IPQ9574-PPE-driver.patch - net: qualcomm: Update IPQ9574 PPE driver
 
-Merged from:
+Previous merged from (0334-net-ppe-edma-tx-datapath.patch):
   0334-net-ethernet-qualcomm-Add-Tx-Ethernet-DMA-support.patch - net: ethernet: qualcomm: Add Tx Ethernet DMA support
   0337-net-ppe-edma-runtime-tuning.patch - net: ethernet: qualcomm: expose EDMA driver and RPS tuning
   0342-net-qualcomm-Update-IPQ9574-PPE-driver.patch - net: qualcomm: Update IPQ9574 PPE driver
@@ -218,13 +232,13 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	if (edma_tx_mitigation_pkt_cnt < EDMA_TX_MITIGATION_PKT_CNT_MIN ||
 +	    edma_tx_mitigation_pkt_cnt > EDMA_TX_MITIGATION_PKT_CNT_MAX) {
 +		pr_err("Invalid Tx mitigation packet count configured:%d for ring:%d. Using the default packet counter value:%d\n",
-+		       edma_tx_mitigation_timer, txcmpl_ring->id,
++		       edma_tx_mitigation_pkt_cnt, txcmpl_ring->id,
 +		       EDMA_TX_MITIGATION_PKT_CNT_DEF);
 +		edma_tx_mitigation_pkt_cnt = EDMA_TX_MITIGATION_PKT_CNT_DEF;
 +	}
 +
 +	/* Configure the Mitigation timer. */
-+	data = EDMA_MICROSEC_TO_TIMER_UNIT(EDMA_TX_MITIGATION_TIMER_DEF,
++	data = EDMA_MICROSEC_TO_TIMER_UNIT(edma_tx_mitigation_timer,
 +					   ppe_dev->clk_rate / MHZ);
 +	data = ((data & EDMA_TX_MOD_TIMER_INIT_MASK)
 +		<< EDMA_TX_MOD_TIMER_INIT_SHIFT);
@@ -754,6 +768,24 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +void edma_cfg_tx_rings_disable(u32 port_id);
 +void edma_cfg_tx_fill_per_port_tx_map(struct net_device *netdev, u32 macid);
 +#endif
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_port.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_port.c
+@@ -177,10 +177,14 @@ static int edma_port_change_mtu(struct n
+ 	return ppe_port_set_maxframe(port_priv->ppe_port, mtu);
+ }
+ 
+-static netdev_features_t edma_port_feature_check(__maybe_unused struct sk_buff *skb,
++static netdev_features_t edma_port_feature_check(struct sk_buff *skb,
+ 						 __maybe_unused struct net_device *netdev,
+ 						 netdev_features_t features)
+ {
++	if (skb_is_gso(skb) && skb_is_gso_tcp(skb) &&
++	    skb_shinfo(skb)->gso_size < EDMA_TX_TSO_MSS_MIN)
++		features &= ~(NETIF_F_TSO | NETIF_F_TSO6);
++
+ 	return features;
+ }
+ 
 --- /dev/null
 +++ b/drivers/net/ethernet/qualcomm/ppe/edma_tx.c
 @@ -0,0 +1,812 @@

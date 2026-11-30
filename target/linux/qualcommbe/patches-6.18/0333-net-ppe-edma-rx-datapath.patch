@@ -1,15 +1,25 @@
 From: Suruchi Agarwal <quic_suruchia@quicinc.com>
-Date: Wed, 11 Nov 2026 16:11:45 +0800
+Date: Sun, 29 Nov 2026 23:39:30 +0800
 Subject: [PATCH] net: ppe: implement EDMA RX rings and delivery
 
 Provide RX ring setup, receive delivery and steering configuration in the post-update form. Keep transmit mappings and completion handling in the TX unit.
 
+Program the validated receive mitigation timer when configuring RX
+rings.
+
 Split from:
+  0644-02-net-ethernet-qualcomm-ppe-use-configured-mitigation-timers.patch - net: ethernet: qualcomm: ppe: use configured mitigation timers
+
+Merged from:
+  0333-net-ppe-edma-rx-datapath.patch - net: ppe: implement EDMA RX rings and delivery
+  0644-02-net-ethernet-qualcomm-ppe-use-configured-mitigation-timers.patch - net: ethernet: qualcomm: ppe: use configured mitigation timers
+
+Previous split from (0333-net-ppe-edma-rx-datapath.patch):
   0333-net-ethernet-qualcomm-Add-Rx-Ethernet-DMA-support.patch - net: ethernet: qualcomm: Add Rx Ethernet DMA support
   0337-net-ppe-edma-runtime-tuning.patch - net: ethernet: qualcomm: expose EDMA driver and RPS tuning
   0342-net-qualcomm-Update-IPQ9574-PPE-driver.patch - net: qualcomm: Update IPQ9574 PPE driver
 
-Merged from:
+Previous merged from (0333-net-ppe-edma-rx-datapath.patch):
   0333-net-ethernet-qualcomm-Add-Rx-Ethernet-DMA-support.patch - net: ethernet: qualcomm: Add Rx Ethernet DMA support
   0337-net-ppe-edma-runtime-tuning.patch - net: ethernet: qualcomm: expose EDMA driver and RPS tuning
   0342-net-qualcomm-Update-IPQ9574-PPE-driver.patch - net: qualcomm: Update IPQ9574 PPE driver
@@ -217,13 +227,13 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	if (edma_rx_mitigation_pkt_cnt < EDMA_RX_MITIGATION_PKT_CNT_MIN ||
 +	    edma_rx_mitigation_pkt_cnt > EDMA_RX_MITIGATION_PKT_CNT_MAX) {
 +		pr_err("Invalid Rx mitigation packet count configured:%d for ring:%d. Using the default packet counter value:%d\n",
-+		       edma_rx_mitigation_timer, rxdesc_ring->ring_id,
++		       edma_rx_mitigation_pkt_cnt, rxdesc_ring->ring_id,
 +			EDMA_RX_MITIGATION_PKT_CNT_DEF);
 +		edma_rx_mitigation_pkt_cnt = EDMA_RX_MITIGATION_PKT_CNT_DEF;
 +	}
 +
 +	/* Configure the Mitigation timer */
-+	data = EDMA_MICROSEC_TO_TIMER_UNIT(EDMA_RX_MITIGATION_TIMER_DEF,
++	data = EDMA_MICROSEC_TO_TIMER_UNIT(edma_rx_mitigation_timer,
 +					   ppe_dev->clk_rate / MHZ);
 +	data = ((data & EDMA_RX_MOD_TIMER_INIT_MASK)
 +			<< EDMA_RX_MOD_TIMER_INIT_SHIFT);
