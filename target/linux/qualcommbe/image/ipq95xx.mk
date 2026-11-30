@@ -7,8 +7,7 @@ define Device/8devices_kiwi-dvk
 	DEVICE_MODEL := Kiwi-DVK
 	DEVICE_DTS_CONFIG := config@8dev-kiwi
 	SOC := ipq9570
-	DEVICE_PACKAGES := kmod-ath12k ath12k-firmware-qcn9274 \
-		ipq-wifi-8devices_kiwi f2fsck mkf2fs kmod-sfp \
+	DEVICE_PACKAGES := ipq-wifi-8devices_kiwi kmod-sfp \
 		kmod-phy-maxlinear kmod-phy-realtek rtl826x-firmware
 	IMAGE/factory.bin := qsdk-ipq-factory-nor
 endef
@@ -21,10 +20,10 @@ define Device/arista_c-460
 	DEVICE_MODEL := C-460
 	DEVICE_DTS := ipq9574-arista-c-460
 	SOC := ipq9574
-	DEVICE_PACKAGES := arista-gnss arista-platform f2fsck ipq-wifi-arista_c-460 \
-		kmod-ath11k-pci kmod-ath12k kmod-gpio-pca953x kmod-phy-realtek kmod-rtc-pcf85363 \
-		kmod-tpm-tis-spi kmod-usb-storage mkf2fs rtl826x-firmware bluetooth-uart \
-		ath11k-firmware-qcn9074-ddwrt ath12k-firmware-qcn9274-ddwrt arista-led
+	DEVICE_PACKAGES := arista-gnss arista-platform ipq-wifi-arista_c-460 \
+		kmod-ath11k-pci kmod-gpio-pca953x kmod-phy-realtek kmod-rtc-pcf85363 \
+		kmod-tpm-tis-spi kmod-usb-storage rtl826x-firmware bluetooth-uart \
+		ath11k-firmware-qcn9074-ddwrt arista-led
 endef
 TARGET_DEVICES += arista_c-460
 
@@ -40,7 +39,7 @@ define Device/askey_sbe1v1k
 	DEVICE_DTS_CONFIG := config@rtq7300t-rev0
 	KERNEL_LOADADDR := 0x42200000
 	SOC := ipq9570
-	DEVICE_PACKAGES := ipq-wifi-askey_sbe1v1k ath12k-firmware-qcn9274-ddwrt \
+	DEVICE_PACKAGES := ipq-wifi-askey_sbe1v1k \
 		kmod-hwmon-pwmfan kmod-leds-pwm kmod-phy-realtek rtl826x-firmware
 endef
 TARGET_DEVICES += askey_sbe1v1k
@@ -51,7 +50,7 @@ define Device/linksys_ln6001
 	DEVICE_MODEL := LN6001
 	DEVICE_DTS := ipq9554-linksys-ln6001
 	SOC := ipq9554
-	DEVICE_PACKAGES += bluetooth-uart kmod-leds-pwm kmod-fs-f2fs mkf2fs f2fsck
+	DEVICE_PACKAGES += -kmod-ath12k bluetooth-uart kmod-leds-pwm
 	IMAGE/sysupgrade.bin/squashfs := append-rootfs | pad-to 64k | \
 		check-size 128m | sysupgrade-tar rootfs=$$$$@ | append-metadata
 endef
@@ -82,8 +81,8 @@ define Device/nokia_beacon-10
 	KERNEL_SIZE := 10240k
 	SOC := ipq9574
 	SUPPORTED_DEVICES += nokia,beacon-10
-	DEVICE_PACKAGES := -kmod-ath12k kmod-ath11k-ahb kmod-ath11k-pci \
-		ath11k-firmware-ipq9574-ddwrt ath11k-firmware-qcn9074-ddwrt \
+	DEVICE_PACKAGES := -kmod-ath12k -ath12k-firmware-qcn9274-ddwrt \
+		kmod-ath11k-ahb kmod-ath11k-pci ath11k-firmware-qcn9074-ddwrt \
 		ipq-wifi-nokia_beacon-10 kmod-phy-realtek rtl826x-firmware
 	IMAGE/factory.bin := append-kernel | pad-to $$(KERNEL_SIZE) | append-rootfs | append-metadata
 endef
@@ -96,8 +95,7 @@ define Device/xiaomi_be7000-common
 	DEVICE_DTS_CONFIG := config@al02-c6
 	BLOCKSIZE := 128k
 	PAGESIZE := 2048
-	DEVICE_PACKAGES := kmod-ath11k-ahb ath11k-firmware-ipq9574-ddwrt \
-		ath12k-firmware-qcn9274-ddwrt kmod-usb-storage uboot-envtools
+	DEVICE_PACKAGES := kmod-ath11k-ahb kmod-usb-storage
 endef
 
 define Device/xiaomi_be7000
@@ -126,8 +124,7 @@ define Device/xiaomi_be10000-common
 	DEVICE_DTS_CONFIG := config@al02-c4
 	BLOCKSIZE := 128k
 	PAGESIZE := 2048
-	DEVICE_PACKAGES := ath12k-firmware-qcn9274-ddwrt \
-		kmod-phy-aquantia kmod-sfp kmod-usb-storage uboot-envtools
+	DEVICE_PACKAGES := kmod-sfp kmod-usb-storage
 endef
 
 define Device/xiaomi_be10000
