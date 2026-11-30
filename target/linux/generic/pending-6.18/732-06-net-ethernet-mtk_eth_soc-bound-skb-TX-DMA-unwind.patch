@@ -1,0 +1,73 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Mon, 30 Nov 2026 21:53:21 +0800
+Subject: [PATCH] net: ethernet: mtk_eth_soc: bound skb TX DMA unwind
+
+The fraglist TX mapper tracks the last descriptor in state.txd.
+The error loop stops before that descriptor for a multi-descriptor
+packet. When the first descriptor is also the last, the loop instead
+wraps around the entire ring. It can unmap and free other packets while
+the TX completion poll is still processing them.
+
+Unwind the recorded descriptor count, including the last descriptor.
+If reservation fails after a DMA map, release the mapping that was
+never recorded in the ring. Skip already unmapped buffers so teardown
+does not unmap their stale DMA lengths again.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+---
+
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -1416,6 +1416,9 @@
+ static void mtk_tx_unmap(struct mtk_eth *eth, struct mtk_tx_buf *tx_buf,
+ 			 struct xdp_frame_bulk *bq, bool napi)
+ {
++	if (!tx_buf->data)
++		return;
++
+ 	if (dma_unmap_len(tx_buf, dma_len0)) {
+ 		dma_unmap_page(eth->dma_dev,
+ 			       dma_unmap_addr(tx_buf, dma_addr0),
+@@ -1431,7 +1434,7 @@
+ 			       DMA_TO_DEVICE);
+ 	}
+ 
+-	if (tx_buf->data && tx_buf->data != (void *)MTK_DMA_DUMMY_DESC) {
++	if (tx_buf->data != (void *)MTK_DMA_DUMMY_DESC) {
+ 		if (tx_buf->type == MTK_TYPE_SKB) {
+ 			struct sk_buff *skb = tx_buf->data;
+ 
+@@ -1604,8 +1607,12 @@
+ 	if (state->nbuf &&
+ 	    (MTK_HAS_CAPS(soc->caps, MTK_QDMA) || (state->nbuf & 1) == 0)) {
+ 		txd = mtk_qdma_phys_to_virt(ring, txd->txd2);
+-		if (txd == ring->last_free)
+-			return -1;
++		if (txd == ring->last_free) {
++			/* This mapping is not yet recorded in the ring. */
++			dma_unmap_page(eth->dma_dev, txd_info->addr,
++				       txd_info->size, DMA_TO_DEVICE);
++			return -ENOSPC;
++		}
+ 
+ 		mtk_tx_map_set_txd(state, ring, soc, txd);
+ 		state->ndesc++;
+@@ -1839,7 +1846,8 @@
+ 	return 0;
+ 
+ err_dma:
+-	do {
++	/* Include the last descriptor prepared for this skb. */
++	for (i = 0; i < state.ndesc; i++) {
+ 		struct mtk_tx_dma *itxd_pdma = qdma_to_pdma(ring, itxd);
+ 		struct mtk_tx_buf *itx_buf;
+ 
+@@ -1853,7 +1861,7 @@
+ 			itxd_pdma->txd2 = TX_DMA_DESP2_DEF;
+ 
+ 		itxd = mtk_qdma_phys_to_virt(ring, itxd->txd2);
+-	} while (itxd != state.txd);
++	}
+ 
+ 	return -ENOMEM;
+ }
