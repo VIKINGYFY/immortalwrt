@@ -1,16 +1,20 @@
 From: Julius Bairaktaris <julius@bairaktaris.de>
-Date: Thu, 05 Nov 2026 15:55:19 +0800
-Subject: [PATCH] wifi: ath11k: do not warn about HTT event 48
+Date: Sun, 29 Nov 2026 23:43:56 +0800
+Subject: [PATCH] wifi: ath11k: identify the PPDU ID format indication
 
-The NSS offload firmware periodically sends HTT T2H message type 48
-(0x30) on every radio start; the driver has no consumer for it and
-logged "htt event 48 not handled" at warning level on each occurrence.
-Give the type a name and drop it quietly.
+HTT event 0x30 describes the bit layout of a PPDU ID on the firmware.
+ath11k compares whole IDs, so consume the indication as before and
+use the firmware ABI name in the dispatch table.
 
-Adapted to the local backports stack; no NSS datapath is introduced.
+Merged from:
+  991-wifi-ath11k-do-not-warn-about-htt-event-48.patch
+  d5ea53528c6a03f6f4269acf1d03134f378c4500 (JB HTT PPDU ID format indication)
+
+Link: https://github.com/JuliusBairaktaris/openwrt-ppe-nss/commit/d5ea53528c6a03f6f4269acf1d03134f378c4500
 
 Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 Signed-off-by: ViKing <viking.yfy@qq.com>
+
 ---
 --- a/drivers/net/wireless/ath/ath11k/dp.h
 +++ b/drivers/net/wireless/ath/ath11k/dp.h
@@ -18,7 +22,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	HTT_T2H_MSG_TYPE_PPDU_STATS_IND = 0x1d,
  	HTT_T2H_MSG_TYPE_EXT_STATS_CONF = 0x1c,
  	HTT_T2H_MSG_TYPE_BKPRESSURE_EVENT_IND = 0x24,
-+	HTT_T2H_MSG_TYPE_NSS_PERIODIC_STATS = 0x30,
++	HTT_T2H_MSG_TYPE_PPDU_ID_FMT_IND = 0x30,
  };
  
  #define HTT_TARGET_VERSION_MAJOR 3
@@ -28,9 +32,9 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	case HTT_T2H_MSG_TYPE_BKPRESSURE_EVENT_IND:
  		ath11k_htt_backpressure_event_handler(ab, skb);
  		break;
-+	case HTT_T2H_MSG_TYPE_NSS_PERIODIC_STATS:
-+		/* Periodic indication from the NSS offload firmware; this
-+		 * driver has nothing to feed it into, drop it quietly.
++	case HTT_T2H_MSG_TYPE_PPDU_ID_FMT_IND:
++		/* Firmware reports the layout of its PPDU IDs.
++		 * The driver only compares whole IDs.
 +		 */
 +		break;
  	default:
