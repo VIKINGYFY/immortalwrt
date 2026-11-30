@@ -1,0 +1,77 @@
+From: Alex Rau <alex@retroduction.org>
+Date: Mon, 30 Nov 2026 09:35:41 +0800
+Subject: [PATCH] net: ethernet: qualcomm: ppe: spread EDMA ring IRQs over CPU cores
+
+Match ordinary receive interrupt placement to the PPE per-CPU hash
+queues. Distribute transmit completion interrupts according to the
+queues consumed by BQL and the transmit wake path.
+
+Install affinity after requesting each ring IRQ and clear its hint on
+the shared unregister path. Keep Direct Switch IRQs on their own
+registration path and allow userspace affinity overrides.
+
+Link: https://github.com/openwrt/openwrt/pull/26741
+Signed-off-by: Alex Rau <alex@retroduction.org>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/edma.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma.c
+@@ -7,7 +7,9 @@
+   */
+ 
+ #include <linux/clk.h>
++#include <linux/cpumask.h>
+ #include <linux/delay.h>
++#include <linux/interrupt.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/netdevice.h>
+@@ -477,6 +479,7 @@
+ 	while (edma_ctx->rxdesc_irqs_registered) {
+ 		i = --edma_ctx->rxdesc_irqs_registered;
+ 		synchronize_irq(edma_ctx->intr_info.intr_rx[i]);
++		irq_update_affinity_hint(edma_ctx->intr_info.intr_rx[i], NULL);
+ 		free_irq(edma_ctx->intr_info.intr_rx[i],
+ 			 &edma_ctx->rx_rings[i]);
+ 	}
+@@ -484,6 +487,7 @@
+ 	while (edma_ctx->txcmpl_irqs_registered) {
+ 		i = --edma_ctx->txcmpl_irqs_registered;
+ 		synchronize_irq(edma_ctx->intr_info.intr_txcmpl[i]);
++		irq_update_affinity_hint(edma_ctx->intr_info.intr_txcmpl[i], NULL);
+ 		free_irq(edma_ctx->intr_info.intr_txcmpl[i],
+ 			 &edma_ctx->txcmpl_rings[i]);
+ 	}
+@@ -508,6 +512,8 @@
+ 		return -ENOMEM;
+ 
+ 	for (i = 0; i < txcmpl->num_rings; i++) {
++		unsigned int cpu = i % num_possible_cpus();
++
+ 		edma_txcmpl_irq_name[i] = kzalloc(EDMA_IRQ_NAME_SIZE, GFP_KERNEL);
+ 		if (!edma_txcmpl_irq_name[i]) {
+ 			ret = -ENOMEM;
+@@ -530,6 +536,11 @@
+ 		}
+ 		edma_ctx->txcmpl_irqs_registered++;
+ 
++		/* Match the TX completion ring's netdev queue index. */
++		if (cpu < nr_cpu_ids && cpu_online(cpu))
++			irq_set_affinity_and_hint(edma_ctx->intr_info.intr_txcmpl[i],
++						  cpumask_of(cpu));
++
+ 		pr_debug("TXCMPL ring: %d IRQ:%d request success: %s\n",
+ 			 txcmpl->ring_start + i,
+ 			 edma_ctx->intr_info.intr_txcmpl[i],
+@@ -567,6 +578,11 @@
+ 		}
+ 		edma_ctx->rxdesc_irqs_registered++;
+ 
++		/* edma_cfg_rx_rps_hash_map() routes CPU i's PPE queues to ring i. */
++		if (i < nr_cpu_ids && cpu_online(i))
++			irq_set_affinity_and_hint(edma_ctx->intr_info.intr_rx[i],
++						  cpumask_of(i));
++
+ 		pr_debug("RXDESC ring: %d IRQ:%d request success: %s\n",
+ 			 rx->ring_start + i,
+ 			 edma_ctx->intr_info.intr_rx[i],

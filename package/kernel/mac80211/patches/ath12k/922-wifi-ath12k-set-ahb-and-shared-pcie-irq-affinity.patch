@@ -1,0 +1,188 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Mon, 30 Nov 2026 09:37:50 +0800
+Subject: [PATCH] wifi: ath12k: assign AHB and shared PCIe data IRQ affinity
+
+Set defaults for registered AHB destination, completion and error
+vectors. QCN9274 on boards with an enabled IPQ5332 AHB radio shares
+the upper two cores, using each MSI vector's index for the placement.
+Keep the existing PCIe ring policy on other devices and keep the
+single-vector and no-affinity fallbacks.
+
+Install hints in the IRQ owners and clear them before freeing the IRQs.
+
+Merged from:
+  40-smp-affinity - IPQ5332 WLAN IRQ placement
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/ahb.c
++++ b/drivers/net/wireless/ath/ath12k/ahb.c
+@@ -6,6 +6,7 @@
+ 
+ #include <linux/dma-mapping.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/interrupt.h>
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+ #include <linux/platform_device.h>
+@@ -660,6 +661,46 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++static void ath12k_ahb_clear_irq_hint(void *data)
++{
++	irq_update_affinity_hint((uintptr_t)data, NULL);
++}
++
++static int ath12k_ahb_set_irq_affinity(struct ath12k_base *ab, int irq,
++				      int index)
++{
++	unsigned int cpu;
++	int ret;
++
++	switch (index) {
++	case reo2host_destination_ring4 ... reo2host_destination_ring1:
++		cpu = reo2host_destination_ring1 - index;
++		break;
++	case wbm2host_tx_completions_ring4 ... wbm2host_tx_completions_ring1:
++		cpu = wbm2host_tx_completions_ring1 - index;
++		break;
++	case reo2host_exception:
++	case wbm2host_rx_release:
++	case reo2host_status:
++		cpu = 3;
++		break;
++	default:
++		return 0;
++	}
++
++	if (cpu >= nr_cpu_ids || !cpu_online(cpu) || !irq_can_set_affinity(irq))
++		return 0;
++
++	/* Register after devm_request_irq() so cleanup runs before free_irq(). */
++	ret = devm_add_action_or_reset(ab->dev, ath12k_ahb_clear_irq_hint,
++				       (void *)(uintptr_t)irq);
++	if (ret)
++		return ret;
++
++	irq_set_affinity_and_hint(irq, cpumask_of(cpu));
++	return 0;
++}
++
+ static int ath12k_ahb_config_ext_irq(struct ath12k_base *ab)
+ {
+ 	const struct ath12k_hw_ring_mask *ring_mask;
+@@ -752,6 +793,9 @@
+ 				ath12k_warn(ab, "failed request_irq for %d\n", irq);
+ 				return ret;
+ 			}
++			ret = ath12k_ahb_set_irq_affinity(ab, irq, irq_idx);
++			if (ret)
++				return ret;
+ 		}
+ 	}
+ 
+--- a/drivers/net/wireless/ath/ath12k/pci.c
++++ b/drivers/net/wireless/ath/ath12k/pci.c
+@@ -7,6 +7,7 @@
+ #include <linux/module.h>
+ #include <linux/interrupt.h>
+ #include <linux/msi.h>
++#include <linux/of.h>
+ #include <linux/pci.h>
+ #include <linux/time.h>
+ #include <linux/vmalloc.h>
+@@ -315,6 +316,24 @@
+ 	ath12k_mhi_set_mhictrl_reset(ab);
+ }
+ 
++static bool ath12k_pci_shares_ipq5332_cpus(struct ath12k_base *ab)
++{
++	struct device_node *node;
++
++	if (ab->hw_rev != ATH12K_HW_QCN9274_HW10 &&
++	    ab->hw_rev != ATH12K_HW_QCN9274_HW20)
++		return false;
++
++	for_each_compatible_node(node, NULL, "qcom,ipq5332-wifi") {
++		if (!of_device_is_available(node))
++			continue;
++		of_node_put(node);
++		return true;
++	}
++
++	return false;
++}
++
+ static void ath12k_pci_free_ext_irq(struct ath12k_base *ab)
+ {
+ 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+@@ -338,12 +357,17 @@
+ 
+ static void ath12k_pci_free_irq(struct ath12k_base *ab)
+ {
++	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
++	bool shared_cpus = ath12k_pci_shares_ipq5332_cpus(ab);
+ 	int i, irq_idx;
+ 
+ 	for (i = 0; i < ab->hw_params->ce_count; i++) {
+ 		if (ath12k_ce_get_attr_flags(ab, i) & CE_ATTR_DIS_INTR)
+ 			continue;
+ 		irq_idx = ATH12K_PCI_IRQ_CE0_OFFSET + i;
++		if (shared_cpus &&
++		    test_bit(ATH12K_PCI_FLAG_MULTI_MSI_VECTORS, &ab_pci->flags))
++			irq_update_affinity_hint(ab->irq_num[irq_idx], NULL);
+ 		free_irq(ab->irq_num[irq_idx], &ab->ce.ce_pipe[i]);
+ 	}
+ 
+@@ -572,6 +596,7 @@
+ 	int i, j, n, ret, num_vectors = 0;
+ 	u32 user_base_data = 0, base_vector = 0, base_idx;
+ 	struct ath12k_ext_irq_grp *irq_grp;
++	bool shared_cpus = ath12k_pci_shares_ipq5332_cpus(ab);
+ 	bool threaded_napi = false;
+ 	int irq;
+ 
+@@ -649,8 +674,17 @@
+ 			if (!irq_grp->num_irq)
+ 				continue;
+ 			irq = ab->irq_num[irq_grp->irqs[0]];
+-			if (irq_can_set_affinity(irq))
++			if (!irq_can_set_affinity(irq))
++				continue;
++
++			if (shared_cpus) {
++				unsigned int cpu = 2 + i % 2;
++
++				if (cpu < nr_cpu_ids && cpu_online(cpu))
++					irq_set_affinity_and_hint(irq, cpumask_of(cpu));
++			} else {
+ 				ath12k_pci_ext_irq_set_affinity(ab, i, irq);
++			}
+ 		}
+ 	}
+ 
+@@ -725,6 +759,23 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (test_bit(ATH12K_PCI_FLAG_MULTI_MSI_VECTORS, &ab_pci->flags) &&
++	    ath12k_pci_shares_ipq5332_cpus(ab)) {
++		unsigned int vector;
++
++		/* A CE vector can carry several pipes. Set the hint once per
++		 * MSI vector, after all CE and DP requests have succeeded.
++		 */
++		for (vector = 0; vector < min(msi_data_count, msi_data_idx); vector++) {
++			unsigned int cpu = 2 + vector % 2;
++
++			irq = ath12k_pci_get_msi_irq(ab->dev, msi_irq_start + vector);
++			if (irq >= 0 && cpu < nr_cpu_ids && cpu_online(cpu) &&
++			    irq_can_set_affinity(irq))
++				irq_set_affinity_and_hint(irq, cpumask_of(cpu));
++		}
++	}
++
+ 	return 0;
+ }
+ 
