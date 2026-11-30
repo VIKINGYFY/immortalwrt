@@ -1,0 +1,153 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Mon, 30 Nov 2026 09:34:12 +0800
+Subject: [PATCH] firewall4: reconcile wireless flowtable devices on link changes
+
+Use the existing device and bridge resolvers to identify missing wireless
+flowtable members. Check under the same lock as rule replacement and
+reuse the normal transactional reload only when a member is missing.
+
+Run a single link watcher with the firewall service while offloading is
+enabled. Bridge attachment and interface rename can happen after the
+device is created, so use rtnetlink rather than the net add hotplug event.
+
+Merged from:
+  30-ppe-flowtable - wait for wireless devices to join the correct bridge
+  50-fw4-bridge-reload - refresh flowtables after AP recreation
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/root/etc/init.d/firewall
++++ b/root/etc/init.d/firewall
+@@ -9,12 +9,26 @@
+ 	procd_add_reload_data_trigger firewall
+ }
+ 
++flowtable_watch() {
++	case "$(uci -q get firewall.@defaults[0].flow_offloading)" in
++		1|on|true|yes) ;;
++		*) return 0 ;;
++	esac
++
++	procd_open_instance flowtable
++	procd_set_param command /usr/bin/ucode /usr/share/firewall4/flowtable-watch.uc
++	procd_set_param respawn
++	procd_set_param stderr 1
++	procd_close_instance
++}
++
+ restart() {
+-	fw4 restart
++	fw4 restart && rc_procd flowtable_watch
+ }
+ 
+ start_service() {
+ 	fw4 ${QUIET} start
++	flowtable_watch
+ }
+ 
+ stop_service() {
+@@ -22,7 +36,7 @@
+ }
+ 
+ reload_service() {
+-	fw4 reload
++	fw4 reload && rc_procd flowtable_watch
+ }
+ 
+ boot() {
+--- a/root/sbin/fw4
++++ b/root/sbin/fw4
+@@ -24,8 +24,17 @@
+ 			start)
+ 				[ -f $STATE ] && die "The fw4 firewall appears to be already loaded."
+ 			;;
+-			reload)
+-				[ ! -f $STATE ] && die "The fw4 firewall does not appear to be loaded."
++			reload|reload-offload)
++				if [ ! -f "$STATE" ]; then
++				[ "$1" = reload-offload ] && return 0
++				die "The fw4 firewall does not appear to be loaded."
++			fi
++			if [ "$1" = reload-offload ]; then
++				local check=0
++				ACTION=check-offload utpl -S "$MAIN" || check=$?
++				[ "$check" -eq 3 ] && return 0
++				[ "$check" -eq 0 ] || return "$check"
++			fi
+ 
+ 				# Reload ubus state only after saving the active state below.
+ 			;;
+@@ -167,7 +176,7 @@
+ done
+ 
+ case "$1" in
+-	start|reload)
++	start|reload|reload-offload)
+ 		start "$1"
+ 	;;
+ 	stop)
+--- a/root/usr/share/firewall4/main.uc
++++ b/root/usr/share/firewall4/main.uc
+@@ -142,6 +142,10 @@
+ case "print":
+ 	return render_ruleset(false);
+ 
++case "check-offload":
++	fw4.load(false);
++	exit(fw4.missing_wireless_flowtable_devices() ? 0 : 3);
++
+ case "reload-sets":
+ 	return reload_sets();
+ 
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -581,7 +581,7 @@
+ 		return v;
+ 	},
+ 
+-	resolve_offload_devices: function() {
++	resolve_offload_devices: function(probe_hw) {
+ 		if (!this.default_option("flow_offloading"))
+ 			return [];
+ 
+@@ -618,7 +618,7 @@
+ 
+ 		// the same devices serve a hardware flowtable: the software path
+ 		// takes the flows the hardware does not
+-		if (this.default_option("flow_offloading_hw") &&
++		if (probe_hw !== false && this.default_option("flow_offloading_hw") &&
+ 		    length(devices) && !nft_try_hw_offload(devices)) {
+ 			this.warn('Hardware flow offloading unavailable, falling back to software offloading');
+ 			this.state.defaults.flow_offloading_hw = false;
+@@ -627,6 +627,31 @@
+ 		return devices;
+ 	},
+ 
++	missing_wireless_flowtable_devices: function() {
++		let inet = this.resolve_offload_devices(false);
++		if (!length(inet))
++			return false;
++
++		let bridge = this.resolve_bridge_offload(inet).devices;
++		let active = { inet: [], bridge: [] };
++
++		for (let item in nft_json_command("list", "flowtables")) {
++			let ft = item.flowtable;
++			if (ft?.table != "fw4")
++				continue;
++
++			if ((ft.family == "inet" && ft.name == "ft") ||
++			    (ft.family == "bridge" && ft.name == "fb"))
++				active[ft.family] = to_array(ft.dev);
++		}
++
++		let missing = (devices, installed) => length(filter(devices, name =>
++			!(name in installed) &&
++			device_is_wireless(replace(name, /\.sta\*$/, "")))) > 0;
++
++		return missing(inet, active.inet) || missing(bridge, active.bridge);
++	},
++
+ 	check_set_types: function() {
+ 		let sets = {};
+ 
