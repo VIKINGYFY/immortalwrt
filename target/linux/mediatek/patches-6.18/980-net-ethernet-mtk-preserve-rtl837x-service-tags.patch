@@ -1,0 +1,56 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 03 Dec 2026 00:21:51 +0800
+Subject: [PATCH] net: ethernet: mtk: preserve RTL837x service tags
+
+RTL837x sends the DSA port identity as an on-wire 802.1ad VLAN header.
+Keep the header on the normal Ethernet path by disabling MediaTek's
+special-tag handling for this tag protocol in GDMA and TX descriptors.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -1576,6 +1576,17 @@
+ 	WRITE_ONCE(desc->txd4, data);
+ }
+ 
++static bool mtk_uses_special_tag(struct net_device *dev)
++{
++#if IS_ENABLED(CONFIG_NET_DSA)
++	/* The RTL837x tag is a standard service VLAN on the wire. */
++	return netdev_uses_dsa(dev) &&
++	       dev->dsa_ptr->tag_ops->proto != DSA_TAG_PROTO_RTL837X_8021AD;
++#else
++	return false;
++#endif
++}
++
+ static void mtk_tx_set_dma_desc_v2(struct net_device *dev, void *txd,
+ 				   struct mtk_tx_dma_desc_info *info)
+ {
+@@ -1618,7 +1629,7 @@
+ 		/* tx checksum offload */
+ 		if (info->csum)
+ 			data |= TX_DMA_CHKSUM_V2;
+-		if (mtk_is_netsys_v3_or_greater(eth) && netdev_uses_dsa(dev))
++		if (mtk_is_netsys_v3_or_greater(eth) && mtk_uses_special_tag(dev))
+ 			data |= TX_DMA_SPTAG_V3;
+ 	}
+ 	WRITE_ONCE(desc->txd5, data);
+@@ -3796,14 +3807,14 @@
+ 	val = mtk_r32(eth, MTK_GDMA_FWD_CFG(id));
+ 
+ 	/* default setup the forward port to send frame to PDMA */
+-	val &= ~0xffff;
++	val &= ~(0xffff | MTK_GDMA_SPECIAL_TAG);
+ 
+ 	/* Enable RX checksum */
+ 	val |= MTK_GDMA_ICS_EN | MTK_GDMA_TCS_EN | MTK_GDMA_UCS_EN;
+ 
+ 	val |= config;
+ 
+-	if (eth->netdev[id] && netdev_uses_dsa(eth->netdev[id]))
++	if (eth->netdev[id] && mtk_uses_special_tag(eth->netdev[id]))
+ 		val |= MTK_GDMA_SPECIAL_TAG;
+ 
+ 	mtk_w32(eth, val, MTK_GDMA_FWD_CFG(id));
