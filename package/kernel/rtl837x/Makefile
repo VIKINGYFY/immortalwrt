@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=dsa-rtl837x
-PKG_VERSION:=20261202
+PKG_VERSION:=20261203
 PKG_RELEASE:=1
 
 PKG_SOURCE_PROTO:=git
@@ -24,7 +24,7 @@ include $(INCLUDE_DIR)/package.mk
 
 define KernelPackage/$(PKG_NAME)
   SUBMENU:=Network Devices
-  TITLE:=Realtek RTL8372N DSA switch driver
+  TITLE:=Realtek RTL837x DSA switch driver
   KCONFIG:=CONFIG_NET_DSA_TAG_RTL837X_8021AD
   FILES:= \
 	$(PKG_BUILD_DIR)/src/rtl8372n_dsa.ko \
