@@ -159,6 +159,12 @@ platform_do_upgrade() {
 	local board=$(board_name)
 
 	case "$board" in
+	beeconmini,seed-ac5s)
+		CI_KERNPART="kernel"
+		CI_ROOTPART="rootfs"
+		CI_DATAPART="rootfs_data"
+		emmc_do_upgrade "$1"
+		;;
 	abt,asr3000|\
 	acer,predator-w6x-ubootmod|\
 	asus,rt-ax59u-ubi|\
@@ -321,6 +327,7 @@ platform_do_upgrade() {
 		CI_UBIPART="ubi"
 		nand_do_upgrade "$1"
 		;;
+	beeconmini,seed-ac5s-nor|\
 	cudy,re3000-v1|\
 	cudy,wr3000-v1|\
 	kebidumei,ax3000-u22|\
@@ -533,6 +540,7 @@ platform_copy_config() {
 	acer,vero-w6m|\
 	airpi,ap3000m|\
 	arcadyan,mozart|\
+	beeconmini,seed-ac5s|\
 	benton,sn-r1|\
 	glinet,gl-be14000|\
 	glinet,gl-mt2500|\

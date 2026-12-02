@@ -990,6 +990,32 @@ define Device/bazis_ax3000wm
 endef
 TARGET_DEVICES += bazis_ax3000wm
 
+define Device/beeconmini_seed-ac5s-common
+  DEVICE_VENDOR := BeeconMini
+  DEVICE_MODEL := SEED AC5S
+  DEVICE_DTS_DIR := ../dts
+  DEVICE_PACKAGES := bmgsw mkf2fs nvme-cli kmod-nvme \
+	mt7987-2p5g-phy-firmware kmod-phy-airoha-en8811h
+endef
+
+define Device/beeconmini_seed-ac5s
+  $(call Device/beeconmini_seed-ac5s-common)
+  DEVICE_DTS := mt7987a-beeconmini-seed-ac5s
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+endef
+TARGET_DEVICES += beeconmini_seed-ac5s
+
+define Device/beeconmini_seed-ac5s-nor
+  $(call Device/beeconmini_seed-ac5s-common)
+  DEVICE_VARIANT := (NOR)
+  DEVICE_DTS := mt7987a-beeconmini-seed-ac5s-nor
+  IMAGE_SIZE := 30336k
+  KERNEL_INITRAMFS := kernel-bin | lzma | \
+	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 64k
+  IMAGE/sysupgrade.bin := append-kernel | pad-to 128k | append-rootfs | pad-rootfs | check-size | append-metadata
+endef
+TARGET_DEVICES += beeconmini_seed-ac5s-nor
+
 define Device/benton_sn-r1
   DEVICE_VENDOR := Benton
   DEVICE_MODEL := SN-R1
