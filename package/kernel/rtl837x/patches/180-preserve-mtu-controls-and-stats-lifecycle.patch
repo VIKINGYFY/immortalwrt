@@ -1,5 +1,5 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Sat, 07 Nov 2026 22:33:07 +0800
+Date: Wed, 02 Dec 2026 23:14:20 +0800
 Subject: [PATCH] rtl837x: preserve mtu controls and stats lifecycle
 
 Keep dual VLAN-tag frame budgets, pause/ageing/port controls and tagger teardown while using upstream get_stats64 with BH-safe cache locking.
@@ -12,7 +12,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/src/rtl8372n.c
 +++ b/src/rtl8372n.c
-@@ -1390,25 +1390,19 @@ static int rtl8372n_port_set_bcast_flood
+@@ -1239,25 +1239,19 @@ static int rtl8372n_port_set_bcast_flood
  				      BIT(port), enable);
  }
  
@@ -45,7 +45,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  static int rtl8372n_port_pre_bridge_flags(struct dsa_switch *ds, int port,
-@@ -1976,6 +1970,67 @@ static int rtl8372n_setup_port(struct re
+@@ -2065,6 +2059,67 @@ static int rtl8372n_setup_port(struct re
  	return 0;
  }
  
@@ -113,7 +113,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static void rtl8372n_stats_update(struct realtek_priv *priv, int port)
  {
  	static const int idx[] = {
-@@ -2016,7 +2071,7 @@ static void rtl8372n_stats_update(struct
+@@ -2105,7 +2160,7 @@ static void rtl8372n_stats_update(struct
  	if (ret)
  		return;
  
@@ -122,7 +122,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	stats->rx_packets = cnt[RTL837X_MIB_ifInUcastPkts] +
  			    cnt[RTL837X_MIB_ifInMulticastPkts] +
-@@ -2043,7 +2098,7 @@ static void rtl8372n_stats_update(struct
+@@ -2132,7 +2187,7 @@ static void rtl8372n_stats_update(struct
  	stats->tx_window_errors = cnt[RTL837X_MIB_dot3StatsLateCollisions];
  	stats->tx_errors = stats->tx_aborted_errors + stats->tx_window_errors;
  
@@ -131,7 +131,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  static void rtl8372n_stats_poll(struct work_struct *work)
-@@ -2062,9 +2117,9 @@ static void rtl8372n_get_stats64(struct
+@@ -2151,9 +2206,9 @@ static void rtl8372n_get_stats64(struct
  	struct rtl8372n *chip_data = priv->chip_data;
  	struct rtl8372n_port *p = &chip_data->ports[port];
  
@@ -143,7 +143,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  static void rtl8372n_stats_start(struct dsa_switch *ds)
-@@ -2091,6 +2146,10 @@ static void rtl8372n_teardown(struct dsa
+@@ -2180,6 +2235,10 @@ static void rtl8372n_teardown(struct dsa
  
  	dsa_switch_for_each_available_port(dp, ds)
  		cancel_delayed_work_sync(&chip_data->ports[dp->index].mib_work);
@@ -154,7 +154,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  // TODO: init chip based on rtl837x_chip_info
-@@ -2271,6 +2330,10 @@ static const struct dsa_switch_ops rtl83
+@@ -2360,6 +2419,10 @@ static const struct dsa_switch_ops rtl83
  	.get_eth_phy_stats = rtl8372n_get_phy_stats,
  	.get_eth_mac_stats = rtl8372n_get_mac_stats,
  	.get_eth_ctrl_stats = rtl8372n_get_ctrl_stats,

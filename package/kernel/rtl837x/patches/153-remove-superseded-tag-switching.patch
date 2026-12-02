@@ -1,8 +1,10 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Sat, 07 Nov 2026 22:33:07 +0800
+Date: Wed, 02 Dec 2026 23:14:20 +0800
 Subject: [PATCH] rtl837x: remove superseded tag switching
 
 Remove superseded tag switching after wiring the existing native policy to upstream dev. Keep only one implementation for each responsibility.
+
+Keep the driver on the local fixed S-tag protocol, including after the upstream tag teardown update.
 
 Split from:
   package/kernel/rtl837x/patches/154-remove-superseded-private-vlan-helpers.patch ([PATCH] rtl8372n: remove superseded private VLAN helpers)
@@ -14,7 +16,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/src/rtl8372n.c
 +++ b/src/rtl8372n.c
-@@ -1183,76 +1183,6 @@ static int of_extra_init(struct dsa_swit
+@@ -1027,76 +1027,6 @@ static int of_extra_init(struct dsa_swit
  	return 0;
  }
  
@@ -91,7 +93,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static int rtl8372n_set_tag_8021q(struct dsa_switch *ds)
  {
  	struct realtek_priv *priv = ds->priv;
-@@ -1369,130 +1299,6 @@ static int rtl8372n_teardown_tag_8021q(s
+@@ -1213,140 +1143,6 @@ static int rtl8372n_teardown_tag_8021q(s
  	return 0;
  }
  
@@ -186,6 +188,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 -	return 0;
 -}
 -
+-/* TODO: fail rollback */
 -static int rtl8372n_change_tag_protocol(struct dsa_switch *ds,
 -					enum dsa_tag_protocol proto)
 -{
@@ -194,19 +197,28 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 -
 -	dev_dbg(priv->dev, "[%s]: proto: %d\n", __func__, proto);
 -
--	switch (proto) {
+-	switch (priv->tag_proto) {
 -	case DSA_TAG_PROTO_MXL862_8021Q:
+-		ret = rtl8372n_teardown_tag_8021q(ds);
+-		if (ret)
+-			return ret;
+-		break;
+-	case DSA_TAG_PROTO_RTL8_4:
 -		ret = rtl8372n_teardown_tag_rtl(ds);
 -		if (ret)
 -			return ret;
+-		break;
+-	default:
+-		break;
+-	}
+-
+-	switch (proto) {
+-	case DSA_TAG_PROTO_MXL862_8021Q:
 -		ret = rtl8372n_set_tag_8021q(ds);
 -		if (ret)
 -			return ret;
 -		break;
 -	case DSA_TAG_PROTO_RTL8_4:
--		ret = rtl8372n_teardown_tag_8021q(ds);
--		if (ret)
--			return ret;
 -		ret = rtl8372n_set_tag_rtl(ds);
 -		if (ret)
 -			return ret;
