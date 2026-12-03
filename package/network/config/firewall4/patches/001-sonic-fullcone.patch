@@ -1,23 +1,33 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Tue, 17 Nov 2026 11:56:00 +0800
-Subject: [PATCH] firewall4: add zone-scoped fullcone and honor router input policy
+Date: Thu, 03 Dec 2026 16:46:44 +0800
+Subject: [PATCH] firewall4: run DNAT rules before zone-scoped fullcone
 
-Gate fullcone with the global and zone settings, and probe kernel support.
-Use fullcone only for TCP, UDP, UDP-Lite and SCTP; other traffic retains
-ordinary masquerading. Apply the zone masquerade source/destination
-restrictions to mapping creation, and keep explicit DNAT rules first.
+Gate fullcone with the global and zone settings and probe kernel support.
+Use fullcone for TCP, UDP, UDP-Lite and SCTP and keep ordinary masquerading
+for other traffic. Apply zone masquerade restrictions to mapping creation.
+
+A prerouting fullcone lookup ends NAT evaluation even without a matching
+binding. Dispatch the zone's fullcone DNAT after the base dstnat includes
+so static redirects and dynamic port mappings such as UPnP take priority.
 
 Fullcone mappings, including locally originated mappings, do not authorize
-router input. In fullcone zones, accept only explicit redirects matching
-the original destination and their configured restrictions. Other local
-input must pass the zone traffic rules or input policy. Forwarded fullcone
-traffic and explicit local redirects retain their existing behavior.
+router input. In fullcone zones, accept explicit redirects matching their
+original destination and restrictions. Other local input must pass the zone
+traffic rules or input policy.
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/root/usr/share/firewall4/templates/ruleset.uc
 +++ b/root/usr/share/firewall4/templates/ruleset.uc
-@@ -227,7 +227,11 @@ table inet fw4 {
+@@ -3,6 +3,7 @@
+ 	let available_helpers = filter(fw4.helpers(), h => h.available);
+ 	let defined_ipsets = fw4.ipsets();
+ 	let zones_with_limits = filter(fw4.zones(), z => z.log_limit);
++	let fullcone_zones = filter(fw4.zones(), z => z.fullcone && (z.masq || z.masq6));
+ -%}
+ 
+ table inet fw4
+@@ -227,7 +228,11 @@
  {%  for (let rule in fw4.rules(`input_${zone.name}`)): %}
  		{%+ include("rule.uc", { fw4, zone, rule }) %}
  {%  endfor %}
@@ -30,20 +40,18 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		ct status dnat accept comment "!fw4: Accept port redirections"
  {%  endif %}
  {%  fw4.includes('chain-append', `input_${zone.name}`) %}
-@@ -333,6 +337,12 @@ table inet fw4 {
- {%   for (let redirect in fw4.redirects(`dstnat_${zone.name}`)): %}
- 		{%+ include("redirect.uc", { fw4, zone, redirect }) %}
- {%   endfor %}
-+{%   if (zone.masq && zone.fullcone): %}
-+		{%+ include("zone-fullcone.uc", { fw4, zone, family: 4, direction: "dstnat" }) %}
-+{%   endif %}
-+{%   if (zone.masq6 && zone.fullcone): %}
-+		{%+ include("zone-fullcone.uc", { fw4, zone, family: 6, direction: "dstnat" }) %}
-+{%   endif %}
- {%   fw4.includes('chain-append', `dstnat_${zone.name}`) %}
+@@ -308,6 +313,10 @@
+ {%  endif %}
+ {% endfor %}
+ {% fw4.includes('chain-append', 'dstnat') %}
++{# A fullcone lookup ends NAT evaluation even when it finds no binding. #}
++{% for (let zone in fullcone_zones): for (let rule in zone.match_rules): %}
++		{%+ include("zone-jump.uc", { fw4, zone, rule, direction: "fullcone_dstnat" }) %}
++{% endfor; endfor %}
  	}
  
-@@ -346,6 +356,9 @@ table inet fw4 {
+ 	chain srcnat {
+@@ -346,6 +355,9 @@
  {%   if (zone.masq): %}
  {%    for (let saddrs in zone.masq4_src_subnets): %}
  {%     for (let daddrs in zone.masq4_dest_subnets): %}
@@ -53,7 +61,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		{%+ include("zone-masq.uc", { fw4, zone, family: 4, saddrs, daddrs }) %}
  {%     endfor %}
  {%    endfor %}
-@@ -353,6 +366,9 @@ table inet fw4 {
+@@ -353,6 +365,9 @@
  {%   if (zone.masq6): %}
  {%    for (let saddrs in zone.masq6_src_subnets): %}
  {%     for (let daddrs in zone.masq6_dest_subnets): %}
@@ -63,6 +71,24 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		{%+ include("zone-masq.uc", { fw4, zone, family: 6, saddrs, daddrs }) %}
  {%     endfor %}
  {%    endfor %}
+@@ -363,6 +378,17 @@
+ {%  endif %}
+ {% endfor %}
+ 
++{% for (let zone in fullcone_zones): %}
++	chain fullcone_dstnat_{{ zone.name }} {
++{%  if (zone.masq): %}
++		{%+ include("zone-fullcone.uc", { fw4, zone, family: 4, direction: "dstnat" }) %}
++{%  endif %}
++{%  if (zone.masq6): %}
++		{%+ include("zone-fullcone.uc", { fw4, zone, family: 6, direction: "dstnat" }) %}
++{%  endif %}
++	}
++{% endfor %}
++
+ 	#
+ 	# Raw rules (notrack)
+ 	#
 --- /dev/null
 +++ b/root/usr/share/firewall4/templates/zone-fullcone.uc
 @@ -0,0 +1,19 @@
@@ -130,7 +156,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  {%+ if (redirect.smacs_neg): -%}
 --- a/root/usr/share/ucode/fw4.uc
 +++ b/root/usr/share/ucode/fw4.uc
-@@ -542,6 +542,29 @@ function nft_try_hw_offload(devices) {
+@@ -542,6 +542,29 @@
  	return (rc == 0);
  }
  
@@ -160,7 +186,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  return {
  	read_kernel_version: function() {
-@@ -1668,6 +1691,7 @@ return {
+@@ -1668,6 +1691,7 @@
  			"dnat",
  			"snat",
  			"masquerade",
@@ -168,7 +194,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			"npt",
  			"accept",
  			"reject",
-@@ -2158,6 +2182,7 @@ return {
+@@ -2158,6 +2182,7 @@
  		}
  
  		let defs = this.parse_options(data, {
@@ -176,7 +202,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			input: [ "policy", "drop" ],
  			output: [ "policy", "drop" ],
  			forward: [ "policy", "drop" ],
-@@ -2192,6 +2217,13 @@ return {
+@@ -2192,6 +2217,13 @@
  
  		delete defs.syn_flood;
  
@@ -190,7 +216,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		this.state.defaults = defs;
  	},
  
-@@ -2221,6 +2253,8 @@ return {
+@@ -2221,6 +2253,8 @@
  
  			masq6: [ "bool" ],
  
@@ -199,7 +225,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			extra: [ "string", null, UNSUPPORTED ],
  			extra_src: [ "string", null, UNSUPPORTED ],
  			extra_dest: [ "string", null, UNSUPPORTED ],
-@@ -2268,6 +2302,8 @@ return {
+@@ -2268,6 +2302,8 @@
  			}
  		}
  
@@ -208,7 +234,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		if (zone.mtu_fix && this.kernel < 0x040a0000) {
  			this.warn_section(data, "option 'mtu_fix' requires kernel 4.10 or later");
  			return;
-@@ -2442,8 +2478,11 @@ return {
+@@ -2442,8 +2478,11 @@
  		zone.related_physdevs = related_physdevs;
  		zone.related_l3devs = related_l3devs;
  
