@@ -1061,15 +1061,6 @@ function iface_channel_switch(name, config)
 	if (radio.channel_follow && hostapd.data.apsta_freq[name])
 		return true;
 
-	/*
-	 * A single iface-level CSA cannot coordinate the links of an MLD AP
-	 * that span multiple radios, and DFS targets need CAC before use.
-	 * Fall back to a full restart for both.
-	 */
-	for (let bss in config.bss)
-		if (bss.mld_ap)
-			return false;
-
 	if (!radio.frequency || iface_channel_is_dfs(radio))
 		return false;
 
@@ -1080,6 +1071,27 @@ function iface_channel_switch(name, config)
 	let freq_info = iface_freq_info(iface, config, { frequency: radio.frequency });
 	if (!freq_info)
 		return false;
+
+	/*
+	 * hostapd sends CSA with the link ID of each BSS on this radio.
+	 * Keep a running AP MLD link for fixed 5 GHz channel changes at
+	 * the same bandwidth, up to 80 MHz. Wider channels can include
+	 * DFS subchannels even if the primary channel does not.
+	 */
+	for (let bss in config.bss) {
+		if (!bss.mld_ap)
+			continue;
+
+		let running = iface.freq_running();
+		if (!running || radio.frequency < 5000 || radio.frequency >= 5925 ||
+		    running.oper_chwidth != freq_info.oper_chwidth ||
+		    freq_info.oper_chwidth > 1 ||
+		    (freq_info.oper_chwidth == 0 &&
+		     !!running.sec_channel != !!freq_info.sec_channel))
+			return false;
+
+		break;
+	}
 
 	freq_info.csa_count = 10;
 	if (!iface.switch_channel(freq_info))
