@@ -1,0 +1,187 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Sat, 05 Dec 2026 10:35:13 +0800
+Subject: [PATCH] wifi: ath12k: release datapath peer on station teardown
+
+Validate the association link before allocating the station's datapath
+peer. If adding the first link fails, unwind its driver state along
+with the parent peer and ML ID.
+
+The final station state transition cannot be rolled back by mac80211.
+Finish deleting all link state and the parent even when an individual
+link reports a stop or delete error. Retire the MLO parent before
+freeing link stations and releasing the ML ID. Cancel pending rate
+updates after unpublishing each link station.
+
+Link: https://github.com/VIKINGYFY/immortalwrt/issues/239
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -6983,6 +6983,7 @@
+ 
+ 	rcu_assign_pointer(ahsta->link[link_id], NULL);
+ 	synchronize_rcu();
++	wiphy_work_cancel(ah->hw->wiphy, &arsta->update_wk);
+ 
+ 	if (arsta == &ahsta->deflink) {
+ 		arsta->link_id = ATH12K_INVALID_LINK_ID;
+@@ -7371,6 +7372,7 @@
+ static void ath12k_mac_ml_station_remove(struct ath12k_vif *ahvif,
+ 					 struct ath12k_sta *ahsta)
+ {
++	struct ieee80211_sta *sta = ath12k_ahsta_to_sta(ahsta);
+ 	struct ath12k_hw *ah = ahvif->ah;
+ 	struct ath12k_link_vif *arvif;
+ 	struct ath12k_link_sta *arsta;
+@@ -7395,6 +7397,11 @@
+ 	}
+ 
+ 	ret = ath12k_peer_mlo_link_peers_delete(ahvif, ahsta);
++	if (ret && !is_recovery)
++		ath12k_peer_ml_quarantine(ah, ahsta, ret);
++
++	/* Retire the parent before freeing link state or releasing its ML ID. */
++	ath12k_dp_peer_delete(&ah->dp_hw, sta->addr, sta);
+ 
+ 	/* validate link station removal and clear arsta links */
+ 	links = ahsta->links_map;
+@@ -7426,9 +7433,6 @@
+ 		ath12k_mac_free_unassign_link_sta(ah, ahsta, link_id);
+ 	}
+ 
+-	if (ret && !is_recovery)
+-		ath12k_peer_ml_quarantine(ah, ahsta, ret);
+-
+ 	ath12k_peer_ml_free(ah, ahsta);
+ }
+ 
+@@ -7898,6 +7902,8 @@
+ 	struct ath12k_link_vif *arvif;
+ 	struct ath12k_link_sta *arsta;
+ 	unsigned long valid_links;
++	bool removing = old_state == IEEE80211_STA_NONE &&
++			new_state == IEEE80211_STA_NOTEXIST;
+ 	u16 selected_links = 0;
+ 	u8 link_id = 0, i;
+ 	struct ath12k *ar;
+@@ -7911,28 +7917,38 @@
+ 		link_id = ffs(sta->valid_links) - 1;
+ 	}
+ 
+-	/* IEEE80211_STA_NOTEXIST -> IEEE80211_STA_NONE:
+-	 * New station add received. If this is a ML station then
+-	 * ahsta->links_map will be zero and sta->valid_links will be 1.
+-	 * Assign default link to the first link sta.
++	/* Add the association link and its parent. Partner links are added
++	 * through change_sta_links().
+ 	 */
+ 	if (old_state == IEEE80211_STA_NOTEXIST &&
+ 	    new_state == IEEE80211_STA_NONE) {
++		if (sta->mlo && hweight16(sta->valid_links) != 1)
++			return -EINVAL;
++
++		arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
++		if (!arvif || !arvif->ar)
++			return -ENODEV;
++
++		if (sta->mlo && vif->type == NL80211_IFTYPE_STATION &&
++		    !arvif->is_sta_assoc_link) {
++			ath12k_hw_warn(ah, "failed to verify assoc link setting with link id %u\n",
++				       link_id);
++			return -EINVAL;
++		}
++
+ 		memset(ahsta, 0, sizeof(*ahsta));
+ 		ahsta->ap_vlan = ieee80211_sta_uses_ap_vlan(sta);
+ 		ahsta->free_logical_link_idx_map = U16_MAX;
+ 
+ 		arsta = &ahsta->deflink;
+ 
+-		/* ML sta */
+-		if (sta->mlo && !ahsta->links_map &&
+-		    (hweight16(sta->valid_links) == 1)) {
++		if (sta->mlo) {
+ 			if (ah->host_alloc_ml_id) {
+ 				ahsta->ml_peer_id = ath12k_peer_ml_alloc(ah);
+ 				if (ahsta->ml_peer_id == ATH12K_MLO_PEER_ID_INVALID) {
+ 					ath12k_hw_warn(ah, "unable to allocate ML peer id for sta %pM",
+ 						       sta->addr);
+-					goto exit;
++					return -ENOSPC;
+ 				}
+ 			} else {
+ 				/*
+@@ -7967,25 +7983,18 @@
+ 			goto peer_delete;
+ 		}
+ 
+-		/* above arsta will get memset, hence do this after assign
+-		 * link sta
+-		 */
+ 		if (sta->mlo) {
+-			/* For station mode, arvif->is_sta_assoc_link has been set when
+-			 * vdev starts. Make sure the arvif/arsta pair have same setting
+-			 */
+-			if (vif->type == NL80211_IFTYPE_STATION &&
+-			    !arsta->arvif->is_sta_assoc_link) {
+-				ath12k_hw_warn(ah, "failed to verify assoc link setting with link id %u\n",
+-					       link_id);
+-				ret = -EINVAL;
+-				goto exit;
+-			}
+-
+ 			arsta->is_assoc_link = true;
+ 			ahsta->assoc_link_id = link_id;
+ 			ahsta->primary_link_id = link_id;
+ 		}
++
++		ret = ath12k_mac_handle_link_sta_state(hw, arvif, arsta,
++						       old_state, new_state);
++		if (ret)
++			goto link_unassign;
++
++		goto exit;
+ 	}
+ 
+ 	/* In the ML station scenario, activate all partner links once the
+@@ -8036,10 +8045,8 @@
+ 			ath12k_hw_warn(ah, "unable to move link sta %d of sta %pM from state %d to %d",
+ 				       link_id, arsta->addr, old_state, new_state);
+ 
+-			if (old_state == IEEE80211_STA_NOTEXIST &&
+-			    new_state == IEEE80211_STA_NONE)
+-				goto peer_delete;
+-			else
++			/* mac80211 releases the STA after the final callback. */
++			if (!removing)
+ 				goto exit;
+ 		}
+ 	}
+@@ -8062,22 +8069,18 @@
+ 			prev_ab = ab;
+ 		}
+ 	}
+-	/* IEEE80211_STA_NONE -> IEEE80211_STA_NOTEXIST:
+-	 * Remove the station from driver (handle ML sta here since that
+-	 * needs special handling. Normal sta will be handled in generic
+-	 * handler below
+-	 */
+-	if (old_state == IEEE80211_STA_NONE &&
+-	    new_state == IEEE80211_STA_NOTEXIST) {
++	if (removing) {
+ 		if (sta->mlo)
+ 			ath12k_mac_ml_station_remove(ahvif, ahsta);
+-
+-		ath12k_dp_peer_delete(&ah->dp_hw, sta->addr, sta);
++		else
++			ath12k_dp_peer_delete(&ah->dp_hw, sta->addr, sta);
+ 	}
+ 
+ 	ret = 0;
+ 	goto exit;
+ 
++link_unassign:
++	ath12k_mac_free_unassign_link_sta(ah, ahsta, link_id);
+ peer_delete:
+ 	ath12k_dp_peer_delete(&ah->dp_hw, sta->addr, sta);
+ ml_peer_id_clear:
