@@ -4,14 +4,10 @@
 
 #include <stdbool.h>
 
-int tmi_log_init(bool debug);
 int tmi_log_clear(void);
 void tmi_log_set_debug(bool debug);
-void tmi_log_close(void);
-#ifdef syslog
-#define tmi_log_message syslog
-#endif
 
-void tmi_log_message(int priority, const char *format, ...);
+void tmi_log_message(int priority, const char *format, ...)
+	__attribute__((format(printf, 2, 3)));
 
 #endif

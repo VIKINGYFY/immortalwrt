@@ -26,6 +26,8 @@
 
 #define LOCK_FILE "/var/lock/tmi-poe.lock"
 #define OWNER_FILE "/var/lock/tmi-poe.owner"
+#define INIT_ERROR_FILE "/var/run/tmi-poe-init-error"
+#define PROBE_ATTEMPTS 3U
 #define I2C_NODE "/sys/firmware/devicetree/base/soc@0/i2c@78b5000"
 #define I2C_ADAPTERS "/sys/bus/i2c/devices"
 
@@ -72,20 +74,55 @@ static int transfer(struct transport *bus, struct i2c_msg *msgs, int count,
 	return -error;
 }
 
-static int read_reg(void *ctx, uint8_t reg, uint8_t *value)
+static int read_byte(struct transport *bus, uint8_t reg, uint8_t *value, bool retry)
 {
-	struct transport *bus = ctx;
 	uint8_t result = 0;
 	struct i2c_msg msgs[2] = {
 		{ .addr = bus->address, .len = 1, .buf = &reg },
 		{ .addr = bus->address, .flags = I2C_M_RD, .len = 1, .buf = &result },
 	};
-	/* Clear-on-read event aliases must not be retried. */
-	bool clear_on_read = reg >= 0x03 && reg <= 0x13 && (reg & 1);
-	int ret = transfer(bus, msgs, 2, !clear_on_read);
+	int ret = transfer(bus, msgs, 2, retry);
 
 	if (!ret)
 		*value = result;
+	return ret;
+}
+
+static int read_reg(void *ctx, uint8_t reg, uint8_t *value)
+{
+	/* Clear-on-read event aliases must not be retried. */
+	bool clear_on_read = reg >= 0x03 && reg <= 0x13 && (reg & 1);
+
+	return read_byte(ctx, reg, value, !clear_on_read);
+}
+
+static int probe_controller(struct tmi_io *io)
+{
+	const struct transport *bus = io->ctx;
+	unsigned int attempt;
+	uint8_t mode;
+	int ret;
+
+	/* R1Fh exists on both chips and has no clear-on-read side effects. */
+	io->stage = "controller-probe";
+	io->operation = "read";
+	io->failed_reg = 0x1f;
+	for (attempt = 1; attempt <= PROBE_ATTEMPTS; attempt++) {
+		ret = read_byte(io->ctx, io->failed_reg, &mode, false);
+		if (ret == -ECANCELED)
+			return ret;
+		if (!ret) {
+			tmi_log_message(LOG_DEBUG, "probe %u/%u: device=%s address=0x%02x register=0x%02x value=0x%02x",
+					attempt, PROBE_ATTEMPTS, bus->device, bus->address, io->failed_reg, mode);
+			tmi_log_message(LOG_INFO, "PoE probe succeeded (%u/%u)", attempt, PROBE_ATTEMPTS);
+			return 0;
+		}
+		tmi_log_message(LOG_DEBUG, "probe %u/%u: device=%s address=0x%02x register=0x%02x errno=%d (%s)",
+				attempt, PROBE_ATTEMPTS, bus->device, bus->address, io->failed_reg,
+				-ret, strerror(-ret));
+		if (attempt < PROBE_ATTEMPTS)
+			io->delay(io->ctx, 100);
+	}
 	return ret;
 }
 
@@ -227,18 +264,32 @@ static int reset_value(int fd, bool asserted)
 	return ioctl(fd, GPIO_V2_LINE_SET_VALUES_IOCTL, &values) < 0 ? -errno : 0;
 }
 
-static int load_policy(const struct tmi_board *board, struct tmi_policy *policy,
-		       bool *enabled)
+static int load_flag(struct uci_context *ctx, struct uci_section *section,
+		     const char *name, bool *value)
+{
+	const struct uci_option *option = uci_lookup_option(ctx, section, name);
+	const char *s;
+
+	if (!option)
+		return 0;
+	if (option->type != UCI_TYPE_STRING)
+		return -EINVAL;
+	s = option->v.string;
+	if (strcmp(s, "0") && strcmp(s, "1"))
+		return -EINVAL;
+	*value = *s == '1';
+	return 0;
+}
+
+static int load_policy(const struct tmi_board *board, struct tmi_policy *policy)
 {
 	struct uci_context *ctx = uci_alloc_context();
 	struct uci_package *package = NULL;
 	struct uci_section *section;
-	struct uci_option *disabled, *option;
+	struct uci_option *disabled;
 	struct uci_element *element;
 	const char *s;
 	char port_option[24];
-	char *end;
-	unsigned long value;
 	unsigned int port;
 	int ret = -EINVAL;
 
@@ -249,57 +300,24 @@ static int load_policy(const struct tmi_board *board, struct tmi_policy *policy,
 	section = uci_lookup_section(ctx, package, "main");
 	if (!section || strcmp(section->type, "poe"))
 		goto out;
-	policy->budget_mw = board->max_budget_mw;
-	policy->mask = tmi_board_mask(board);
-	policy->class4plus = true;
-	policy->debug = false;
-	*enabled = true;
-	option = uci_lookup_option(ctx, section, "enabled");
-	if (option && option->type != UCI_TYPE_STRING)
+	*policy = (struct tmi_policy) {
+		.mask = tmi_board_mask(board),
+		.enabled = true,
+		.class4plus = true,
+	};
+	if (load_flag(ctx, section, "enabled", &policy->enabled) ||
+	    load_flag(ctx, section, "class4plus", &policy->class4plus) ||
+	    load_flag(ctx, section, "debug", &policy->debug))
 		goto out;
-	s = option ? option->v.string : NULL;
-	if (s) {
-		if (strcmp(s, "0") && strcmp(s, "1"))
-			goto out;
-		*enabled = !strcmp(s, "1");
-	}
-	option = uci_lookup_option(ctx, section, "budget_mw");
-	if (option && option->type != UCI_TYPE_STRING)
-		goto out;
-	s = option ? option->v.string : NULL;
-	if (s) {
-		errno = 0;
-		value = strtoul(s, &end, 10);
-		if (errno || *s < '0' || *s > '9' || *end ||
-		    value > board->max_budget_mw || value < 1000)
-			goto out;
-		policy->budget_mw = value;
-	}
-	option = uci_lookup_option(ctx, section, "class4plus");
-	if (option) {
-		if (option->type != UCI_TYPE_STRING ||
-		    (strcmp(option->v.string, "0") && strcmp(option->v.string, "1")))
-			goto out;
-		policy->class4plus = !strcmp(option->v.string, "1");
-	}
-	option = uci_lookup_option(ctx, section, "debug");
-	if (option) {
-		if (option->type != UCI_TYPE_STRING ||
-		    (strcmp(option->v.string, "0") && strcmp(option->v.string, "1")))
-			goto out;
-		policy->debug = !strcmp(option->v.string, "1");
-	}
 	/* Per-LAN options are the LuCI-facing form. Missing options retain the
 	 * historical default of enabled, so existing UCI files migrate safely. */
 	for (port = 0; port < board->ports; port++) {
+		bool enabled = true;
+
 		snprintf(port_option, sizeof(port_option), "port_lan%u", port + 1);
-		option = uci_lookup_option(ctx, section, port_option);
-		if (!option)
-			continue;
-		if (option->type != UCI_TYPE_STRING ||
-		    (strcmp(option->v.string, "0") && strcmp(option->v.string, "1")))
+		if (load_flag(ctx, section, port_option, &enabled))
 			goto out;
-		if (!strcmp(option->v.string, "0"))
+		if (!enabled)
 			policy->mask &= ~(1U << (board->port_map[port] - 1));
 	}
 	disabled = uci_lookup_option(ctx, section, "disabled_ports");
@@ -308,7 +326,7 @@ static int load_policy(const struct tmi_board *board, struct tmi_policy *policy,
 			goto out;
 		uci_foreach_element(&disabled->v.list, element) {
 			s = element->name;
-			if (strlen(s) != 4 || memcmp(s, "lan", 3) || s[3] < '1' || s[3] > '7')
+			if (strlen(s) != 4 || memcmp(s, "lan", 3) || s[3] < '1')
 				goto out;
 			port = s[3] - '1';
 			if (port >= board->ports)
@@ -316,12 +334,20 @@ static int load_policy(const struct tmi_board *board, struct tmi_policy *policy,
 			policy->mask &= ~(1U << (board->port_map[port] - 1));
 		}
 	}
-	if (!*enabled)
+	if (!policy->enabled)
 		policy->mask = 0;
 	ret = tmi_validate(board, policy);
 out:
 	uci_free_context(ctx);
 	return ret;
+}
+
+static int lock_wait(int fd, int operation)
+{
+	while (flock(fd, operation))
+		if (errno != EINTR)
+			return -errno;
+	return 0;
 }
 
 static int lock_file(const char *path, int operation)
@@ -331,11 +357,11 @@ static int lock_file(const char *path, int operation)
 
 	if (fd < 0)
 		return -errno;
-	if (flock(fd, operation) == 0)
+	error = lock_wait(fd, operation);
+	if (!error)
 		return fd;
-	error = errno;
 	close(fd);
-	return -error;
+	return error;
 }
 
 static void signal_handler(int signal)
@@ -355,6 +381,7 @@ static const char *failure_stage(const struct tmi_io *io)
 		{ "i2c-open", "I2C device open" },
 		{ "i2c-capabilities", "I2C capability check" },
 		{ "i2c-address", "I2C controller access" },
+		{ "controller-probe", "controller probe" },
 		{ "gpio-request", "reset GPIO request" },
 		{ "hardware-reset", "controller reset" },
 		{ "factory-setup", "controller configuration" },
@@ -394,11 +421,16 @@ static const char *failure_stage(const struct tmi_io *io)
 	return "operation";
 }
 
+static bool controller_unresponsive(const struct tmi_io *io, int ret)
+{
+	return io->failed_reg >= 0 && (ret == -ENXIO || ret == -EREMOTEIO);
+}
+
 static const char *failure_reason(const struct tmi_io *io, int ret)
 {
 	if (io->operation && !strcmp(io->operation, "verify"))
 		return "hardware setting differs from the requested value";
-	if (io->failed_reg >= 0 && (ret == -ENXIO || ret == -EREMOTEIO))
+	if (controller_unresponsive(io, ret))
 		return "controller did not respond on I2C";
 	return strerror(-ret);
 }
@@ -481,57 +513,46 @@ static unsigned int nominal_budget_mw(const struct tmi_status *status)
 	return (uint64_t)status->budget_raw * 1956U * 53U / 1000U;
 }
 
-static int ethernet_carrier(unsigned int port);
+static const char * const mode_names[] = { "shutdown", "manual", "semi", "auto" };
 
-static void print_status(const struct tmi_board *board, const struct tmi_policy *policy,
-			 const struct tmi_status *status)
+static void print_debug_status(const struct tmi_board *board, const struct tmi_policy *policy,
+			       const struct tmi_status *status, const struct tmi_measurements *adc)
 {
-	static const char * const mode_names[] = { "shutdown", "manual", "semi", "auto" };
-	unsigned int port, channel, index, mode;
+	unsigned int port, index, bit, mode, raw, ma;
 
-	if (debug_logging) {
-		printf("chip=%s address=0x%02x requested-mask=0x%02x requested-budget-mw=%u requested-class4plus=%u "
-		       "input-mv=%u summary=0x%02x powered=0x%02x good=0x%02x\n", board->chip,
-		       board->address, policy->mask, policy->budget_mw, policy->class4plus, status->input_mv,
-		       status->summary, status->powered, status->good);
-		printf("hw-budget-raw=0x%04x hw-budget-nominal-mw=%u hw-detect=0x%02x hw-classify=0x%02x hw-class4plus=0x%02x hw-disconnect=0x%02x\n",
-		       status->budget_raw, nominal_budget_mw(status), status->detect, status->classify,
-		       status->class4plus, status->disconnect);
-	}
-	if (!debug_logging)
-		printf("controller=%s requested-budget-mw=%u hardware-budget-nominal-mw=%u requested-Class4+=%s input-mv=%u\n",
-		       board->chip, policy->budget_mw, nominal_budget_mw(status),
-		       policy->class4plus ? "enabled" : "disabled", status->input_mv);
+	printf("chip=%s address=0x%02x ", board->chip, board->address);
+	if (policy)
+		printf("requested-mask=0x%02x requested-budget-mw=%u requested-class4plus=%u ",
+		       policy->mask, board->budget_mw, policy->class4plus);
+	else
+		printf("requested=invalid ");
+	printf("input-mv=%u summary=0x%02x powered=0x%02x good=0x%02x\n",
+	       status->input_mv, adc->summary, status->powered, status->good);
+	printf("hw-budget-raw=0x%04x hw-budget-nominal-mw=%u hw-detect=0x%02x hw-classify=0x%02x hw-class4plus=0x%02x hw-disconnect=0x%02x\n",
+	       status->budget_raw, nominal_budget_mw(status), status->detect, status->classify,
+	       status->class4plus, status->disconnect);
 	for (port = 0; port < board->ports; port++) {
-		channel = board->port_map[port];
-		index = channel - 1;
-		mode = (status->modes[index / 4] >> (2 * (index % 4))) & 3;
-		if (debug_logging) {
-			printf("lan%u pse=%u requested=%u mode=%s powered=%u good=%u state=0x%02x "
-			       "voltage-mv=%u ", port + 1,
-			       channel, !!(policy->mask & (1U << (channel - 1))),
-			       mode_names[mode], !!(status->powered & (1U << index)),
-			       !!(status->good & (1U << index)), status->port_state[port],
-			       status->voltage_mv[port]);
-		}
-		if (!debug_logging) {
-			printf("LAN%u requested=%s mode=%s powered=%s power-good=%s hardware-Class4+=%s class=unconfirmed voltage-mv=%u ",
-			       port + 1, policy->mask & (1U << index) ? "enabled" : "disabled",
-			       mode_names[mode], status->powered & (1U << index) ? "yes" : "no",
-			       status->good & (1U << index) ? "yes" : "no",
-			       status->class4plus & (1U << index) ? "enabled" : "disabled", status->voltage_mv[port]);
-			if (status->class4plus & (1U << index)) {
-				printf("current=unconfirmed\n");
-				continue;
-			}
-		}
-		if (status->class4plus & (1U << index))
+		struct tmi_pd_status pd = tmi_port_pd_status(board, status, port);
+
+		index = board->port_map[port] - 1;
+		bit = 1U << index;
+		mode = tmi_port_mode(status, index);
+		printf("lan%u pse=%u requested=%s mode=%s powered=%u good=%u state=0x%02x "
+		       "voltage-mv=%u class=%s protocol=%s ", port + 1, index + 1,
+		       policy ? (policy->mask & bit ? "1" : "0") : "unknown",
+		       mode_names[mode], !!(status->powered & bit), !!(status->good & bit),
+		       status->port_state[port], adc->voltage_mv[port],
+		       pd.class_name ? pd.class_name : "unconfirmed", pd.protocol ? pd.protocol : "none");
+
+		/* With Class4+ enabled the active ADC range still needs confirmation. */
+		raw = adc->current_raw[port];
+		ma = raw * 1956U / 16000U;
+		if (status->class4plus & bit)
 			printf("current-raw=0x%04x current-scale=unresolved current-ma-at-1a=%u "
-			       "current-ma-at-2a=%u\n", status->current_raw[port],
-			       status->current_ma[port], status->current_raw[port] * 3912U / 16000U);
+			       "current-ma-at-2a=%u\n", raw, ma, raw * 3912U / 16000U);
 		else
-			printf("current-ma=%u power-mw=%llu\n", status->current_ma[port],
-			       (unsigned long long)status->voltage_mv[port] * status->current_ma[port] / 1000);
+			printf("current-ma=%u power-mw=%llu\n", ma,
+			       (unsigned long long)adc->voltage_mv[port] * ma / 1000);
 	}
 }
 
@@ -552,63 +573,162 @@ static int ethernet_carrier(unsigned int port)
 	return value == '1';
 }
 
-static void print_status_json(const struct tmi_board *board,
-			      const struct tmi_policy *policy, bool enabled,
-			      const struct tmi_status *status)
+static const char *json_bool(bool value)
 {
-	static const char * const mode_names[] = { "shutdown", "manual", "semi", "auto" };
-	unsigned int port, channel, index, mode;
+	return value ? "true" : "false";
+}
+
+/* The controller lock also protects the boot-local initialization result. */
+static const char *read_init_error(void)
+{
+	char code;
+	int fd = open(INIT_ERROR_FILE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	ssize_t size;
+
+	if (fd < 0)
+		return NULL;
+	size = read(fd, &code, 1);
+	close(fd);
+	if (size != 1)
+		return NULL;
+	if (code == 'N')
+		return "chip-no-response";
+	return code == 'F' ? "initialization-failed" : NULL;
+}
+
+static void store_init_error(const struct tmi_io *io, int ret)
+{
+	const char code = controller_unresponsive(io, ret) ? 'N' : 'F';
+	int fd = open(INIT_ERROR_FILE, O_WRONLY | O_CREAT | O_TRUNC |
+		      O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+
+	if (fd < 0)
+		return;
+	if (write(fd, &code, 1) != 1)
+		unlink(INIT_ERROR_FILE);
+	close(fd);
+}
+
+static void print_power_json(const struct tmi_power_reading *power)
+{
+	if (power->valid)
+		printf(",\"current_ua\":%u,\"power_mw\":%u", power->current_ua, power->power_mw);
+	else
+		printf(",\"current_ua\":null,\"power_mw\":null");
+}
+
+static void print_status_json(const struct tmi_board *board, const struct tmi_policy *policy,
+			      const struct tmi_status *status, const struct tmi_power_sample *power,
+			      const char *error, bool init_failed)
+{
+	unsigned int port, index, bit;
 	int carrier;
-	printf("{\"controller\":\"%s\",\"enabled\":%s,\"budget_mw\":%u,"
-	       "\"max_budget_mw\":%u,\"input_mv\":%u,\"ports\":[",
-	       board->chip, enabled ? "true" : "false", policy->budget_mw,
-	       board->max_budget_mw,
-	       status->input_mv);
+
+	printf("{\"controller\":\"%s\",\"enabled\":%s,\"budget_mw\":%u,\"max_budget_mw\":%u,\"input_mv\":",
+	       board->chip, policy ? json_bool(policy->enabled) : "null",
+	       board->budget_mw, board->budget_mw);
+	if (status)
+		printf("%u", status->input_mv);
+	else
+		printf("null,\"status_error\":\"%s\"", error);
+	printf(",\"init_failed\":%s", json_bool(init_failed));
+	print_power_json(&power->total);
+	printf(",\"ports\":[");
 	for (port = 0; port < board->ports; port++) {
-		channel = board->port_map[port];
-		index = channel - 1;
-		mode = (status->modes[index / 4] >> (2 * (index % 4))) & 3;
+		index = board->port_map[port] - 1;
+		bit = 1U << index;
 		carrier = ethernet_carrier(port + 1);
 		if (port)
 			putchar(',');
-		printf("{\"port\":%u,\"connected\":", port + 1);
-		if (carrier < 0)
-			printf("null");
-		else
-			printf("%s", carrier ? "true" : "false");
-		printf(",\"output_enabled\":%s,\"powered\":%s,\"power_good\":%s,"
-		       "\"mode\":\"%s\",\"protocol\":",
-		       policy->mask & (1U << index) ? "true" : "false",
-		       status->powered & (1U << index) ? "true" : "false",
-		       status->good & (1U << index) ? "true" : "false", mode_names[mode]);
-		if ((status->powered & (1U << index)) && (status->good & (1U << index)))
-			printf("\"unconfirmed\"");
-		else
-			printf("null");
-		printf("}");
+		printf("{\"port\":%u,\"connected\":%s,\"output_enabled\":%s,",
+		       port + 1, carrier < 0 ? "null" : json_bool(carrier),
+		       policy ? json_bool(policy->mask & bit) : "null");
+		if (status) {
+			struct tmi_pd_status pd = tmi_port_pd_status(board, status, port);
+
+			printf("\"powered\":%s,\"power_good\":%s,\"mode\":\"%s\",\"protocol\":",
+			       json_bool(status->powered & bit), json_bool(status->good & bit),
+			       mode_names[tmi_port_mode(status, index)]);
+			if (pd.protocol)
+				printf("\"%s\"", pd.protocol);
+			else
+				printf("null");
+			printf(",\"pd_class\":");
+			if (pd.class_name)
+				printf("\"%s\"", pd.class_name);
+			else
+				printf("null");
+		} else {
+			printf("\"powered\":null,\"power_good\":null,\"mode\":null,"
+			       "\"protocol\":null,\"pd_class\":null");
+		}
+		print_power_json(&power->ports[port]);
+		putchar('}');
 	}
 	printf("]}\n");
 }
 
-static bool policy_changed(const struct tmi_policy *old, const struct tmi_policy *next)
+static int reload_policy(struct tmi_io *io, const struct tmi_board *board,
+			 struct tmi_policy *policy, struct tmi_log *log, int lock)
 {
-	return old->mask != next->mask || old->budget_mw != next->budget_mw ||
-	       old->class4plus != next->class4plus;
+	struct tmi_policy next;
+	bool class4plus_changed;
+	uint8_t off;
+	unsigned int i;
+	int ret;
+
+	if (load_policy(board, &next)) {
+		tmi_log_message(LOG_ERR, "reload rejected: invalid configuration; previous policy retained");
+		return 0;
+	}
+
+	if (policy->debug != next.debug)
+		tmi_log_message(LOG_INFO, "PoE debug logging %s", next.debug ? "enabled" : "disabled");
+	debug_logging = next.debug;
+	tmi_log_set_debug(debug_logging);
+	class4plus_changed = policy->class4plus != next.class4plus;
+	if (!class4plus_changed && policy->mask == next.mask && policy->enabled == next.enabled) {
+		*policy = next;
+		return 0;
+	}
+
+	io->stage = "reload-lock";
+	ret = lock_wait(lock, LOCK_EX);
+	if (ret)
+		return ret;
+	tmi_log_message(LOG_INFO, policy->enabled && !next.enabled ?
+		       "PoE disabling: reason=global-switch-off" : "PoE configuration updating");
+	ret = tmi_set_policy(io, board, policy, &next);
+	if (ret)
+		return ret; /* Hold the lock through cleanup after a partial update. */
+	flock(lock, LOCK_UN);
+
+	off = class4plus_changed ? tmi_board_mask(board) : policy->mask & ~next.mask;
+	tmi_log_ports_off(board, log, off, !next.enabled ? "global-switch-off" :
+			  class4plus_changed ? "configuration-change" : "port-disabled");
+	for (i = 0; i < TMI_EVENTS - 1; i++)
+		io->pending_events[i] &= ~off;
+	tmi_log_policy(board, &next, next.enabled ? "configuration applied" :
+		       "disabled; outputs confirmed off");
+	*policy = next;
+	return 0;
 }
 
 int main(int argc, char **argv)
 {
 	const struct tmi_board *board;
-	struct tmi_policy policy, next;
+	struct tmi_policy policy;
 	struct tmi_status status;
+	struct tmi_power_sample power = { 0 };
 	struct tmi_log log = { 0 };
 	struct transport bus = { .fd = -1 };
 	struct tmi_io io = { .ctx = &bus, .read = read_reg, .write = write_reg,
 		.delay = delay_ms, .stage = "startup", .failed_reg = -1 };
 	struct tmi_io last_error = { 0 }, cleanup_io;
 	struct sigaction action = { .sa_handler = signal_handler };
-	bool run, enabled, next_enabled, initialized = false, error_reported = false;
-	bool status_debug, status_json;
+	bool run, policy_valid, initialized = false, error_reported = false;
+	bool status_debug, status_json, configured = false, init_failed = false;
+	const char *status_error = NULL;
 	const char *phase = "initialization";
 	int owner = -1, lock = -1, gpio = -1, ret = 0, cleanup = 0, errors = 0, last_ret = 0;
 
@@ -627,37 +747,23 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	run = !strcmp(argv[1], "run");
-	if (!run)
-		phase = "status query";
-	else if ((ret = tmi_log_init(false))) {
-		fprintf(stderr, "Unable to open PoE log: %s\n", strerror(-ret));
-		return 1;
-	}
+	if (run)
+		openlog("tmi-poe", LOG_PID, LOG_DAEMON);
 	board = get_board();
 	if (!board) {
 		if (run)
 			tmi_log_message(LOG_ERR, "unsupported board; no hardware access");
 		else
 			fprintf(stderr, "unsupported board; no hardware access\n");
-		tmi_log_close();
 		return 1;
 	}
-	ret = load_policy(board, &policy, &enabled);
-	if (ret) {
-		if (run)
-			tmi_log_message(LOG_ERR, "configuration invalid; no hardware access");
-		else
-			fprintf(stderr, "configuration invalid; no hardware access\n");
-		tmi_log_close();
+	policy_valid = !load_policy(board, &policy);
+	if (run && !policy_valid) {
+		tmi_log_message(LOG_ERR, "configuration invalid; no hardware access");
 		return 1;
 	}
-	debug_logging = policy.debug || status_debug;
+	debug_logging = policy_valid && policy.debug;
 	tmi_log_set_debug(debug_logging);
-	if (run && !enabled) {
-		tmi_log_message(LOG_INFO, "PoE disabled by configuration");
-		tmi_log_close();
-		return 0;
-	}
 	bus.address = board->address;
 	if (run) {
 		owner = lock_file(OWNER_FILE, LOCK_EX | LOCK_NB);
@@ -678,47 +784,74 @@ int main(int argc, char **argv)
 		io.stage = "lock";
 		goto out;
 	}
+	if (!run && !status_debug) {
+		status_error = read_init_error();
+		if (status_error) {
+			init_failed = true;
+			goto out;
+		}
+	}
 	bus.fd = open_bus(board, &io);
 	if (bus.fd < 0) {
 		ret = bus.fd;
 		goto out;
 	}
 	if (!run) {
-		ret = tmi_read_status(&io, board, &status);
-		if (!ret) {
-			if (status_debug)
-				print_status(board, &policy, &status);
-			else
-				print_status_json(board, &policy, enabled, &status);
+		struct tmi_measurements adc;
+		const struct tmi_policy *requested = policy_valid ? &policy : NULL;
+
+		ret = tmi_read_status(&io, board, &status, status_debug ? &adc : NULL);
+		if (!ret && status_debug) {
+			flock(lock, LOCK_UN);
+			print_debug_status(board, requested, &status, &adc);
+		} else if (!ret) {
+			tmi_read_power(&io, board, &status, &power);
 		}
 		goto out;
 	}
-	tmi_log_message(LOG_INFO, "PoE I2C adapter ready: device=%s", bus.device);
-	if (debug_logging)
-		tmi_log_message(LOG_DEBUG, "I2C: node=%s address=0x%02x", I2C_NODE, board->address);
-	io.stage = "gpio-request";
-	gpio = request_reset();
-	if (gpio < 0) {
-		ret = gpio;
+	tmi_log_message(LOG_DEBUG, "I2C: node=%s address=0x%02x", I2C_NODE, board->address);
+	ret = probe_controller(&io);
+	if (ret) {
+		if (ret != -ECANCELED) {
+			tmi_log_message(LOG_ERR, "PoE probe failed (%u/%u): %s",
+					PROBE_ATTEMPTS, PROBE_ATTEMPTS, failure_reason(&io, ret));
+			error_reported = true;
+		}
 		goto out;
 	}
-	io.stage = "hardware-reset";
-	ret = reset_value(gpio, true);
-	if (ret)
+	io.failed_reg = -1;
+	io.operation = NULL;
+	if (stopping)
 		goto out;
-	delay_ms(&bus, 200);
-	ret = reset_value(gpio, false);
-	if (ret)
-		goto out;
-	delay_ms(&bus, 100);
-	tmi_log_message(LOG_INFO, "PoE reset sequence completed");
+	/* An all-off configuration can quiesce the chip without reloading
+	 * its reset straps, which may select automatic detection.
+	 */
+	if (policy.mask) {
+		io.stage = "gpio-request";
+		gpio = request_reset();
+		if (gpio < 0) {
+			ret = gpio;
+			goto out;
+		}
+		io.stage = "hardware-reset";
+		ret = reset_value(gpio, true);
+		if (ret)
+			goto out;
+		delay_ms(&bus, 200);
+		ret = reset_value(gpio, false);
+		if (ret)
+			goto out;
+		delay_ms(&bus, 100);
+		tmi_log_message(LOG_DEBUG, "PoE reset sequence completed");
+	}
 	initialized = true; /* Cleanup required even if a later initialization step fails. */
 	ret = tmi_initialize(&io, board, &policy);
 	if (ret)
 		goto out;
-	tmi_log_message(LOG_INFO, "PoE configuration verified");
-	tmi_log_message(LOG_INFO, "PoE initialization completed: controller=%s", board->chip);
-	tmi_log_policy(board, &policy, enabled, "enabled");
+	configured = true;
+	unlink(INIT_ERROR_FILE);
+	tmi_log_policy(board, &policy, policy.mask ? "initialized" :
+		       "initialized; outputs confirmed off");
 	flock(lock, LOCK_UN);
 	while (!stopping) {
 		phase = "monitoring";
@@ -727,62 +860,19 @@ int main(int argc, char **argv)
 		error_reported = false;
 		if (reloading) {
 			reloading = 0;
-			ret = load_policy(board, &next, &next_enabled);
-			if (ret) {
-				tmi_log_message(LOG_ERR, "reload rejected: invalid configuration; previous policy retained");
-				ret = 0;
-			} else {
-				bool changed = policy_changed(&policy, &next) || enabled != next_enabled;
-				bool reconfigure = policy.budget_mw != next.budget_mw ||
-						   policy.class4plus != next.class4plus;
-				uint8_t off = reconfigure ? tmi_board_mask(board) : policy.mask & ~next.mask;
-				unsigned int i;
-				const char *reason = !next_enabled ? "global-switch-off" :
-						     reconfigure ? "configuration-change" : "port-disabled";
-
-					/* Enable requested diagnostics before a hardware update can fail. */
-					if (policy.debug != next.debug)
-						tmi_log_message(LOG_INFO, "PoE debug logging %s", next.debug ? "enabled" : "disabled");
-					debug_logging = next.debug;
-					tmi_log_set_debug(debug_logging);
-					if (changed) {
-					phase = "configuration update";
-					if (flock(lock, LOCK_EX) < 0) {
-						ret = -errno;
-						io.stage = "reload-lock";
-						goto out;
-					}
-					if (enabled && !next_enabled)
-						tmi_log_message(LOG_INFO, "PoE disabling: reason=global-switch-off");
-					else
-						tmi_log_message(LOG_INFO, "PoE configuration updating");
-					if (policy.budget_mw != next.budget_mw)
-						tmi_log_message(LOG_INFO, "PoE budget changing: %u.%03uW -> %u.%03uW",
-						       policy.budget_mw / 1000, policy.budget_mw % 1000,
-						       next.budget_mw / 1000, next.budget_mw % 1000);
-					ret = tmi_set_policy(&io, board, &policy, &next);
-					if (ret)
-						goto out;
-					tmi_log_ports_off(board, &log, off, reason);
-					for (i = 0; i < TMI_EVENTS - 1; i++)
-						io.pending_events[i] &= ~off;
-					tmi_log_policy(board, &next, next_enabled,
-						       !next_enabled ? "disabled; outputs confirmed off" :
-						       !enabled ? "enabled" : "configuration applied");
-					flock(lock, LOCK_UN);
-				}
-				policy = next;
-				enabled = next_enabled;
-			}
+			phase = "configuration update";
+			ret = reload_policy(&io, board, &policy, &log, lock);
+			if (ret)
+				goto out;
 		}
 		phase = "monitoring";
-		if (flock(lock, LOCK_EX) < 0) {
-			ret = -errno;
+		ret = lock_wait(lock, LOCK_EX);
+		if (ret) {
 			io.stage = "status-lock";
 			io.failed_reg = -1;
 			goto out;
 		}
-		ret = tmi_poll_status(&io, board, &status);
+		ret = tmi_poll_status(&io, board, &status, debug_logging);
 		flock(lock, LOCK_UN);
 		if (stopping && ret == -ECANCELED)
 			break;
@@ -802,7 +892,8 @@ int main(int argc, char **argv)
 			errors = 0;
 			/* Deliver consumed events before a policy/supply failure exits. */
 			tmi_log_status(board, &log, &status, debug_logging);
-			if (status.input_mv < TMI_INPUT_MIN_MV || status.input_mv > TMI_INPUT_MAX_MV) {
+			if (policy.mask &&
+			    (status.input_mv < TMI_INPUT_MIN_MV || status.input_mv > TMI_INPUT_MAX_MV)) {
 				tmi_log_message(LOG_ERR, "supply outside board range: input-mv=%u; disabling PoE", status.input_mv);
 				error_reported = true;
 				io.stage = "supply-monitor";
@@ -814,22 +905,25 @@ int main(int argc, char **argv)
 			if (ret)
 				goto out;
 		}
-		poll(NULL, 0, 2000);
+		if (!reloading && !stopping)
+			poll(NULL, 0, 2000);
 	}
 	ret = 0;
 out:
 	/* A stop interrupt during initialization/reload is not a controller fault. */
 	if (stopping && (ret == -ECANCELED || ret == -EINTR))
 		ret = 0;
+	if (run && lock >= 0 && !configured && ret)
+		store_init_error(&io, ret);
 	if (run && initialized) {
 		bus.cleaning = true;
 		cleanup_io = io;
 		cleanup_io.failed_reg = -1;
 		cleanup_io.operation = NULL;
-		tmi_log_message(LOG_INFO, "PoE shutdown started: reason=%s%s",
+		tmi_log_message(LOG_DEBUG, "PoE shutdown started: reason=%s%s",
 		       ret ? phase : "service-stopped", ret ? " failed" : "");
-		if (flock(lock, LOCK_EX) < 0) {
-			cleanup = -errno;
+		cleanup = lock_wait(lock, LOCK_EX);
+		if (cleanup) {
 			cleanup_io.stage = "shutdown-lock";
 		} else {
 			cleanup = tmi_disable(&cleanup_io, board);
@@ -839,12 +933,21 @@ out:
 					  ret ? "controller-failure" : "service-stopped");
 		}
 	}
-	if (run)
+	if (run) {
 		exit_log(&io, board, phase, ret, error_reported,
 			 initialized ? &cleanup_io : NULL, cleanup);
-	else if (ret)
+	} else if (!status_debug) {
+		if (lock >= 0)
+			flock(lock, LOCK_UN);
+		if (!status_error && ret)
+			status_error = controller_unresponsive(&io, ret) ? "chip-no-response" : "read-failed";
+		print_status_json(board, policy_valid ? &policy : NULL,
+				  status_error ? NULL : &status, &power, status_error, init_failed);
+		ret = 0;
+	} else if (ret) {
 		fprintf(stderr, "PoE status query failed: stage=%s; reason=%s\n",
 			failure_stage(&io), failure_reason(&io, ret));
+	}
 	if (!ret)
 		ret = cleanup;
 	if (gpio >= 0)
@@ -855,6 +958,5 @@ out:
 		close(lock);
 	if (owner >= 0)
 		close(owner);
-	tmi_log_close();
 	return ret ? 1 : 0;
 }

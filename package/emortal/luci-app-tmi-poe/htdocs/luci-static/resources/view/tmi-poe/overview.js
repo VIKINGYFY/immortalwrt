@@ -13,24 +13,53 @@ const logCommand = '/usr/libexec/tmi-poe-log';
 const clearLogCommand = '/usr/libexec/tmi-poe-log-clear';
 const getBoard = rpc.declare({ object: 'system', method: 'board', expect: { '': {} } });
 const boardDefaults = {
-	'xiaomi,be3600-pro-wired-p5': { ports: 4, budget: 60000 },
-	'xiaomi,be3600-pro-wired-p8': { ports: 7, budget: 105000 }
+	'xiaomi,be3600-pro-wired-p5': 4,
+	'xiaomi,be3600-pro-wired-p8': 7
 };
 
 function runStatus() {
 	return L.resolveDefault(fs.exec_direct(statusCommand, [], 'json'), null);
 }
 
-function powerState(port) {
+function formatReading(value, digits, unit) {
+	return value == null ? '--' : '%s %s'.format((value / 1000).toFixed(digits), unit);
+}
+
+function statusError(error) {
+	if (error === 'chip-no-response')
+		return _('PoE chip unresponsive');
+	if (error === 'initialization-failed')
+		return _('PoE initialization failed');
+	return _('PoE status read failed');
+}
+
+function controllerSummary(status) {
+	if (!status)
+		return _('Unable to read TMI PoE status. The controller may be unavailable or still initializing.');
+	const chip = status.controller || '--';
+	if (status.status_error) {
+		const message = _('TMI PoE controller: %s, %s.').format(chip, statusError(status.status_error));
+		return status.init_failed ? message + ' ' +
+			_('PoE initialization will not retry automatically until reboot.') : message;
+	}
+	return _('TMI PoE controller: %s, input voltage: %s, output current: %s, output power: %s').format(
+		chip, formatReading(status.input_mv, 2, 'V'),
+		formatReading(status.current_ua, 3, 'mA'),
+		formatReading(status.power_mw, 2, 'W'));
+}
+
+function powerState(port, error) {
+	if (error)
+		return [ statusError(error), ' tmi-poe-red' ];
 	if (!port)
-		return _('TMI PoE unknown');
-	if (port.powered && port.power_good)
-		return _('TMI PoE power good');
+		return [ _('TMI PoE unknown'), '' ];
+	if (port.powered && port.power_good && port.mode !== 'shutdown')
+		return [ _('TMI PoE power good'), ' tmi-poe-green' ];
 	if (port.powered || port.power_good)
-		return _('TMI PoE power fault');
+		return [ _('TMI PoE power fault'), ' tmi-poe-red' ];
 	if (port.mode === 'shutdown')
-		return _('TMI PoE power off');
-	return port.connected === false ? _('TMI PoE LAN link disconnected') : _('TMI PoE not powered');
+		return [ _('TMI PoE power off'), ' tmi-poe-orange' ];
+	return [ _('TMI PoE not powered'), '' ];
 }
 
 return view.extend({
@@ -40,47 +69,20 @@ return view.extend({
 
 	render: function(data) {
 		let status = data[1];
-		const board = boardDefaults[data[2].board_name];
-		let maxBudget = status && status.max_budget_mw || (board ? board.budget : 105000);
-		let statusBox, summaryNode, logNode;
+		const portCount = boardDefaults[data[2].board_name];
+		let summaryNode, logNode;
 		let logGeneration = 0, clearingLog = false;
 		let rows = [];
-		const ports = board
-			? Array.from({ length: board.ports }, (_, i) => ({ port: i + 1 }))
+		const ports = portCount
+			? Array.from({ length: portCount }, (_, i) => ({ port: i + 1 }))
 			: status && status.ports || [];
-		const m = new form.Map('tmi-poe', _('TMI PoE Control'),
-			_('Use Save & Apply to apply TMI PoE configuration changes. Power status shows the current hardware state.'));
+		const m = new form.Map('tmi-poe', _('TMI PoE Control'));
 		const s = m.section(form.NamedSection, 'main', 'poe');
 		s.anonymous = true;
 
 		const enabled = s.option(form.Flag, 'enabled', _('Enable TMI PoE'));
 		enabled.rmempty = false;
 		enabled.default = '1';
-		enabled.onchange = function(ev, section_id, value) {
-			statusBox.style.display = value === '1' ? '' : 'none';
-		};
-
-		const budget = s.option(form.Value, 'budget_mw', _('TMI PoE power budget (W)'),
-			_('Leave empty to use the device default TMI PoE budget.'));
-		budget.rmempty = true;
-		budget.retain = true;
-		budget.depends('enabled', '1');
-		budget.validate = function(section_id, value) {
-			const mw = Number(value) * 1000;
-			if (value === '')
-				return true;
-			if (!isFinite(mw) || mw < 1000 || mw > maxBudget)
-				return _('Enter a TMI PoE budget between 1 and %s W.').format(maxBudget / 1000);
-			return true;
-		};
-		budget.cfgvalue = function(section_id) {
-			const value = uci.get('tmi-poe', section_id, 'budget_mw');
-			return value ? String(Number(value) / 1000) : '';
-		};
-		budget.write = function(section_id, value) {
-			return uci.set('tmi-poe', section_id, 'budget_mw',
-				String(Math.round(Number(value) * 1000)));
-		};
 
 		const outputs = ports.map(function(port) {
 			const option = 'port_lan%d'.format(port.port);
@@ -153,26 +155,30 @@ return view.extend({
 		function updateTelemetry() {
 			if (!summaryNode)
 				return;
-			dom.content(summaryNode, [ status
-				? _('TMI PoE controller: %s, input voltage: %s V, power budget: %s W').format(
-					status.controller || '--',
-					status.input_mv == null ? '--' : (status.input_mv / 1000).toFixed(2),
-					status.budget_mw == null ? '--' : (status.budget_mw / 1000).toFixed(2))
-				: _('Unable to read TMI PoE status. The controller may be unavailable or still initializing.') ]);
+			dom.content(summaryNode, [ controllerSummary(status) +
+				(status && status.enabled === null ? ' · ' + _('Invalid configuration') : '') ]);
 			rows.forEach(function(row) {
 				const port = status && (status.ports || []).find(p => p.port === row.port);
 				row.link.className = 'td' + (port && port.connected === true ? ' tmi-poe-blue' : '');
-				const color = !port ? '' : port.powered && port.power_good ? 'green' :
-					port.powered || port.power_good ? 'red' : port.mode === 'shutdown' ? 'orange' :
-					port.connected === false ? '' : 'blue';
-				row.state.className = 'td' + (color ? ' tmi-poe-' + color : '');
+				const [powerText, powerColor] = powerState(port, status && status.status_error);
+				row.state.className = 'td' + powerColor;
 				dom.content(row.link, [ port && port.connected === true ? _('TMI PoE LAN link connected') :
 					port && port.connected === false ? _('TMI PoE LAN link disconnected') : _('TMI PoE unknown') ]);
 				const protocol = port && port.protocol;
 				const unconfirmed = protocol === 'unconfirmed' || protocol === 'PoE (unconfirmed)';
-				row.protocol.className = 'td' + (protocol ? (unconfirmed ? ' tmi-poe-red' : ' tmi-poe-green') : '');
-				dom.content(row.protocol, [ protocol ? (unconfirmed ? _('TMI PoE protocol unconfirmed') : protocol) : '--' ]);
-				dom.content(row.state, [ powerState(port) ]);
+				let label = protocol || '--';
+				if (unconfirmed)
+					label = _('TMI PoE protocol unconfirmed');
+				else if (protocol === '802.3af/at')
+					label = _('802.3af/at (class unknown)');
+				else if ((protocol === '802.3af' || protocol === '802.3at') && port.pd_class != null)
+					label = '%s (Class %s)'.format(protocol, port.pd_class);
+				row.protocol.className = 'td' + (protocol && !unconfirmed ? ' tmi-poe-green' : '');
+				dom.content(row.protocol, [ label ]);
+				dom.content(row.state, [ powerText ]);
+				dom.content(row.power, [ '%s / %s'.format(
+					formatReading(port && port.current_ua, 3, 'mA'),
+					formatReading(port && port.power_mw, 2, 'W')) ]);
 			});
 		}
 
@@ -180,31 +186,29 @@ return view.extend({
 		// rendering is customized to keep controls inside the compact status table.
 		s.render = function() {
 			return Promise.all([
-				enabled.render(0, 'main'), budget.render(1, 'main'), debug.render(2, 'main'),
-				...outputs.map((o, i) => o.render(i + 3, 'main', true))
+				enabled.render(0, 'main'), debug.render(1, 'main'),
+				...outputs.map((o, i) => o.render(i + 2, 'main', true))
 			]).then(function(nodes) {
-				const headers = [ _('TMI PoE LAN port'), _('TMI PoE LAN link status'), _('TMI PoE output'), _('TMI PoE status'), _('TMI PoE protocol') ]
+				const headers = [ _('TMI PoE LAN port'), _('TMI PoE LAN link status'), _('TMI PoE output'),
+					_('TMI PoE status'), _('TMI PoE power'), _('TMI PoE protocol') ]
 					.map(title => E('th', { 'class': 'th' }, [ title ]));
-				const table = E('table', { 'class': 'table cbi-section-table' }, [
+				const table = E('table', { 'class': 'table cbi-section-table tmi-poe-ports' }, [
 					E('tr', { 'class': 'tr table-titles' }, headers)
 				]);
 				rows = ports.map(function(port, i) {
 					const row = { port: port.port };
 					[ [ 'link', _('TMI PoE LAN link status') ], [ 'state', _('TMI PoE status') ],
+						[ 'power', _('TMI PoE power') ],
 						[ 'protocol', _('TMI PoE protocol') ] ].forEach(function(cell) {
 						row[cell[0]] = E('td', { 'class': 'td', 'data-title': cell[1] });
 					});
 					table.appendChild(E('tr', { 'class': 'tr' }, [
 						E('td', { 'class': 'td', 'data-title': _('TMI PoE LAN port') }, [ 'LAN%d'.format(port.port) ]),
-						row.link, nodes[i + 3], row.state, row.protocol
+						row.link, nodes[i + 2], row.state, row.power, row.protocol
 					]));
 					return row;
 				});
 				summaryNode = E('p');
-				statusBox = E('div', { 'class': 'cbi-section',
-					'style': uci.get('tmi-poe', 'main', 'enabled') === '0' ? 'display:none' : '' }, [
-					E('h3', {}, [ _('TMI PoE status') ]), summaryNode, table
-				]);
 				logNode = E('textarea', {
 					'class': 'cbi-input', 'readonly': '', 'rows': 12, 'spellcheck': 'false',
 					'style': 'width:100%;font-family:monospace;resize:vertical'
@@ -213,15 +217,15 @@ return view.extend({
 					'type': 'button', 'class': 'cbi-button cbi-button-action',
 					'disabled': m.readonly || null, 'click': clearLog
 				}, [ _('Clear TMI PoE log') ]);
-				nodes[2].classList.add('tmi-poe-debug');
+				nodes[1].classList.add('tmi-poe-debug');
 				updateTelemetry();
 				updateLog();
 				return E('div', { 'data-section-id': 'main' }, [
-					E('div', { 'class': 'cbi-section' }, [ nodes[0], nodes[1] ]),
-					statusBox,
+					E('div', { 'class': 'cbi-section' }, [ nodes[0] ]),
+					E('div', { 'class': 'cbi-section' }, [ summaryNode, table ]),
 					E('div', { 'class': 'cbi-section', 'id': 'tmi-poe-log' }, [
 						E('div', { 'class': 'tmi-poe-log-header' }, [
-							E('h3', {}, [ _('TMI PoE log') ]), clear, nodes[2]
+						E('h3', {}, [ _('TMI PoE log') ]), clear, nodes[1]
 						]), logNode
 					])
 				]);
@@ -231,7 +235,6 @@ return view.extend({
 		poll.add(function() {
 			return Promise.all([ runStatus().then(function(result) {
 				status = result;
-				maxBudget = status && status.max_budget_mw || maxBudget;
 				// Keep form widgets and their unsaved values intact while polling.
 				updateTelemetry();
 			}), updateLog() ]);

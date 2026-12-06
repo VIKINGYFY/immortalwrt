@@ -99,10 +99,36 @@ uint8_t tmi_board_mask(const struct tmi_board *board)
 	return mask;
 }
 
+struct tmi_pd_status tmi_port_pd_status(const struct tmi_board *board,
+				       const struct tmi_status *status, unsigned int port)
+{
+	/* RP01/RP02 pse_ctl uses R14h + channel bits 7:4 for the power
+	 * allowance (1-6, with 6 grouped with 3 and 5 above 4). This agrees
+	 * with the MAX5980 class table and the TMI description of Class4+.
+	 * The detection nibble 4 matches the powered RP01 status (0x44).
+	 */
+	static const struct tmi_pd_status classes[] = {
+		{ "802.3af", "1" }, { "802.3af", "2" }, { "802.3af", "3" },
+		{ "802.3at", "4" }, { "Class 4+", "4+" }, { "802.3af", "0" },
+	};
+	unsigned int channel = board->port_map[port] - 1;
+	unsigned int bit = 1U << channel;
+	uint8_t state = status->port_state[port];
+	unsigned int code = state >> 4;
+
+	if (!(status->powered & status->good & bit))
+		return (struct tmi_pd_status){ 0 };
+	if (!tmi_port_auto_detect(status, channel))
+		return (struct tmi_pd_status){ .protocol = "unconfirmed" };
+	if ((state & 0x0f) != 4 || !code || code > sizeof(classes) / sizeof(classes[0]) ||
+	    (code == 5 && !(status->class4plus & bit)))
+		return (struct tmi_pd_status){ .protocol = "802.3af/at" };
+	return classes[code - 1];
+}
+
 int tmi_validate(const struct tmi_board *board, const struct tmi_policy *policy)
 {
-	if (policy->budget_mw < 1000 || policy->budget_mw > board->max_budget_mw ||
-	    (policy->mask & ~tmi_board_mask(board)))
+	if (policy->mask & ~tmi_board_mask(board))
 		return -EINVAL;
 	return 0;
 }
@@ -152,6 +178,52 @@ static int set_budget(struct tmi_io *io, unsigned int budget_mw)
 	int ret = write_verify(io, 0x77, value & 0xff);
 
 	return ret ? ret : write_verify(io, 0x78, value >> 8);
+}
+
+static int read_settings(struct tmi_io *io, const struct tmi_board *board,
+			 struct tmi_status *status, bool verify)
+{
+	unsigned int group;
+	uint8_t lo, hi;
+	int ret;
+
+	for (group = 0; group < board->channels / 4; group++) {
+		ret = read_reg(io, 0x1f + group, &status->modes[group]);
+		if (ret)
+			return ret;
+	}
+	ret = read_reg(io, 0x22, &status->detect);
+	if (ret)
+		return ret;
+	ret = read_reg(io, 0x23, &status->classify);
+	if (ret)
+		return ret;
+	ret = read_reg(io, 0x2d, &status->class4plus);
+	if (ret || !verify)
+		return ret;
+	ret = read_reg(io, 0x21, &status->disconnect);
+	if (ret)
+		return ret;
+	/* The budget registers are static under the controller lock. */
+	ret = read_reg(io, 0x77, &lo);
+	if (ret)
+		return ret;
+	ret = read_reg(io, 0x78, &hi);
+	if (ret)
+		return ret;
+	status->budget_raw = lo | ((unsigned int)hi << 8);
+	return 0;
+}
+
+static int verify_policy(struct tmi_io *io, const struct tmi_board *board,
+			 const struct tmi_policy *policy)
+{
+	struct tmi_status status;
+	int ret;
+
+	io->stage = "configuration-monitor";
+	ret = read_settings(io, board, &status, true);
+	return ret ? ret : tmi_check_policy_status(io, board, policy, &status);
 }
 
 static int check_supply(struct tmi_io *io)
@@ -238,7 +310,7 @@ static int enable_detection(struct tmi_io *io, const struct tmi_board *board,
 	if (ret)
 		return ret;
 	ret = write_verify(io, 0x22, mask);
-	if (ret)
+	if (ret || retained == mask)
 		return ret;
 	/* Automatic mode powers only valid PDs. Do not issue PWR_ON (R28h). */
 	io->stage = "automatic-mode";
@@ -286,7 +358,7 @@ int tmi_initialize(struct tmi_io *io, const struct tmi_board *board,
 			return ret;
 	}
 	io->stage = "budget";
-	ret = set_budget(io, policy->budget_mw);
+	ret = set_budget(io, board->budget_mw);
 	if (ret)
 		return ret;
 	ret = write_verify(io, 0x88, 0x3a);
@@ -300,18 +372,21 @@ int tmi_initialize(struct tmi_io *io, const struct tmi_board *board,
 	ret = write_verify(io, 0x21, tmi_board_mask(board)); /* DC disconnect */
 	if (ret)
 		return ret;
-	ret = check_supply(io);
-	if (ret)
-		return ret;
+	if (policy->mask) {
+		ret = check_supply(io);
+		if (ret)
+			return ret;
+	}
 	ret = enable_detection(io, board, 0, policy->mask);
 	if (ret)
 		return ret;
-	return tmi_verify_policy(io, board, policy);
+	return verify_policy(io, board, policy);
 }
 
 int tmi_set_policy(struct tmi_io *io, const struct tmi_board *board,
 		   const struct tmi_policy *old, const struct tmi_policy *policy)
 {
+	bool class4plus_changed = old->class4plus != policy->class4plus;
 	uint8_t retained = old->mask & policy->mask;
 	int ret = tmi_validate(board, policy);
 
@@ -319,16 +394,10 @@ int tmi_set_policy(struct tmi_io *io, const struct tmi_board *board,
 	io->failed_reg = -1;
 	if (ret)
 		return ret;
-	if (old->budget_mw == policy->budget_mw && old->mask == policy->mask &&
-	    old->class4plus == policy->class4plus)
+	if (!class4plus_changed && old->mask == policy->mask)
 		return policy->mask ? 0 : confirm_off(io, (1U << board->channels) - 1);
-	if (old->budget_mw != policy->budget_mw || old->class4plus != policy->class4plus) {
-		/* Update two budget bytes with outputs off, never at a transient limit. */
+	if (class4plus_changed) {
 		ret = tmi_disable(io, board);
-		if (ret)
-			return ret;
-		io->stage = "budget";
-		ret = set_budget(io, policy->budget_mw);
 		if (ret)
 			return ret;
 		io->stage = "protection";
@@ -351,43 +420,13 @@ int tmi_set_policy(struct tmi_io *io, const struct tmi_board *board,
 		if (ret)
 			return ret;
 	}
-	return tmi_verify_policy(io, board, policy);
-}
-
-int tmi_verify_policy(struct tmi_io *io, const struct tmi_board *board,
-		      const struct tmi_policy *policy)
-{
-	unsigned int group, value = budget_value(policy->budget_mw);
-	int ret;
-
-	io->stage = "configuration-monitor";
-	for (group = 0; group < board->channels / 4; group++) {
-		ret = verify_reg(io, 0x1f + group, port_modes(policy->mask, 0, group));
-		if (ret)
-			return ret;
-	}
-	ret = verify_reg(io, 0x77, value & 0xff);
-	if (ret)
-		return ret;
-	ret = verify_reg(io, 0x78, value >> 8);
-	if (ret)
-		return ret;
-	ret = verify_reg(io, 0x21, tmi_board_mask(board));
-	if (ret)
-		return ret;
-	ret = verify_reg(io, 0x22, policy->mask);
-	if (ret)
-		return ret;
-	ret = verify_reg(io, 0x23, policy->mask);
-	if (ret)
-		return ret;
-	return verify_reg(io, 0x2d, policy->class4plus ? tmi_board_mask(board) : 0);
+	return verify_policy(io, board, policy);
 }
 
 int tmi_check_policy_status(struct tmi_io *io, const struct tmi_board *board,
 			    const struct tmi_policy *policy, const struct tmi_status *status)
 {
-	unsigned int group, value = budget_value(policy->budget_mw);
+	unsigned int group, value = budget_value(board->budget_mw);
 	int ret;
 
 	/* Detect reset/lost configuration from the already collected snapshot.
@@ -420,89 +459,139 @@ int tmi_check_policy_status(struct tmi_io *io, const struct tmi_board *board,
 }
 
 static int read_status(struct tmi_io *io, const struct tmi_board *board,
-		       struct tmi_status *status, bool read_events)
+		       struct tmi_status *status, bool settings, bool all_ports)
 {
-	struct tmi_status sample = { 0 };
-	unsigned int raw, port, channel, i;
+	unsigned int raw, port, channel;
 	int ret;
 
 	io->stage = "status";
-	for (i = 0; i < board->channels / 4; i++) {
-		ret = read_reg(io, 0x1f + i, &sample.modes[i]);
-		if (ret)
-			return ret;
-	}
-	ret = read_reg(io, 0x21, &sample.disconnect);
+	ret = read_settings(io, board, status, settings);
 	if (ret)
 		return ret;
-	ret = read_reg(io, 0x22, &sample.detect);
+	ret = read_reg(io, 0x1c, &status->powered);
 	if (ret)
 		return ret;
-	ret = read_reg(io, 0x23, &sample.classify);
+	ret = read_reg(io, 0x1d, &status->good);
 	if (ret)
 		return ret;
-	ret = read_word(io, 0x77, &sample.budget_raw);
-	if (ret)
-		return ret;
-	ret = read_reg(io, 0x2d, &sample.class4plus);
-	if (ret)
-		return ret;
-	ret = read_reg(io, 0x00, &sample.summary);
-	if (ret)
-		return ret;
-	ret = read_reg(io, 0x1c, &sample.powered);
-	if (ret)
-		return ret;
-	ret = read_reg(io, 0x1d, &sample.good);
-	if (ret)
-		return ret;
-	/* Queries peek at the even, non-clearing aliases. The daemon already
-	 * collected the odd aliases and must deliver its pending events instead.
-	 */
-	if (read_events)
-		for (i = 0; i < TMI_EVENTS; i++) {
-			ret = read_reg(io, 0x02 + 2 * i, &sample.events[i]);
-			if (ret)
-				return ret;
-		}
 	ret = read_word(io, 0x89, &raw);
 	if (ret)
 		return ret;
-	sample.input_mv = voltage_mv(raw);
+	status->input_mv = voltage_mv(raw);
 	for (port = 0; port < board->ports; port++) {
 		channel = board->port_map[port] - 1;
-		ret = read_reg(io, 0x14 + channel, &sample.port_state[port]);
+		if (!all_ports && !(status->powered & status->good & (1U << channel)))
+			continue;
+		ret = read_reg(io, 0x14 + channel, &status->port_state[port]);
 		if (ret)
 			return ret;
-		ret = read_word(io, 0x33 + 4 * channel, &raw);
-		if (ret)
-			return ret;
-		/* Preserve raw ADC: Class4+ uses twice the af/at current scale.
-		 * The supplied PDFs do not define the active-range status encoding;
-		 * an enabled Class4+ bit alone does not identify the detected PD class.
-		 */
-		sample.current_raw[port] = raw;
-		sample.current_ma[port] = raw * 1956U / 16000U;
-		ret = read_word(io, 0x35 + 4 * channel, &raw);
-		if (ret)
-			return ret;
-		sample.voltage_mv[port] = voltage_mv(raw);
 	}
-	/* Never publish a partly updated snapshot after an I2C failure. */
-	*status = sample;
+	return 0;
+}
+
+static int read_port_adc(struct tmi_io *io, unsigned int channel,
+			 unsigned int *current_raw, unsigned int *port_mv)
+{
+	unsigned int raw;
+	int ret;
+
+	ret = read_word(io, 0x33 + 4 * channel, current_raw);
+	if (ret)
+		return ret;
+	ret = read_word(io, 0x35 + 4 * channel, &raw);
+	if (!ret)
+		*port_mv = voltage_mv(raw);
+	return ret;
+}
+
+static int read_measurements(struct tmi_io *io, const struct tmi_board *board,
+			     struct tmi_measurements *measurements)
+{
+	struct tmi_measurements sample = { 0 };
+	unsigned int port, channel;
+	int ret = read_reg(io, 0x00, &sample.summary);
+
+	if (ret)
+		return ret;
+	for (port = 0; port < board->ports; port++) {
+		channel = board->port_map[port] - 1;
+		ret = read_port_adc(io, channel, &sample.current_raw[port], &sample.voltage_mv[port]);
+		if (ret)
+			return ret;
+	}
+	*measurements = sample;
 	return 0;
 }
 
 int tmi_read_status(struct tmi_io *io, const struct tmi_board *board,
-		    struct tmi_status *status)
+		    struct tmi_status *status, struct tmi_measurements *measurements)
 {
-	return read_status(io, board, status, true);
+	struct tmi_status sample = { 0 };
+	int ret = read_status(io, board, &sample, measurements != NULL, measurements != NULL);
+
+	if (!ret && measurements)
+		ret = read_measurements(io, board, measurements);
+	if (!ret)
+		*status = sample;
+	return ret;
+}
+
+static unsigned int power_mw(unsigned int mv, unsigned int ua)
+{
+	return (uint64_t)mv * ua / 1000000U;
+}
+
+static struct tmi_power_reading read_port_power(struct tmi_io *io, const struct tmi_board *board,
+					       const struct tmi_status *status, unsigned int port)
+{
+	unsigned int channel = board->port_map[port] - 1;
+	unsigned int bit = 1U << channel;
+	struct tmi_power_reading reading = { 0 };
+	struct tmi_pd_status pd;
+	unsigned int current_raw, port_mv, step_ua = 1956;
+
+	if (!((status->powered | status->good) & bit))
+		return (struct tmi_power_reading){ .valid = true };
+	if (!(status->powered & status->good & bit) || tmi_port_mode(status, channel) == 0)
+		return reading;
+
+	if (status->class4plus & bit) {
+		/* Enable permits extended classification; the PD class selects the range. */
+		pd = tmi_port_pd_status(board, status, port);
+		if (!pd.class_name)
+			return reading;
+		if (!strcmp(pd.class_name, "4+"))
+			step_ua = 3912;
+	}
+	if (read_port_adc(io, channel, &current_raw, &port_mv))
+		return reading;
+
+	/* The factory ADC word carries four fractional bits for current. */
+	reading.valid = true;
+	reading.current_ua = current_raw * step_ua / 16;
+	reading.power_mw = power_mw(port_mv, reading.current_ua);
+	return reading;
+}
+
+void tmi_read_power(struct tmi_io *io, const struct tmi_board *board,
+		    const struct tmi_status *status, struct tmi_power_sample *sample)
+{
+	unsigned int port;
+
+	*sample = (struct tmi_power_sample){ .total.valid = true };
+	for (port = 0; port < board->ports; port++) {
+		sample->ports[port] = read_port_power(io, board, status, port);
+		sample->total.valid &= sample->ports[port].valid;
+		sample->total.current_ua += sample->ports[port].current_ua;
+	}
+	/* Match the factory total: V54 multiplied by the sum of port currents. */
+	sample->total.power_mw = power_mw(status->input_mv, sample->total.current_ua);
 }
 
 int tmi_poll_status(struct tmi_io *io, const struct tmi_board *board,
-		    struct tmi_status *status)
+		    struct tmi_status *status, bool debug)
 {
-	struct tmi_status sample;
+	struct tmi_status sample = { 0 };
 	unsigned int i;
 	uint8_t event;
 	int ret;
@@ -518,7 +607,7 @@ int tmi_poll_status(struct tmi_io *io, const struct tmi_board *board,
 			return ret;
 		io->pending_events[i] |= event;
 	}
-	ret = read_status(io, board, &sample, false);
+	ret = read_status(io, board, &sample, true, debug);
 	if (ret)
 		return ret;
 	memcpy(sample.events, io->pending_events, sizeof(sample.events));

@@ -6,10 +6,6 @@
 
 struct tmi_port_log {
 	bool initialized;
-	bool detection;
-	bool classification;
-	bool classification_event;
-	bool waiting;
 	uint8_t faults;
 };
 
@@ -27,6 +23,6 @@ void tmi_log_status(const struct tmi_board *board, struct tmi_log *log,
 void tmi_log_ports_off(const struct tmi_board *board, struct tmi_log *log,
 		       uint8_t mask, const char *reason);
 void tmi_log_policy(const struct tmi_board *board, const struct tmi_policy *policy,
-		    bool enabled, const char *action);
+		    const char *action);
 
 #endif

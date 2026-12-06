@@ -6,7 +6,6 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
-#include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <syslog.h>
@@ -18,7 +17,6 @@
 #define LOG_LOCK_PATH "/var/run/tmi-poe-log.lock"
 #define LOG_MAX_BYTES (128U * 1024U)
 
-static FILE *log_file;
 static bool debug_enabled;
 
 static const char *priority_name(int priority)
@@ -50,40 +48,20 @@ static int lock_log(void)
 	return fd;
 }
 
-static int open_log(void)
+static int open_log(int flags, struct stat *st)
 {
-	int fd;
+	int fd = open(LOG_PATH, flags | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+	int ret;
 
-	fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
 	if (fd < 0)
 		return -errno;
-	if (lseek(fd, 0, SEEK_END) > LOG_MAX_BYTES) {
-		close(fd);
-		(void)rename(LOG_PATH, LOG_ROTATED_PATH);
-		fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
-		if (fd < 0)
-			return -errno;
-	}
-	log_file = fdopen(fd, "a");
-	if (!log_file) {
-		int error = errno;
-		close(fd);
-		return -error;
-	}
-	setvbuf(log_file, NULL, _IOLBF, 0);
-	return 0;
-}
-
-int tmi_log_init(bool debug)
-{
-	int lock = lock_log(), ret;
-
-	debug_enabled = debug;
-	if (lock < 0)
-		return lock;
-	tmi_log_close();
-	ret = open_log();
-	close(lock);
+	if (fstat(fd, st))
+		ret = -errno;
+	else if (S_ISREG(st->st_mode))
+		return fd;
+	else
+		ret = -EINVAL;
+	close(fd);
 	return ret;
 }
 
@@ -94,18 +72,13 @@ int tmi_log_clear(void)
 
 	if (lock < 0)
 		return lock;
-	/* Keep the active inode: the daemon continues appending to the same file. */
-	fd = open(LOG_PATH, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	fd = open_log(O_WRONLY, &st);
 	if (fd >= 0) {
-		if (fstat(fd, &st))
-			ret = -errno;
-		else if (!S_ISREG(st.st_mode))
-			ret = -EINVAL;
-		else if (ftruncate(fd, 0))
+		if (ftruncate(fd, 0))
 			ret = -errno;
 		close(fd);
-	} else if (errno != ENOENT) {
-		ret = -errno;
+	} else if (fd != -ENOENT) {
+		ret = fd;
 	}
 	if (!ret && unlink(LOG_ROTATED_PATH) && errno != ENOENT)
 		ret = -errno;
@@ -118,45 +91,54 @@ void tmi_log_set_debug(bool debug)
 	debug_enabled = debug;
 }
 
-void tmi_log_close(void)
+static int append_log(void)
 {
-	if (log_file) {
-		fclose(log_file);
-		log_file = NULL;
-	}
+	struct stat st;
+	int flags = O_WRONLY | O_CREAT | O_APPEND;
+	int fd = open_log(flags, &st);
+
+	if (fd < 0 || st.st_size < LOG_MAX_BYTES)
+		return fd;
+	close(fd);
+	if (rename(LOG_PATH, LOG_ROTATED_PATH))
+		return -errno;
+	return open_log(flags, &st);
 }
 
-void tmi_log_message(int priority, const char *format, ...)
+static bool write_log(int priority, const char *message)
 {
 	char timestamp[32];
 	struct timespec now;
 	struct tm tm;
-	struct stat st;
+	int fd, lock, ret = -1;
+
+	if (clock_gettime(CLOCK_REALTIME, &now) || !localtime_r(&now.tv_sec, &tm))
+		return false;
+	lock = lock_log();
+	if (lock < 0)
+		return false;
+	fd = append_log();
+	if (fd >= 0) {
+		strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", &tm);
+		ret = dprintf(fd, "%s.%03ld [%s] %s\n", timestamp, now.tv_nsec / 1000000L,
+			      priority_name(priority), message);
+		close(fd);
+	}
+	close(lock);
+	return ret >= 0;
+}
+
+void tmi_log_message(int priority, const char *format, ...)
+{
+	char message[512];
 	va_list ap;
-	int lock;
+	int ret;
 
 	if (priority == LOG_DEBUG && !debug_enabled)
 		return;
-	if (!log_file)
-		return;
-	if (clock_gettime(CLOCK_REALTIME, &now) || !localtime_r(&now.tv_sec, &tm))
-		return;
-	lock = lock_log();
-	if (lock < 0)
-		return;
-	strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", &tm);
-	fprintf(log_file, "%s.%03ld [%s] ", timestamp, now.tv_nsec / 1000000L,
-		priority_name(priority));
 	va_start(ap, format);
-	vfprintf(log_file, format, ap);
+	ret = vsnprintf(message, sizeof(message), format, ap);
 	va_end(ap);
-	fputc('\n', log_file);
-	fflush(log_file);
-	if (!fstat(fileno(log_file), &st) && st.st_size > LOG_MAX_BYTES) {
-		fclose(log_file);
-		log_file = NULL;
-		(void)rename(LOG_PATH, LOG_ROTATED_PATH);
-		(void)open_log();
-	}
-	close(lock);
+	if (ret >= 0 && !write_log(priority, message))
+		syslog(priority, "%s", message);
 }
