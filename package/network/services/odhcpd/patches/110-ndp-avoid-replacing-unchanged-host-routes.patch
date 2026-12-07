@@ -1,0 +1,146 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Mon, 7 Dec 2026 13:03:48 +0800
+Subject: [PATCH] ndp: avoid replacing unchanged learned host routes
+
+NDP relay receives RTM_NEWNEIGH on ordinary neighbour state changes.
+Replacing the same on-link route on each notification invalidates cached
+IPv6 destinations and can tear down an active flowtable entry.
+
+Check the selected FIB entry for a matching static host route before
+writing it again. Keep creating, moving and removing learned routes when
+the existing entry differs.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+
+--- a/src/ndp.c
++++ b/src/ndp.c
+@@ -472,6 +472,7 @@
+ /* Use rtnetlink to modify kernel routes */
+ static void setup_route(struct in6_addr *addr, struct interface *iface, bool add)
+ {
++	const uint32_t metric = 1024;
+ 	char ipbuf[INET6_ADDRSTRLEN];
+ 
+ 	inet_ntop(AF_INET6, addr, ipbuf, sizeof(ipbuf));
+@@ -480,8 +481,10 @@
+ 	      iface->learn_routes ? "proxy routing for " : "",
+ 	      ipbuf, iface->name);
+ 
+-	if (iface->learn_routes)
+-		netlink_setup_route(addr, 128, iface->ifindex, NULL, 1024, add);
++	/* NUD refreshes can report the same neighbour several times. */
++	if (iface->learn_routes &&
++	    (!add || !netlink_has_onlink_host_route(addr, iface->ifindex, metric)))
++		netlink_setup_route(addr, 128, iface->ifindex, NULL, metric, add);
+ }
+ 
+ static void setup_addr_for_relaying(struct in6_addr *addr, struct interface *iface, bool add)
+--- a/src/netlink.c
++++ b/src/netlink.c
+@@ -1013,6 +1013,94 @@
+ }
+ 
+ 
++struct host_route_query {
++	const struct in6_addr *addr;
++	int ifindex;
++	uint32_t metric;
++	bool found;
++	bool done;
++};
++
++static int cb_host_route_valid(struct nl_msg *msg, void *arg)
++{
++	struct host_route_query *query = arg;
++	struct nlmsghdr *hdr = nlmsg_hdr(msg);
++	struct nlattr *attrs[RTA_MAX + 1];
++	struct rtmsg *rtm;
++
++	if (hdr->nlmsg_type != RTM_NEWROUTE || !nlmsg_valid_hdr(hdr, sizeof(*rtm)))
++		return NL_SKIP;
++
++	rtm = nlmsg_data(hdr);
++	if (rtm->rtm_family != AF_INET6 || rtm->rtm_dst_len != 128 ||
++	    rtm->rtm_src_len || rtm->rtm_type != RTN_UNICAST ||
++	    rtm->rtm_table != RT_TABLE_MAIN || rtm->rtm_protocol != RTPROT_STATIC)
++		return NL_OK;
++
++	if (nlmsg_parse(hdr, sizeof(*rtm), attrs, RTA_MAX, NULL) < 0)
++		return NL_OK;
++
++	query->found = attrs[RTA_DST] &&
++		!nla_memcmp(attrs[RTA_DST], query->addr, sizeof(*query->addr)) &&
++		attrs[RTA_OIF] && nla_get_u32(attrs[RTA_OIF]) == (uint32_t)query->ifindex &&
++		attrs[RTA_PRIORITY] && nla_get_u32(attrs[RTA_PRIORITY]) == query->metric &&
++		!attrs[RTA_GATEWAY] && !attrs[RTA_VIA] && !attrs[RTA_MULTIPATH] &&
++		!attrs[RTA_NH_ID] && !attrs[RTA_ENCAP] && !attrs[RTA_EXPIRES];
++
++	return NL_OK;
++}
++
++static int cb_host_route_ack(_o_unused struct nl_msg *msg, void *arg)
++{
++	struct host_route_query *query = arg;
++
++	query->done = true;
++	return NL_STOP;
++}
++
++bool netlink_has_onlink_host_route(const struct in6_addr *addr, int ifindex,
++				  uint32_t metric)
++{
++	struct rtmsg rtm = {
++		.rtm_family = AF_INET6,
++		.rtm_dst_len = 128,
++		.rtm_flags = RTM_F_FIB_MATCH,
++	};
++	struct host_route_query query = {
++		.addr = addr,
++		.ifindex = ifindex,
++		.metric = metric,
++	};
++	struct nl_cb *cb = nl_cb_alloc(NL_CB_DEFAULT);
++	struct nl_msg *msg;
++	int ret = -1;
++
++	if (!cb)
++		return false;
++
++	msg = nlmsg_alloc_simple(RTM_GETROUTE, 0);
++	if (!msg)
++		goto out;
++
++	if (nlmsg_append(msg, &rtm, sizeof(rtm), 0) < 0 ||
++	    nla_put(msg, RTA_DST, sizeof(*addr), addr) < 0) {
++		nlmsg_free(msg);
++		goto out;
++	}
++
++	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, cb_host_route_valid, &query);
++	nl_cb_set(cb, NL_CB_ACK, NL_CB_CUSTOM, cb_host_route_ack, &query);
++	ret = nl_send_auto_complete(rtnl_socket, msg);
++	nlmsg_free(msg);
++	while (ret >= 0 && !query.done)
++		ret = nl_recvmsgs(rtnl_socket, cb);
++
++out:
++	nl_cb_put(cb);
++	return ret == 0 && query.done && query.found;
++}
++
++
+ int netlink_setup_route(const struct in6_addr *addr, const int prefixlen,
+ 		const int ifindex, const struct in6_addr *gw,
+ 		const uint32_t metric, const bool add)
+--- a/src/odhcpd.h
++++ b/src/odhcpd.h
+@@ -739,6 +739,8 @@
+ ssize_t netlink_get_interface_linklocal(int ifindex, struct odhcpd_ipaddr **oaddrs);
+ bool netlink_has_linklocal(int ifindex);
+ int netlink_get_interface_proxy_neigh(int ifindex, const struct in6_addr *addr);
++bool netlink_has_onlink_host_route(const struct in6_addr *addr, int ifindex,
++				  uint32_t metric);
+ int netlink_setup_route(const struct in6_addr *addr, const int prefixlen,
+ 			const int ifindex, const struct in6_addr *gw,
+ 			const uint32_t metric, const bool add);
