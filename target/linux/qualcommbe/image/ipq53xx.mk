@@ -122,7 +122,7 @@ define Device/xiaomi_be3600-pro-wired-common
 	SOC := ipq5300
 	DEVICE_PACKAGES := -kmod-ath12k -wpad-openssl -kmod-leds-gpio \
 		-ath12k-firmware-ipq5332-ddwrt -ath12k-firmware-qcn9274-ddwrt \
-		kmod-dsa-rtl837x luci-app-tmi-poe luci-i18n-tmi-poe-zh-cn
+		kmod-dsa-rtl837x luci-app-poe-controller luci-i18n-poe-controller-zh-cn
 endef
 
 define Device/xiaomi_be3600-pro-wired-p5
