@@ -1,0 +1,276 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Wed, 09 Dec 2026 00:00:13 +0800
+Subject: [PATCH] rtl837x: configure switch LEDs from device tree
+
+Load switch LED register settings and optional paired PoE LED pads
+from DT and release the LED resources on error, removal and shutdown.
+
+Split from:
+  100-wire-board-and-native-policy-interfaces.patch ([PATCH] rtl837x: wire board and native policy interfaces)
+  package/kernel/rtl837x/patches/120-wire-native-policy-and-board-interfaces.patch ([PATCH] rtl837x: wire native policy and board interfaces)
+  package/kernel/rtl837x/patches/100-migrate-local-behavior-to-upstream-regmap.patch ([PATCH] rtl837x: migrate local board and forwarding policy to regmap)
+  110-preserve-mdio-and-device-lifecycle.patch ([PATCH] rtl837x: preserve mdio and device lifecycle)
+  package/kernel/rtl837x/patches/100-mdio-transport-and-device-lifecycle.patch ([PATCH] rtl837x: preserve MDIO transport and device lifecycle)
+  120-preserve-board-topology-and-leds.patch ([PATCH] rtl837x: preserve board topology and leds)
+  package/kernel/rtl837x/patches/130-preserve-board-topology-and-led-initialization.patch ([PATCH] rtl837x: preserve board topology and LED initialization)
+  214-configure-switch-leds-from-device-tree.patch ([PATCH] rtl837x: configure switch LEDs from device tree)
+
+Merged from:
+  100-wire-board-and-native-policy-interfaces.patch ([PATCH] rtl837x: wire board and native policy interfaces)
+  110-preserve-mdio-and-device-lifecycle.patch ([PATCH] rtl837x: preserve mdio and device lifecycle)
+  120-preserve-board-topology-and-leds.patch ([PATCH] rtl837x: preserve board topology and leds)
+  214-configure-switch-leds-from-device-tree.patch ([PATCH] rtl837x: configure switch LEDs from device tree)
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/src/rtl837x.h
++++ b/src/rtl837x.h
+@@ -44,6 +44,7 @@
+ };
+ 
+ struct rtl837x_local;
++struct rtl837x_poe_leds;
+ 
+ struct realtek_priv {
+ 	struct rtl837x_local *local;
+@@ -71,6 +72,7 @@
+ 	struct rtl837x_led ports_led[RTL837X_PORT_LED_COUNT *
+ 				      RTL837X_MAX_PORT_COUNT];
+ 	struct rtl837x_led_set led_set[RTL837X_LED_SET_COUNT];
++	struct rtl837x_poe_leds *poe_leds;
+ 
+ 	int			(*write_reg_noack)(void *ctx, u32 addr, u32 data);
+ 	const struct rtl837x_ops *ops;
+@@ -161,6 +163,8 @@
+ extern const struct rtl837x_variant rtl8372n_variant;
+ 
+ int rtl837x_board_prepare(struct realtek_priv *priv);
++int rtl837x_board_led_init(struct realtek_priv *priv);
++void rtl837x_board_led_remove(struct realtek_priv *priv);
+ 
+ int rtl8372n_set_bpdu_l2mc_cpu_trap(struct realtek_priv *priv, u32 vid, u32 cpu_port_mask, bool add);
+ int rtl837x_local_init(struct dsa_switch *ds);
+--- a/src/rtl837x_board.c
++++ b/src/rtl837x_board.c
+@@ -4,10 +4,20 @@
+ #include <linux/netdevice.h>
+ #include <linux/of.h>
+ #include <linux/of_net.h>
++#include <linux/slab.h>
+ 
+ #include "rtl837x.h"
+ 
+ #define RTL837X_PORT_ISOLATION_REG(_p) (0x50c0 + ((_p) << 2))
++#define RTL837X_LED_PAD_ENABLE 0x65dc
++#define RTL837X_LED_PAD_COUNT 28
++
++struct rtl837x_poe_leds {
++	u32 ports;
++	u32 pads;
++	u32 link[32];
++	u32 powered[32];
++};
+ 
+ int rtl837x_board_prepare(struct realtek_priv *priv)
+ {
+@@ -93,3 +103,162 @@
+ 	of_node_put(ports);
+ 	return ret;
+ }
++
++static u32 rtl837x_led_register_mask(u32 reg)
++{
++	if (reg & 3)
++		return 0;
++
++	switch (reg) {
++	case 0x6520 ... 0x6548:
++	case 0x65fc:
++		return U32_MAX;
++	case 0x654c:
++		return GENMASK(17, 0);
++	case 0x65d8:
++	case 0x65e0 ... 0x65f4:
++	case 0x7f8c:
++		return GENMASK(29, 0);
++	case RTL837X_LED_PAD_ENABLE:
++		return GENMASK(30, 0);
++	case 0x65f8:
++		return GENMASK(1, 0);
++	case 0x6600:
++		return GENMASK(3, 0);
++	default:
++		return 0;
++	}
++}
++
++static ssize_t poe_led_mask_show(struct device *dev, struct device_attribute *attr,
++				char *buf)
++{
++	struct realtek_priv *priv = dev_get_drvdata(dev);
++	const struct rtl837x_poe_leds *leds = priv->poe_leds;
++	u32 pads, ports = 0;
++	unsigned int i;
++	int ret;
++
++	ret = regmap_read(priv->map, RTL837X_LED_PAD_ENABLE, &pads);
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(leds->powered); i++)
++		if (pads & leds->powered[i])
++			ports |= BIT(i);
++	return sysfs_emit(buf, "%u\n", ports);
++}
++
++static ssize_t poe_led_mask_store(struct device *dev, struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct realtek_priv *priv = dev_get_drvdata(dev);
++	const struct rtl837x_poe_leds *leds = priv->poe_leds;
++	u32 ports, pads = 0;
++	unsigned int i;
++	int ret;
++
++	ret = kstrtou32(buf, 0, &ports);
++	if (ret)
++		return ret;
++	if (ports & ~leds->ports)
++		return -EINVAL;
++
++	/* Switch both outputs together to preserve the hardware LED trigger. */
++	for (i = 0; i < ARRAY_SIZE(leds->powered); i++)
++		pads |= (ports & BIT(i)) ? leds->powered[i] : leds->link[i];
++	ret = regmap_update_bits(priv->map, RTL837X_LED_PAD_ENABLE, leds->pads, pads);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(poe_led_mask);
++
++static struct attribute *rtl837x_poe_led_attrs[] = {
++	&dev_attr_poe_led_mask.attr,
++	NULL,
++};
++
++static const struct attribute_group rtl837x_poe_led_group = {
++	.attrs = rtl837x_poe_led_attrs,
++};
++
++static struct rtl837x_poe_leds *rtl837x_parse_poe_leds(struct device *dev)
++{
++	const __be32 *map;
++	struct rtl837x_poe_leds *leds;
++	u32 state_bit, link, powered;
++	int len;
++
++	/* Each tuple maps a PoE mask bit to the link and powered pad numbers. */
++	map = of_get_property(dev->of_node, "realtek,poe-led-pads", &len);
++	if (!map)
++		return NULL;
++	if (!len || len % (3 * sizeof(*map)))
++		return ERR_PTR(-EINVAL);
++	leds = devm_kzalloc(dev, sizeof(*leds), GFP_KERNEL);
++	if (!leds)
++		return ERR_PTR(-ENOMEM);
++
++	for (; len; map += 3, len -= 3 * sizeof(*map)) {
++		state_bit = be32_to_cpu(map[0]);
++		link = be32_to_cpu(map[1]);
++		powered = be32_to_cpu(map[2]);
++		if (state_bit >= ARRAY_SIZE(leds->powered) ||
++		    link >= RTL837X_LED_PAD_COUNT || powered >= RTL837X_LED_PAD_COUNT ||
++		    link == powered || (leds->ports & BIT(state_bit)) ||
++		    (leds->pads & (BIT(link) | BIT(powered))))
++			return ERR_PTR(-EINVAL);
++		leds->ports |= BIT(state_bit);
++		leds->link[state_bit] = BIT(link);
++		leds->powered[state_bit] = BIT(powered);
++		leds->pads |= BIT(link) | BIT(powered);
++	}
++	return leds;
++}
++
++/* Apply masked LED defaults supplied by the switch DT node. */
++int rtl837x_board_led_init(struct realtek_priv *priv)
++{
++	const __be32 *settings, *entry;
++	struct rtl837x_poe_leds *leds;
++	u32 reg, mask, value;
++	int len, i, ret;
++
++	settings = of_get_property(priv->dev->of_node, "realtek,led-registers", &len);
++	if (settings) {
++		if (!len || len % (3 * sizeof(*settings)))
++			return -EINVAL;
++		for (i = 0, entry = settings; i < len; i += 3 * sizeof(*entry), entry += 3) {
++			reg = be32_to_cpu(entry[0]);
++			mask = be32_to_cpu(entry[1]);
++			value = be32_to_cpu(entry[2]);
++			if (!mask || (mask & ~rtl837x_led_register_mask(reg)) || (value & ~mask))
++				return -EINVAL;
++		}
++	}
++	leds = rtl837x_parse_poe_leds(priv->dev);
++	if (IS_ERR(leds))
++		return PTR_ERR(leds);
++
++	if (settings) {
++		for (i = 0, entry = settings; i < len; i += 3 * sizeof(*entry), entry += 3) {
++			ret = regmap_update_bits(priv->map, be32_to_cpu(entry[0]),
++						 be32_to_cpu(entry[1]), be32_to_cpu(entry[2]));
++			if (ret)
++				return ret;
++		}
++	}
++	if (!leds)
++		return 0;
++	priv->poe_leds = leds;
++	ret = device_add_group(priv->dev, &rtl837x_poe_led_group);
++	if (ret)
++		priv->poe_leds = NULL;
++	return ret;
++}
++
++void rtl837x_board_led_remove(struct realtek_priv *priv)
++{
++	if (!priv->poe_leds)
++		return;
++	device_remove_group(priv->dev, &rtl837x_poe_led_group);
++	priv->poe_leds = NULL;
++}
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -277,12 +277,18 @@
+ 	}
+ #endif /* CONFIG_GPIOLIB */
+ 
+-	rtl837x_set_led(priv);
++	ret = rtl837x_board_led_init(priv);
++	if (ret)
++		goto err_unregister_switch;
++	ret = rtl837x_set_led(priv);
++	if (ret)
++		goto err_unregister_switch;
+ 
+ 	rtl837x_debug_proc_init(priv);
+ 
+ 	return 0;
+ err_unregister_switch:
++	rtl837x_board_led_remove(priv);
+ 	dsa_unregister_switch(priv->ds);
+ 	dev_set_drvdata(dev, NULL);
+ 	return ret;
+@@ -296,6 +302,7 @@
+ 		return;
+ 
+ 	rtl837x_debug_proc_deinit(priv);
++	rtl837x_board_led_remove(priv);
+ 
+ 
+ 	dsa_unregister_switch(priv->ds);
+@@ -312,6 +319,7 @@
+ 	if (!priv)
+ 		return;
+ 
++	rtl837x_board_led_remove(priv);
+ 	dsa_switch_shutdown(priv->ds);
+ 
+ 	dev_set_drvdata(&mdiodev->dev, NULL);

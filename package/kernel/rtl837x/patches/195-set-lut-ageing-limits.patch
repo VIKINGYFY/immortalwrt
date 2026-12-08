@@ -1,0 +1,89 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Wed, 09 Dec 2026 00:00:13 +0800
+Subject: [PATCH] rtl837x: set LUT ageing limits and the default interval
+
+Expose the supported ageing range through DSA and initialize the LUT
+age counter to 300 seconds.
+
+Split from:
+  110-preserve-mdio-and-device-lifecycle.patch ([PATCH] rtl837x: preserve mdio and device lifecycle)
+  package/kernel/rtl837x/patches/100-mdio-transport-and-device-lifecycle.patch ([PATCH] rtl837x: preserve MDIO transport and device lifecycle)
+  package/kernel/rtl837x/patches/100-migrate-local-behavior-to-upstream-regmap.patch ([PATCH] rtl837x: migrate local board and forwarding policy to regmap)
+  180-preserve-mtu-controls-and-stats-lifecycle.patch ([PATCH] rtl837x: preserve mtu controls and stats lifecycle)
+  package/kernel/rtl837x/patches/180-preserve-statistics-mtu-and-teardown.patch ([PATCH] rtl8372n: preserve statistics, MTU and teardown)
+  181-wire-native-forwarding-setup.patch ([PATCH] rtl837x: wire native forwarding setup)
+  package/kernel/rtl837x/patches/181-preserve-cold-and-boot-initialization.patch ([PATCH] rtl8372n: preserve cold and boot initialization)
+  package/kernel/rtl837x/patches/182-integrate-local-forwarding-setup.patch ([PATCH] rtl8372n: integrate local forwarding setup)
+
+Merged from:
+  110-preserve-mdio-and-device-lifecycle.patch ([PATCH] rtl837x: preserve mdio and device lifecycle)
+  180-preserve-mtu-controls-and-stats-lifecycle.patch ([PATCH] rtl837x: preserve mtu controls and stats lifecycle)
+  181-wire-native-forwarding-setup.patch ([PATCH] rtl837x: wire native forwarding setup)
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -3011,6 +3011,9 @@
+ 	return 0;
+ }
+ 
++#define RTL837X_L2_AGE_CTRL_ADDR 0x5354
++#define RTL837X_L2_AGE_CTRL_AGE_UNIT_MASK GENMASK(15, 0)
++
+ static void rtl8372n_get_pause_stats(struct dsa_switch *ds, int port,
+ 				      struct ethtool_pause_stats *pause_stats)
+ {
+@@ -3029,6 +3032,20 @@
+ 	mutex_unlock(&priv->mib_lock);
+ }
+ 
++static int rtl8372n_set_ageing_time(struct dsa_switch *ds,
++				     unsigned int msecs)
++{
++	struct realtek_priv *priv = ds->priv;
++	unsigned int secs = DIV_ROUND_UP(msecs, MSEC_PER_SEC);
++
++	secs = clamp_t(unsigned int, secs, 14, 800);
++
++	/* The RTL8372N SDK represents one second as five age-unit ticks. */
++	return rtl837x_reg_bits_write(priv, RTL837X_L2_AGE_CTRL_ADDR,
++				       RTL837X_L2_AGE_CTRL_AGE_UNIT_MASK,
++				       secs * 5);
++}
++
+ static int rtl8372n_port_enable(struct dsa_switch *ds, int port,
+ 			       struct phy_device *phy)
+ {
+@@ -3388,6 +3405,12 @@
+ 	if (ret)
+ 		return ret;
+ 
++	ret = regmap_update_bits(priv->map, 0x50e8, GENMASK(6, 3), 0);
++	if (ret)
++		return ret;
++	ret = rtl8372n_set_ageing_time(ds, 300 * MSEC_PER_SEC);
++	if (ret)
++		return ret;
+ 	rtnl_lock();
+ 	switch (priv->tag_proto) {
+ 	case DSA_TAG_PROTO_MXL862_8021Q:
+@@ -3424,6 +3447,7 @@
+ 	.get_eth_mac_stats = rtl8372n_get_mac_stats,
+ 	.get_eth_ctrl_stats = rtl8372n_get_ctrl_stats,
+ 	.get_pause_stats = rtl8372n_get_pause_stats,
++	.set_ageing_time = rtl8372n_set_ageing_time,
+ 	.port_enable = rtl8372n_port_enable,
+ 	.port_disable = rtl8372n_port_disable,
+ 
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -256,6 +256,8 @@
+ 		priv->ds->phys_mii_mask = GENMASK(7, 0);
+ 	else
+ 		priv->ds->phys_mii_mask = GENMASK(7, 4);
++	priv->ds->ageing_time_min = 14000;
++	priv->ds->ageing_time_max = 800000;
+ 
+ 	ret = dsa_register_switch(priv->ds);
+ 	if (ret) {

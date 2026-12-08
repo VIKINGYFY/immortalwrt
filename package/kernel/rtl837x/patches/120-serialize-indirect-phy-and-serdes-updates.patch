@@ -1,8 +1,11 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Wed, 02 Dec 2026 23:14:20 +0800
-Subject: [PATCH] rtl837x: serialize indirect read modify write
+Date: Wed, 09 Dec 2026 00:00:13 +0800
+Subject: [PATCH] rtl837x: serialize indirect PHY and SerDes updates
 
-Reuse upstream map_lock and nolock accessors while keeping the entire PHY/SerDes read-modify-write atomic.
+Hold the indirect transaction lock across Clause 45 and SerDes register
+read-modify-write operations.
+
+Refresh of 130-serialize-indirect-read-modify-write.patch ([PATCH] rtl837x: serialize indirect read modify write).
 
 Split from:
   package/kernel/rtl837x/patches/110-serialize-indirect-register-commands.patch ([PATCH] rtl837x: serialize indirect register commands)
@@ -10,87 +13,57 @@ Split from:
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
+--- a/src/rtl837x.h
++++ b/src/rtl837x.h
+@@ -141,6 +141,8 @@
+ 			   int regnum, u16 val);
+ int rtl837x_phy_write_c45(struct realtek_priv *priv, int phy, int devad,
+ 			  int regnum, u16 val);
++int rtl837x_phy_bits_write_c45(struct realtek_priv *priv, int phy, int devad,
++			       int regnum, u16 mask, u16 data);
+ 
+ int rtl837x_sds_reg_read(struct realtek_priv *priv, u8 sds_idx, u16 sds_page,
+ 			 u16 sds_reg, u16 *pdata);
 --- a/src/rtl837x_reg.c
 +++ b/src/rtl837x_reg.c
-@@ -163,12 +163,11 @@ int rtl837x_phy_write_c22(struct realtek
- 	return rtl837x_phy_write_ocp(priv, phy, 0xA400 + (regnum * 2), val);
- }
- 
--int rtl837x_phy_read_c45(struct realtek_priv *priv, int phy, int devad, int regnum, u16 *pval)
-+static int __rtl837x_phy_read_c45(struct realtek_priv *priv, int phy, int devad, int regnum, u16 *pval)
- {
- 	int ret;
- 	u32 tmp;
- 
--	mutex_lock(&priv->map_lock);
- 
- 	ret = regmap_write(priv->map_nolock,
- 			   RTL837X_INDIRECT_ACCESS_WRITE_DATA_REG,
-@@ -205,16 +204,24 @@ int rtl837x_phy_read_c45(struct realtek_
- 
- 	*pval = (u16)tmp;
- out:
-+	return ret;
-+}
-+
-+int rtl837x_phy_read_c45(struct realtek_priv *priv, int phy, int devad, int regnum, u16 *pval)
-+{
-+	int ret;
-+
-+	mutex_lock(&priv->map_lock);
-+	ret = __rtl837x_phy_read_c45(priv, phy, devad, regnum, pval);
- 	mutex_unlock(&priv->map_lock);
+@@ -266,7 +266,8 @@
  	return ret;
  }
  
 -int rtl837x_phys_write_c45(struct realtek_priv *priv, u16 phy_mask, int devad, int regnum, u16 val)
-+static int __rtl837x_phys_write_c45(struct realtek_priv *priv, u16 phy_mask, int devad, int regnum, u16 val)
++int rtl837x_phys_write_c45(struct realtek_priv *priv, u16 phy_mask, int devad,
++			   int regnum, u16 val)
  {
  	int ret;
- 	u32 tmp;
  
--	mutex_lock(&priv->map_lock);
- 
- 	ret = regmap_write(priv->map_nolock, RTL837X_PHY_INDIRECT_ACCESS_CTRL0_REG, phy_mask);
- 	if (ret)
-@@ -250,6 +257,15 @@ int rtl837x_phys_write_c45(struct realte
- 		goto out;
- 
- out:
-+	return ret;
-+}
-+
-+int rtl837x_phys_write_c45(struct realtek_priv *priv, u16 phy_mask, int devad, int regnum, u16 val)
-+{
-+	int ret;
-+
-+	mutex_lock(&priv->map_lock);
-+	ret = __rtl837x_phys_write_c45(priv, phy_mask, devad, regnum, val);
- 	mutex_unlock(&priv->map_lock);
- 	return ret;
- }
-@@ -280,23 +296,26 @@ int rtl837x_phy_bits_write_c45(struct re
+@@ -283,19 +284,34 @@
  	int ret;
- 	u16 val;
  
--	ret = rtl837x_phy_read_c45(priv, phy, devad, regnum, &val);
-+	mutex_lock(&priv->map_lock);
-+	ret = __rtl837x_phy_read_c45(priv, phy, devad, regnum, &val);
- 	if (ret)
--		return ret;
-+		goto out;
- 
- 	val &= ~mask;
- 	val |= (data << __ffs(mask)) & mask;
- 
--	return rtl837x_phy_write_c45(priv, phy, devad, regnum, val);
+ 	mutex_lock(&priv->map_lock);
+-	ret = __rtl837x_phys_write_c45(priv,  BIT(phy), devad, regnum, val);
 +	ret = __rtl837x_phys_write_c45(priv, BIT(phy), devad, regnum, val);
-+out:
-+	mutex_unlock(&priv->map_lock);
-+	return ret;
+ 	mutex_unlock(&priv->map_lock);
+ 
+ 	return ret;
  }
  
 -int rtl837x_sds_reg_read(struct realtek_priv *priv, u8 sds_idx, u16 sds_page,
++int rtl837x_phy_bits_write_c45(struct realtek_priv *priv, int phy, int devad,
++			       int regnum, u16 mask, u16 data)
++{
++	int ret;
++	u16 val;
++
++	mutex_lock(&priv->map_lock);
++	ret = __rtl837x_phy_read_c45(priv, phy, devad, regnum, &val);
++	if (!ret) {
++		val = (val & ~mask) | ((data << __ffs(mask)) & mask);
++		ret = __rtl837x_phys_write_c45(priv, BIT(phy), devad, regnum, val);
++	}
++	mutex_unlock(&priv->map_lock);
++	return ret;
++}
++
 +static int __rtl837x_sds_reg_read(struct realtek_priv *priv, u8 sds_idx, u16 sds_page,
  			 u16 sds_reg, u16 *pdata)
  {
@@ -101,7 +74,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	ret = regmap_read_poll_timeout(priv->map_nolock,
  				       RTL837X_SDS_INDIRECT_ACCESS_CMD_REG, tmp,
-@@ -328,17 +347,25 @@ int rtl837x_sds_reg_read(struct realtek_
+@@ -327,17 +343,25 @@
  
  	*pdata = val & 0xFFFF;
  out:
@@ -129,7 +102,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	ret = regmap_read_poll_timeout(priv->map_nolock,
  				       RTL837X_SDS_INDIRECT_ACCESS_CMD_REG, tmp,
-@@ -369,6 +396,15 @@ int rtl837x_sds_reg_write(struct realtek
+@@ -368,6 +392,15 @@
  		goto out;
  
  out:
@@ -145,7 +118,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	mutex_unlock(&priv->map_lock);
  	return ret;
  }
-@@ -393,12 +429,16 @@ int rtl837x_sds_reg_bits_write(struct re
+@@ -392,12 +425,16 @@
  	int ret;
  	u16 val;
  

@@ -1,0 +1,2219 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Wed, 09 Dec 2026 00:00:13 +0800
+Subject: [PATCH] rtl837x: use native bridge, VLAN and service-tag offload
+
+Replace the legacy tag switching, STP, bridge and VLAN callbacks with
+native forwarding and a fixed 802.1ad transport. Keep isolation,
+transaction recovery, standalone operation and customer-tag preservation
+in the same policy implementation.
+
+Split from:
+  100-wire-board-and-native-policy-interfaces.patch ([PATCH] rtl837x: wire board and native policy interfaces)
+  package/kernel/rtl837x/patches/120-wire-native-policy-and-board-interfaces.patch ([PATCH] rtl837x: wire native policy and board interfaces)
+  package/kernel/rtl837x/patches/100-migrate-local-behavior-to-upstream-regmap.patch ([PATCH] rtl837x: migrate local board and forwarding policy to regmap)
+  110-preserve-mdio-and-device-lifecycle.patch ([PATCH] rtl837x: preserve mdio and device lifecycle)
+  package/kernel/rtl837x/patches/100-mdio-transport-and-device-lifecycle.patch ([PATCH] rtl837x: preserve MDIO transport and device lifecycle)
+  package/kernel/rtl837x/patches/140-native-policy-state-and-register-access.patch ([PATCH] rtl837x: define native policy state and register access)
+  package/kernel/rtl837x/patches/141-native-vlan-transactions-and-recovery.patch ([PATCH] rtl837x: retain VLAN snapshots and recovery)
+  package/kernel/rtl837x/patches/142-native-bridge-and-vlan-updates.patch ([PATCH] rtl837x: retain bridge and VLAN update transactions)
+  package/kernel/rtl837x/patches/143-native-dsa-policy-callbacks.patch ([PATCH] rtl837x: expose the native DSA policy callbacks)
+  package/kernel/rtl837x/patches/154-remove-superseded-private-vlan-helpers.patch ([PATCH] rtl8372n: remove superseded private VLAN helpers)
+  package/kernel/rtl837x/patches/155-remove-superseded-vlan-and-bridge-helpers.patch ([PATCH] rtl8372n: remove superseded VLAN and bridge helpers)
+  package/kernel/rtl837x/patches/156-remove-inactive-tag-switching.patch ([PATCH] rtl8372n: remove inactive tag switching)
+  160-select-service-tag-and-native-callbacks.patch ([PATCH] rtl837x: select service tag and native forwarding callbacks)
+  package/kernel/rtl837x/patches/160-select-local-service-tag-and-forwarding-callbacks.patch ([PATCH] rtl8372n: select the local service tag and forwarding callbacks)
+  181-wire-native-forwarding-setup.patch ([PATCH] rtl837x: wire native forwarding setup)
+  package/kernel/rtl837x/patches/181-preserve-cold-and-boot-initialization.patch ([PATCH] rtl8372n: preserve cold and boot initialization)
+  package/kernel/rtl837x/patches/182-integrate-local-forwarding-setup.patch ([PATCH] rtl8372n: integrate local forwarding setup)
+  207-simplify-fixed-tag-and-frame-length.patch ([PATCH] rtl837x: reuse MTU definitions and the fixed tag path)
+
+Merged from:
+  100-wire-board-and-native-policy-interfaces.patch ([PATCH] rtl837x: wire board and native policy interfaces)
+  110-preserve-mdio-and-device-lifecycle.patch ([PATCH] rtl837x: preserve mdio and device lifecycle)
+  140-native-policy-state-and-register-access.patch ([PATCH] rtl837x: native policy state and register access)
+  141-native-policy-isolation-and-recovery.patch ([PATCH] rtl837x: native policy isolation and recovery)
+  142-native-policy-bridge-and-vlan-transactions.patch ([PATCH] rtl837x: native policy bridge and vlan transactions)
+  143-native-policy-service-tag-and-bridge-callbacks.patch ([PATCH] rtl837x: native policy service tag and bridge callbacks)
+  144-native-policy-customer-vlan-and-lifecycle.patch ([PATCH] rtl837x: native policy customer vlan and lifecycle)
+  151-remove-unused-tag-and-isolation-helpers.patch ([PATCH] rtl837x: remove unused tag and isolation helpers)
+  152-remove-superseded-pvid-and-vlan-helpers.patch ([PATCH] rtl837x: remove superseded pvid and vlan helpers)
+  153-remove-superseded-tag-switching.patch ([PATCH] rtl837x: remove superseded tag switching)
+  154-remove-superseded-vlan-callbacks.patch ([PATCH] rtl837x: remove superseded vlan callbacks)
+  155-remove-superseded-bridge-callbacks.patch ([PATCH] rtl837x: remove superseded bridge callbacks)
+  160-select-service-tag-and-native-callbacks.patch ([PATCH] rtl837x: select service tag and native forwarding callbacks)
+  181-wire-native-forwarding-setup.patch ([PATCH] rtl837x: wire native forwarding setup)
+  207-simplify-fixed-tag-and-frame-length.patch ([PATCH] rtl837x: reuse MTU definitions and the fixed tag path)
+  208-allow-dynamic-bridges-with-disjoint-cvids.patch ([PATCH] net: dsa: rtl837x: allow dynamic bridges with disjoint C-VIDs)
+  209-preserve-cpu-egress-customer-tags.patch ([PATCH] rtl837x: preserve C-tags on CPU egress to user ports)
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/src/Makefile
++++ b/src/Makefile
+@@ -10,7 +10,7 @@
+ obj-$(CONFIG_RTL8372N_DSA) += rtl8372n_dsa.o
+ 
+ rtl8372n_dsa-objs := rtl8372n.o
+-rtl8372n_dsa-objs += rtl837x_board.o
++rtl8372n_dsa-objs += rtl837x_board.o rtl837x_policy.o
+ 
+ rtl8372n_dsa-objs += rtl837x_dbg.o
+ rtl8372n_dsa-objs += rtl837x_mdio.o
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -512,16 +512,6 @@
+ 	},
+ };
+ 
+-static bool is_8021q_tag(enum dsa_tag_protocol tag_proto)
+-{
+-	switch (tag_proto) {
+-	case DSA_TAG_PROTO_MXL862_8021Q:
+-		return true;
+-	default:
+-		return false;
+-	}
+-}
+-
+ static bool rtl837x_is_rtl8373n(struct realtek_priv *priv)
+ {
+ 	struct rtl8372n *chip_data = priv->chip_data;
+@@ -671,167 +661,6 @@
+ 	return 0;
+ }
+ 
+-static int rtl8372n_vlan_update(struct realtek_priv *priv, int vid, u32 member,
+-				u32 untag, u32 fid)
+-{
+-	struct rtl837x_vlan_data vlan_data;
+-	int ret;
+-
+-	ret = rtl837x_vlan_get(priv, vid, &vlan_data);
+-
+-	if (ret)
+-		return ret;
+-
+-	vlan_data.mbr |= member;
+-	vlan_data.untag &= ~member;
+-	vlan_data.untag |= untag;
+-	vlan_data.fid = fid;
+-	vlan_data.ivl_en = 1;
+-
+-	return rtl837x_vlan_set(priv, vid, &vlan_data);
+-}
+-
+-static int rtl8372n_set_pvid(struct realtek_priv *priv, int port,
+-			     u16 vid)
+-{
+-	enum rtl837x_frame_ingress prev_accepted_frame;
+-	struct rtl8372n *chip_data = priv->chip_data;
+-	bool prev_pvid_enabled = chip_data->pvid_enabled[port];
+-	struct dsa_switch *ds = priv->ds;
+-	u32 configured_ports = 0;
+-	struct dsa_port *dp;
+-	bool pvid_enabled;
+-	u16 prev_pvid = 0;
+-	int ret;
+-
+-	dev_dbg(priv->dev, "[%s]: port (%d), vid (%d)\n", __func__, port, vid);
+-	pvid_enabled = !!vid;
+-
+-	ret = rtl837x_vlan_port_get_pvid(priv, port, &prev_pvid);
+-	if (ret)
+-		return ret;
+-
+-	ret = rtl837x_vlan_port_get_framefilter(priv, port, &prev_accepted_frame);
+-	if (ret)
+-		return ret;
+-
+-	ret = rtl837x_vlan_port_set_pvid(priv, port, vid);
+-	if (ret)
+-		return ret;
+-
+-	chip_data->pvid_enabled[port] = pvid_enabled;
+-
+-	/* When a port have its pvid, we can accept tagged/untagged frame came in */
+-	ret = rtl837x_vlan_port_set_framefilter(priv, port, RTL837X_FRAME_TYPE_ANY_FRAME);
+-	if (ret)
+-		goto undo_pvid;
+-
+-	/* When a port have its pvid, untagged frame will marked the port pvid and forward */
+-	dsa_switch_for_each_available_port(dp, ds) {
+-		ret = rtl837x_vlan_port_set_egress_vlan_keep(priv, port, dp->index, false);
+-		if (ret)
+-			goto undo_vlan_keep;
+-
+-		configured_ports |= BIT(dp->index);
+-	}
+-
+-	return 0;
+-
+-undo_vlan_keep:
+-	dsa_switch_for_each_port(dp, ds) {
+-		if (configured_ports & BIT(dp->index))
+-			(void)rtl837x_vlan_port_set_egress_vlan_keep(priv, port, dp->index,
+-						       !prev_pvid_enabled);
+-	}
+-
+-	if (prev_accepted_frame != RTL837X_FRAME_TYPE_ANY_FRAME)
+-		(void)rtl837x_vlan_port_set_framefilter(priv, port, prev_accepted_frame);
+-
+-undo_pvid:
+-	(void)rtl837x_vlan_port_set_pvid(priv, port, prev_pvid);
+-	chip_data->pvid_enabled[port] = prev_pvid_enabled;
+-	return ret;
+-}
+-
+-static int rtl8372n_clean_pvid(struct realtek_priv *priv, int port, u16 vid)
+-{
+-	enum rtl837x_frame_ingress accepted_frame, prev_accepted_frame;
+-	struct rtl8372n *chip_data = priv->chip_data;
+-	struct dsa_switch *ds = priv->ds;
+-	u32 configured_ports = 0;
+-	struct dsa_port *dp;
+-	u16 prev_pvid;
+-	int ret;
+-
+-	ret = rtl837x_vlan_port_get_pvid(priv, port, &prev_pvid);
+-	if (ret)
+-		return ret;
+-
+-	if (prev_pvid != vid)
+-		return 0;
+-
+-	ret = rtl837x_vlan_port_get_framefilter(priv, port,
+-						&prev_accepted_frame);
+-	if (ret) {
+-		dev_err(priv->dev, "Failed to get current framefilter\n");
+-		return ret;
+-	}
+-
+-	/* When a port doesn't have pvid, and it enable vlan filter,
+-	 * Only accept tagged frame came in
+-	 */
+-	if (dsa_port_is_vlan_filtering(dsa_to_port(ds, port))) {
+-		accepted_frame = RTL837X_FRAME_TYPE_TAGGED_ONLY;
+-
+-		ret = rtl837x_vlan_port_set_framefilter(priv, port,
+-							accepted_frame);
+-		if (ret) {
+-			dev_err(priv->dev, "Failed to set port frame filter\n");
+-			return ret;
+-		}
+-	} else {
+-		/* skip undo_set_framefilter */
+-		accepted_frame = prev_accepted_frame;
+-	}
+-
+-	ret = rtl837x_vlan_port_set_pvid(priv, port, 0);
+-	if (ret) {
+-		dev_err(priv->dev, "Failed to set port PVID to 0\n");
+-		goto undo_set_framefilter;
+-	}
+-
+-	chip_data->pvid_enabled[port] = false;
+-
+-	/* When a port doesn't have pvid, the untagged frame must be
+-	 * forwarded as-is and must not carry a VID 0.
+-	 */
+-	dsa_switch_for_each_available_port(dp, ds) {
+-		ret = rtl837x_vlan_port_set_egress_vlan_keep(priv, port, dp->index, true);
+-		if (ret)
+-			goto undo_vlan_keep;
+-
+-		configured_ports |= BIT(dp->index);
+-	}
+-
+-	return 0;
+-
+-undo_vlan_keep:
+-	dsa_switch_for_each_port(dp, ds) {
+-		if (configured_ports & BIT(dp->index))
+-			(void)rtl837x_vlan_port_set_egress_vlan_keep(priv, port, dp->index,
+-						       false);
+-	}
+-
+-	(void)rtl837x_vlan_port_set_pvid(priv, port, prev_pvid);
+-
+-undo_set_framefilter:
+-	if (prev_accepted_frame != accepted_frame)
+-		(void)rtl837x_vlan_port_set_framefilter(priv, port,
+-							  prev_accepted_frame);
+-
+-	return ret;
+-}
+-
+ static int rtl8372n_get_mib_counter(struct realtek_priv *priv,
+ 				    int port,
+ 		const struct rtl837x_mib_counter *mib,
+@@ -1234,377 +1063,56 @@
+ 	return 0;
+ }
+ 
+-static int rtl8372n_set_tag_rtl(struct dsa_switch *ds)
++static int rtl8372n_set_tag_8021q(struct dsa_switch *ds)
+ {
+-	struct net_device *master_dev = NULL;
+-	struct dsa_port *dp, *cpu_dp = NULL;
+-	struct rtl8372n *chip_data;
+ 	struct realtek_priv *priv = ds->priv;
+-	int ret;
+-
+-	chip_data = priv->chip_data;
+-
+-	// Only support one CPU port
+-	dsa_switch_for_each_cpu_port(dp, ds) {
+-		cpu_dp = dp;
+-		break;
+-	}
+-
+-	if (!cpu_dp)
+-		return -ENODEV;
+-
+-	master_dev = cpu_dp->conduit;
+-
+-	if (!master_dev) {
+-		dev_err(priv->dev, "Cannot get master netdev from cpu port\n");
+-		return -ENODEV;
+-	}
++	int ret, idx;
+ 
+-	// Set external CPU DSA tag insert mode
+-	/*
+-	 *	CPU_INSERT_TO_ALL = 0,
+-	 *	CPU_INSERT_TO_TRAPPING,
+-	 *	CPU_INSERT_TO_NONE,
+-	 *	CPU_INSERT_END
+-	 */
+ 	ret = rtl837x_reg_bits_write(priv, RTL837X_CPU_CTRL_REG,
+-				     RTL837X_CPU_CTRL_INSERTMODE_MASK, 0
+-			);
+-	if (ret)
+-		return ret;
+-
+-	// Set external CPU port
+-	ret = rtl837x_reg_bits_write(priv, RTL837X_EXT_CPU_CTRL_REG,
+-				     RTL837X_EXT_CPU_CTRL_PORT_IDX_MASK, cpu_dp->index
+-			);
+-	if (ret)
+-		return ret;
+-
+-	// Enable CPU tag
+-	ret = rtl837x_reg_bits_write(priv, RTL837X_CPU_CTRL_REG,
+-				     RTL837X_CPU_CTRL_EN_MASK, 1
+-			);
+-	if (ret)
+-		return ret;
+-
+-	// Add cpu port to RTL8_4 TAG aware port
+-	ret = rtl837x_reg_bits_write(priv, RTL837X_CPU_TAG_AWARE_CTRL_REG, BIT(cpu_dp->index), 1);
++		RTL837X_CPU_CTRL_EN_MASK, 0);
+ 	if (ret)
+ 		return ret;
+-
+-	chip_data->csum_feature_backup = master_dev->wanted_features &
+-					 (NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM);
+-	chip_data->csum_feature_backup |= master_dev->wanted_features &
+-					  NETIF_F_HW_CSUM;
+-
+-	master_dev->wanted_features &= ~(NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM);
+-	master_dev->wanted_features &= ~NETIF_F_HW_CSUM;
+-	netdev_update_features(master_dev);
+-
+-	return 0;
+-}
+-
+-static int rtl8372n_teardown_tag_rtl(struct dsa_switch *ds)
+-{
+-	struct net_device *master_dev = NULL;
+-	struct dsa_port *dp, *cpu_dp = NULL;
+-	struct rtl8372n *chip_data;
+-	struct realtek_priv *priv = ds->priv;
+-
+-	chip_data = priv->chip_data;
+-
+-	// Only support one CPU port
+-	dsa_switch_for_each_cpu_port(dp, ds) {
+-		cpu_dp = dp;
+-		break;
+-	}
+-
+-	if (!cpu_dp)
+-		return -ENODEV;
+-
+-	master_dev = cpu_dp->conduit;
+-
+-	if (!master_dev) {
+-		dev_err(priv->dev, "Cannot get master netdev from cpu port\n");
+-		return -ENODEV;
+-	}
+-
+-	// Set external CPU DSA tag insert mode
+-	/*
+-	 *	CPU_INSERT_TO_ALL = 0,
+-	 *	CPU_INSERT_TO_TRAPPING,
+-	 *	CPU_INSERT_TO_NONE,
+-	 *	CPU_INSERT_END
+-	 */
+-	rtl837x_reg_bits_write(priv, RTL837X_CPU_CTRL_REG,
+-			       RTL837X_CPU_CTRL_INSERTMODE_MASK, 2
+-			);
+-
+-	// Disable CPU tag
+-	rtl837x_reg_bits_write(priv, RTL837X_CPU_CTRL_REG,
+-			       RTL837X_CPU_CTRL_EN_MASK, 0
+-			);
+-
+-	// Remove cpu port from RTL8_4 TAG aware port
+-	dsa_switch_for_each_cpu_port(dp, ds) {
+-		rtl837x_reg_bits_write(priv, RTL837X_CPU_TAG_AWARE_CTRL_REG, BIT(dp->index), 0);
+-	}
+-
+-	master_dev->wanted_features |= chip_data->csum_feature_backup;
+-	netdev_update_features(master_dev);
+-
+-	(void)rtl837x_lut_l2_flush_all(priv);
+-	return 0;
+-}
+-
+-static int rtl8372n_set_tag_8021q(struct dsa_switch *ds)
+-{
+-	struct realtek_priv *priv = ds->priv;
+-	int ret;
+-
+-	//  bit0: internal cpu; bit1: external cpu
+ 	ret = rtl837x_reg_bits_write(priv, RTL837X_SVLAN_TRAP_CTRL_REG,
+-				     RTL837X_SVLAN_TRAP_CTRL_CPU_TYPE_MASK, BIT(1)
+-			);
++		RTL837X_SVLAN_TRAP_CTRL_CPU_TYPE_MASK, BIT(1));
+ 	if (ret)
+ 		return ret;
+-
+-	// Set S-VLAN upstream priority reference setting.
+-	/*
+-	 *	REF_INTERNAL_PRI = 0,
+-	 *	REF_CTAG_PRI,
+-	 *	REF_SVLAN_PRI,
+-	 *	REF_PB_PRI,
+-	 *	REF_PRI_END
+-	 */
+ 	ret = rtl837x_reg_bits_write(priv, RTL837X_VS_CTRL_REG,
+-				     RTL837X_VS_CTRL_SPRISEL_MASK, 1
+-			);
++		RTL837X_VS_CTRL_SPRISEL_MASK, 1);
+ 	if (ret)
+ 		return ret;
+-
+-	// Drop packets received from the CPU port without an S-tag
+-	/*
+-	 *	UNTAG_DROP = 0,
+-	 *	UNTAG_TRAP,
+-	 *	UNTAG_ASSIGN,
+-	 *	UNTAG_END
+-	 */
+ 	ret = rtl837x_reg_bits_write(priv, RTL837X_VS_CTRL_REG,
+-				     RTL837X_VS_CTRL_UNTAG_MASK, 0
+-		);
++		RTL837X_VS_CTRL_UNTAG_MASK | RTL837X_VS_CTRL_UIFSEG_MASK, 0);
+ 	if (ret)
+ 		return ret;
+-
+-	// Set custom TPID
+-	ret = rtl837x_reg_write(priv, RTL837X_VS_GLB_CTRL_REG, ETH_P_8021Q);
++	ret = rtl837x_reg_write(priv, RTL837X_VS_GLB_CTRL_REG, ETH_P_8021AD);
+ 	if (ret)
+ 		return ret;
+-
+-	// Set cpu port as service port
+ 	ret = rtl837x_reg_write(priv, RTL837X_VS_UPLINK_PORT_REG, dsa_cpu_ports(ds));
+ 	if (ret)
+ 		return ret;
+-
+-	for (int idx = 0; idx <= RTL837x_C2SIDXMAX;  idx++) {
++	for (idx = 0; idx <= RTL837x_C2SIDXMAX; idx++) {
+ 		ret = rtl837x_reg_write(priv, RTL837X_VLAN_C2S_ENTRY_REG(idx) + 4, 0);
+ 		if (ret)
+ 			return ret;
+-
+ 		ret = rtl837x_reg_write(priv, RTL837X_VLAN_C2S_ENTRY_REG(idx), 0);
+ 		if (ret)
+ 			return ret;
+ 	}
+-
+-	// Set Port Ingress Tag Action
+-	/*
+-	 *	UNASSIGN_PBSVID = 0,
+-	 *	UNASSIGN_TRAP,
+-	 *	UNASSIGN_END
+-	 */
+-	ret = rtl837x_reg_bits_write(priv, RTL837X_VS_CTRL_REG,
+-				     RTL837X_VS_CTRL_UIFSEG_MASK, 0
+-		);
++	ret = dsa_tag_8021q_register(ds, htons(ETH_P_8021AD));
+ 	if (ret)
+ 		return ret;
+-
+-	ret = dsa_tag_8021q_register(ds, htons(ETH_P_8021Q));
++	ret = rtl837x_local_bridge_init(ds);
+ 	if (ret)
+-		return ret;
+-
+-	return 0;
++		dsa_tag_8021q_unregister(ds);
++	return ret;
+ }
+ 
+ static int rtl8372n_teardown_tag_8021q(struct dsa_switch *ds)
+ {
+-	struct rtl837x_vlan_data vlan_data;
+-	struct rtl8372n *chip_data;
+ 	struct realtek_priv *priv = ds->priv;
+-	struct dsa_port *dp = NULL;
+-
+-	chip_data = priv->chip_data;
+-
+ 	if (ds->tag_8021q_ctx)
+ 		dsa_tag_8021q_unregister(ds);
+-
+-	// Clean service port
+-	rtl837x_reg_write(priv, RTL837X_VS_UPLINK_PORT_REG, 0);
+-
+-	vlan_data.mbr = 0;
+-	vlan_data.untag = 0;
+-	vlan_data.fid = 0;
+-	vlan_data.ivl_en = 1;
+-
+-	// Remove s-tag vlan entries
+-	for (int i = 0; i < 4096; i++) {
+-		if (chip_data->dsa_tag_8021q_vid[i]) {
+-			chip_data->dsa_tag_8021q_vid[i] = false;
+-			rtl837x_vlan_set(priv, i, &vlan_data);
+-		}
+-	}
+-
+-	dsa_switch_for_each_user_port(dp, ds) {
+-		rtl837x_reg_bits_write(priv, RTL837X_VS_PORT_DFLT_SVID_REG(dp->index),
+-				       RTL837X_VS_PORT_DFLT_SVID_MASK(dp->index), 0
+-				);
+-	}
+-
+-	(void)rtl837x_lut_l2_flush_all(priv);
+-	return 0;
+-}
+-
+-static int rtl8372n_tag_8021q_vlan_add(struct dsa_switch *ds, int port,
+-				       u16 vid, u16 flags)
+-{
+-	struct rtl8372n *chip_data;
+-	struct realtek_priv *priv = ds->priv;
+-	u32 member = 0, untag = 0;
+-	int ret = 0;
+-
+-	chip_data = priv->chip_data;
+-
+-	dev_dbg(priv->dev, "[%s]: port: %d, vid:%u, flags: %u\n", __func__, port, vid, flags);
+-
+-	// Set Port SVID
+-	if (flags & BRIDGE_VLAN_INFO_PVID)
+-		ret = rtl837x_reg_bits_write(priv, RTL837X_VS_PORT_DFLT_SVID_REG(port),
+-					     RTL837X_VS_PORT_DFLT_SVID_MASK(port), vid
+-				);
+-	if (ret)
+-		return ret;
+-
+-	member |= BIT(port);
+-	if (dsa_is_user_port(ds, port))
+-		untag |= BIT(port);
+-
+-	ret = rtl8372n_vlan_update(priv, vid, member, untag, 0);
+-	if (ret)
+-		goto fail_rollback;
+-
+-	chip_data->dsa_tag_8021q_vid[vid] = true;
+-	return 0;
+-
+-fail_rollback:
+-	dev_err(priv->dev, "failed to add 8021q tag for port(%d) vid: %u\n", port, vid);
+-
+-	if (flags & BRIDGE_VLAN_INFO_PVID)
+-		rtl837x_reg_bits_write(priv, RTL837X_VS_PORT_DFLT_SVID_REG(port),
+-				       RTL837X_VS_PORT_DFLT_SVID_MASK(port), 0
+-				);
+-	return ret;
+-}
+-
+-static int rtl8372n_tag_8021q_vlan_del(struct dsa_switch *ds, int port,
+-				       u16 vid)
+-{
+-	struct rtl837x_vlan_data vlan_data;
+-	struct rtl8372n *chip_data;
+-	struct realtek_priv *priv = ds->priv;
+-	int ret;
+-
+-	chip_data = priv->chip_data;
+-
+-	dev_dbg(priv->dev, "[%s]: port: %d, vid: %u\n", __func__, port, vid);
+-
+-	ret = rtl837x_vlan_get(priv, vid, &vlan_data);
+-	if (ret)
+-		return ret;
+-
+-	vlan_data.mbr &= ~BIT(port);
+-	vlan_data.untag &= ~BIT(port);
+-	vlan_data.ivl_en = 1;
+-
+-	if (!vlan_data.mbr) {
+-		vlan_data.untag = 0;
+-		vlan_data.fid = 0;
+-	}
+-
+-	ret = rtl837x_vlan_set(priv, vid, &vlan_data);
+-	if (ret) {
+-		dev_err(priv->dev,
+-			"failed to remove SVLAN %u\n",
+-			vid);
+-		return ret;
+-	}
+-
+-	chip_data->dsa_tag_8021q_vid[vid] = false;
+-
+-	// Clean Port SVID
+-	if (dsa_is_user_port(ds, port))
+-		ret = rtl837x_reg_bits_write(priv, RTL837X_VS_PORT_DFLT_SVID_REG(port),
+-					     RTL837X_VS_PORT_DFLT_SVID_MASK(port), 0
+-				);
+-	if (ret) {
+-		dev_err(priv->dev,
+-			"failed to clean port(%d) SVID %u\n",
+-			port, vid);
+-		return ret;
+-	}
+-
+-	return 0;
+-}
+-
+-/* TODO: fail rollback */
+-static int rtl8372n_change_tag_protocol(struct dsa_switch *ds,
+-					enum dsa_tag_protocol proto)
+-{
+-	struct realtek_priv *priv = ds->priv;
+-	int ret;
+-
+-	dev_dbg(priv->dev, "[%s]: proto: %d\n", __func__, proto);
+-
+-	switch (priv->tag_proto) {
+-	case DSA_TAG_PROTO_MXL862_8021Q:
+-		ret = rtl8372n_teardown_tag_8021q(ds);
+-		if (ret)
+-			return ret;
+-		break;
+-	case DSA_TAG_PROTO_RTL8_4:
+-		ret = rtl8372n_teardown_tag_rtl(ds);
+-		if (ret)
+-			return ret;
+-		break;
+-	default:
+-		break;
+-	}
+-
+-	switch (proto) {
+-	case DSA_TAG_PROTO_MXL862_8021Q:
+-		ret = rtl8372n_set_tag_8021q(ds);
+-		if (ret)
+-			return ret;
+-		break;
+-	case DSA_TAG_PROTO_RTL8_4:
+-		ret = rtl8372n_set_tag_rtl(ds);
+-		if (ret)
+-			return ret;
+-		break;
+-	default:
+-		return -EPROTONOSUPPORT;
+-	}
+-	priv->tag_proto = proto;
+-
+-	return 0;
++	return rtl837x_reg_write(priv, RTL837X_VS_UPLINK_PORT_REG, 0);
+ }
+ 
+ static int rtl8372n_port_set_isolation(struct realtek_priv *priv, int port,
+@@ -1613,20 +1121,6 @@
+ 	return rtl837x_reg_write(priv, RTL837X_PORT_ISOLATION_REG(port), mask);
+ }
+ 
+-static int rtl8372n_port_add_isolation(struct realtek_priv *priv, int port,
+-				       u32 mask)
+-{
+-	return rtl837x_reg_bits_write(priv, RTL837X_PORT_ISOLATION_REG(port),
+-				  mask, 0xffffffff);
+-}
+-
+-static int rtl8372n_port_remove_isolation(struct realtek_priv *priv, int port,
+-					  u32 mask)
+-{
+-	return rtl837x_reg_bits_write(priv, RTL837X_PORT_ISOLATION_REG(port),
+-				  mask, 0);
+-}
+-
+ static void rtl8372n_get_strings(struct dsa_switch *ds, int port, u32 stringset,
+ 				 uint8_t *data)
+ {
+@@ -1777,108 +1271,6 @@
+ 	mutex_unlock(&priv->mib_lock);
+ }
+ 
+-static int rtl8372n_port_vlan_filtering(struct dsa_switch *ds, int port,
+-					bool vlan_filtering, struct netlink_ext_ack *extack)
+-{
+-	enum rtl837x_frame_ingress prev_accepted_frame, accepted_frame;
+-	enum rtl837x_vlan_egress_mode mode;
+-	struct rtl8372n *chip_data;
+-	struct realtek_priv *priv = ds->priv;
+-	u32 configured_ports = 0;
+-	struct dsa_port *dp;
+-	int ret;
+-
+-	chip_data = priv->chip_data;
+-
+-	dev_dbg(priv->dev, "[%s]: port (%d), filtering: %s\n", __func__,
+-		port, !!vlan_filtering ? "true" : "false");
+-
+-	ret = rtl837x_vlan_port_get_framefilter(priv, port, &prev_accepted_frame);
+-	if (ret) {
+-		NL_SET_ERR_MSG_MOD(extack,
+-				   "Failed to get current framefilter");
+-		return ret;
+-	}
+-
+-	/* While filtering, only accepts untagged frames if PVID is enabled */
+-	accepted_frame = RTL837X_FRAME_TYPE_ANY_FRAME;
+-	if (vlan_filtering)
+-		accepted_frame = chip_data->pvid_enabled[port] ?
+-				    RTL837X_FRAME_TYPE_ANY_FRAME : RTL837X_FRAME_TYPE_TAGGED_ONLY;
+-
+-	/* When vlan filter is enable/disabled in a bridge, this function is
+-	 * called for all member ports. We need to enable/disable ingress
+-	 * VLAN membership check.
+-	 */
+-	ret = rtl837x_vlan_port_set_ingress_filtering(priv, port, vlan_filtering);
+-	if (ret)
+-		return ret;
+-
+-	/* However, we also enable/disable egress filtering because the switch
+-	 * still consider the egress interface VLAN membership to forward the
+-	 * traffic. We enable/disable that check disabling/enabling transparent
+-	 * VLAN between the ingress port and all other available ports.
+-	 */
+-	dsa_switch_for_each_available_port(dp, ds) {
+-		/* port isolation will still keep traffic inside the bridge */
+-		ret = rtl837x_vlan_port_set_transparent(priv, port, dp->index,
+-							!vlan_filtering);
+-		if (ret)
+-			goto undo_transparent;
+-
+-		configured_ports |= BIT(dp->index);
+-	}
+-
+-	if (accepted_frame != prev_accepted_frame) {
+-		ret = rtl837x_vlan_port_set_framefilter(priv, port,
+-							accepted_frame);
+-		if (ret) {
+-			NL_SET_ERR_MSG_MOD(extack,
+-					   "Failed to set port framefilter");
+-			goto undo_transparent;
+-		}
+-	}
+-
+-	/* When VLAN filtering is disabled, preserve frames exactly as received.
+-	 * Otherwise, the VLAN egress pipeline may still alter tag state
+-	 * according to VLAN membership and untag configuration.
+-	 */
+-	if (vlan_filtering)
+-		mode = RTL837X_VLAN_EGRESS_MODE_ORIGINAL;
+-	else
+-		mode = RTL837X_VLAN_EGRESS_MODE_REAL_KEEP;
+-
+-	ret = rtl837x_vlan_port_set_vlan_egress_mode(priv, port, mode);
+-	if (ret)
+-		goto undo_set_framefilter;
+-
+-	return ret;
+-
+-undo_set_framefilter:
+-	if (prev_accepted_frame != accepted_frame)
+-		rtl837x_vlan_port_set_framefilter(priv, port,
+-						  prev_accepted_frame);
+-undo_transparent:
+-	/* The DSA core guarantees this callback is only invoked on an actual
+-	 * state transition, ensuring the previous hardware state was the
+-	 * opposite (!vlan_filtering). It is also called during setup but, in
+-	 * that case, any failure here aborts the entire switch initialization.
+-	 *
+-	 * VLAN_INGRESS and VLAN_EGRESS_TRANSPARENT states are directly derived
+-	 * from vlan_filtering. That way, we can simply undo it without
+-	 * checking the current HW state as we do with VLAN_EGRESS_MODE.
+-	 */
+-	dsa_switch_for_each_port(dp, ds) {
+-		if (configured_ports & BIT(dp->index))
+-			rtl837x_vlan_port_set_transparent(priv, port, dp->index,
+-							  vlan_filtering);
+-	}
+-
+-	rtl837x_vlan_port_set_ingress_filtering(priv, port, !vlan_filtering);
+-
+-	return ret;
+-}
+-
+ /*
+  * We can utilize the TRAP functionality of the rtl8_4 tag to redirect BPDU
+  * frames to the CPU. This process attaches an rtk8_4 DSA tag to the frames,
+@@ -1898,11 +1290,11 @@
+  * to the CPU and to no other port", whereas the member port mask of an L2
+  * multicast entry can.
+  */
+-static int rtl8372n_set_bpdu_l2mc_cpu_trap(struct realtek_priv *priv, u32 vid,
++int rtl8372n_set_bpdu_l2mc_cpu_trap(struct realtek_priv *priv, u32 vid,
+ 					   u32 cpu_port_mask, bool add)
+ {
+-	struct rtl837x_lut_entry entry = {0};
+ 	const u8 bpdu[] = { 0x01, 0x80, 0xC2, 0x00, 0x00, 0x00 };
++	struct rtl837x_lut_entry entry = {0};
+ 	int ret;
+ 
+ 	entry.type = RTL837X_LUT_TYPE_L2_MC;
+@@ -1924,136 +1316,6 @@
+ 	return rtl837x_lut_del(priv, entry.addr);
+ }
+ 
+-static int rtl8372n_vlan_add(struct dsa_switch *ds, int port,
+-			     const struct switchdev_obj_port_vlan *vlan,
+-			    struct netlink_ext_ack *extack)
+-{
+-	struct rtl837x_vlan_data vlan_data_bak;
+-	struct realtek_priv *priv = ds->priv;
+-	bool untagged = !!(vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED);
+-	u32 member = 0, untag = 0;
+-	bool pvid = !!(vlan->flags & BRIDGE_VLAN_INFO_PVID);
+-	u16 vid = vlan->vid;
+-	int ret;
+-
+-	if (vid == 0) {
+-		NL_SET_ERR_MSG_MOD(extack, "VLAN 0 is reserved by this driver");
+-		return -EOPNOTSUPP;
+-	}
+-
+-	if (vid_is_dsa_8021q(vid) && is_8021q_tag(priv->tag_proto)) {
+-		NL_SET_ERR_MSG_MOD(extack, "Range 3072-4095 reserved for dsa_8021q operation");
+-		return -EINVAL;
+-	}
+-
+-	member |= BIT(port);
+-
+-	if (untagged)
+-		untag |= BIT(port);
+-
+-	dev_dbg(priv->dev, "[%s] add VLAN %d on port %d, %s, %s\n", __func__,
+-		vlan->vid, port, untagged ? "untagged" : "tagged",
+-		pvid ? "PVID" : "no PVID");
+-
+-	ret = rtl837x_vlan_get(priv, vid, &vlan_data_bak);
+-	if (ret)
+-		return ret;
+-
+-	ret = rtl8372n_vlan_update(priv, vid, member, untag, 0);
+-	if (ret) {
+-		dev_err(priv->dev, "failed to set up VLAN %04x\n",
+-			vid);
+-		goto fail_rollback;
+-	}
+-
+-	/* Add bpdu trap rule for vlan */
+-	ret = rtl8372n_set_bpdu_l2mc_cpu_trap(priv, vid,
+-					      dsa_cpu_ports(priv->ds), true);
+-	if (ret)
+-		dev_warn(priv->dev,
+-			 "failed to install BPDU trap for VLAN %04x: %d\n",
+-			 vid, ret);
+-
+-	if (pvid) {
+-		ret = rtl8372n_set_pvid(priv, port, vid);
+-		if (ret) {
+-			dev_err(priv->dev, "failed to set PVID on port %d to VLAN %04x\n",
+-				port, vid);
+-			goto fail_rollback;
+-		}
+-	} else {
+-		ret = rtl8372n_clean_pvid(priv, port, vid);
+-		if (ret) {
+-			dev_err(priv->dev, "failed to clean PVID on port %d to VLAN %04x\n",
+-				port, vid);
+-			goto fail_rollback;
+-		}
+-	}
+-
+-	return 0;
+-
+-fail_rollback:
+-	{
+-		int r = rtl837x_vlan_set(priv, vid, &vlan_data_bak);
+-
+-		if (r)
+-			dev_err(priv->dev,
+-				"failed to restore VLAN %04x: %d\n",
+-				vid, r);
+-	}
+-	return ret;
+-}
+-
+-static int rtl8372n_vlan_del(struct dsa_switch *ds, int port,
+-			     const struct switchdev_obj_port_vlan *vlan)
+-{
+-	struct rtl837x_vlan_data vlan_data;
+-	struct realtek_priv *priv = ds->priv;
+-	int ret;
+-
+-	dev_dbg(priv->dev, "[%s]: port (%d) vid (%d)\n", __func__,
+-		port, vlan->vid);
+-
+-	ret = rtl8372n_clean_pvid(priv, port, vlan->vid);
+-	if (ret) {
+-		dev_err(priv->dev, "[%s] failed to clean PVID on port %d to VLAN %04x\n", __func__,
+-			port, vlan->vid);
+-		return ret;
+-	}
+-
+-	ret = rtl837x_vlan_get(priv, vlan->vid, &vlan_data);
+-	if (ret)
+-		return ret;
+-
+-	vlan_data.mbr &= ~BIT(port);
+-	vlan_data.untag &= ~BIT(port);
+-	vlan_data.ivl_en = 1;
+-
+-	if (!vlan_data.mbr) {
+-		vlan_data.untag = 0;
+-		vlan_data.fid = 0;
+-	}
+-
+-	ret = rtl837x_vlan_set(priv, vlan->vid, &vlan_data);
+-	if (ret) {
+-		dev_err(priv->dev,
+-			"failed to remove VLAN %04x\n",
+-			vlan->vid);
+-		return ret;
+-	}
+-
+-	/* The VLAN is really gone now, drop the BPDU trap rule with it */
+-	if (!vlan_data.mbr) {
+-		ret = rtl8372n_set_bpdu_l2mc_cpu_trap(priv, vlan->vid, 0, false);
+-		if (ret)
+-			dev_warn(priv->dev,
+-				 "failed to remove BPDU trap for VLAN %04x: %d\n",
+-				 vlan->vid, ret);
+-	}
+-
+-	return 0;
+-}
+-
+ static int rtl8372n_port_set_ucast_flood(struct realtek_priv *priv, int port,
+ 					 bool enable)
+ {
+@@ -2164,124 +1426,6 @@
+ 	return 0;
+ }
+ 
+-static int
+-rtl8372n_port_bridge_join(struct dsa_switch *ds, int port,
+-			  struct dsa_bridge bridge,
+-			   bool *tx_fwd_offload,
+-			   struct netlink_ext_ack *extack)
+-{
+-	struct realtek_priv *priv = ds->priv;
+-	struct dsa_port *dp;
+-	u32 port_bitmap = 0;
+-	int ret;
+-
+-	/* Loop over all other ports than the current one */
+-	dsa_switch_for_each_user_port(dp, ds) {
+-		/* Not on this bridge */
+-		if (!dsa_port_offloads_bridge(dp, &bridge))
+-			continue;
+-
+-		/* Current port handled last */
+-		if (dp->index == port)
+-			continue;
+-
+-		/* Join this port to each other port on the bridge */
+-		ret = rtl8372n_port_add_isolation(priv, dp->index, BIT(port));
+-		if (ret) {
+-			dev_err(priv->dev,
+-				"failed to join port %d to port %d: %d\n",
+-				dp->index, port, ret);
+-			goto fail_rollback;
+-		}
+-
+-		port_bitmap |= BIT(dp->index);
+-	}
+-	dev_dbg(priv->dev, "[%s]: port(%d) isolate(0x%04x)\n", __func__,
+-		port, port_bitmap);
+-
+-	/* Set the bits for the ports we can access */
+-	ret = rtl8372n_port_add_isolation(priv, port, port_bitmap);
+-	if (ret) {
+-		dev_err(priv->dev, "failed to join port %d: %d\n", port, ret);
+-		goto fail_rollback;
+-	}
+-
+-	ret = rtl837x_lut_port_set_learning(priv, port, true);
+-	if (ret)
+-		goto fail_rollback;
+-
+-	return 0;
+-
+-fail_rollback:
+-	{
+-		int r;
+-		/* Drop the access rights of this port */
+-		r = rtl8372n_port_remove_isolation(priv, port, port_bitmap);
+-		if (r)
+-			dev_err(priv->dev,
+-				"failed to drop access rights of port %d: %d\n",
+-				port, r);
+-
+-		/* And drop the access rights other ports gained towards us */
+-		dsa_switch_for_each_user_port(dp, ds) {
+-			if (!(port_bitmap & BIT(dp->index)))
+-				continue;
+-
+-			r = rtl8372n_port_remove_isolation(priv, dp->index, BIT(port));
+-			if (r)
+-				dev_err(priv->dev,
+-					"failed to drop port %d access to port %d: %d\n",
+-					dp->index, port, r);
+-		}
+-	}
+-	return ret;
+-}
+-
+-static void
+-rtl8372n_port_bridge_leave(struct dsa_switch *ds, int port,
+-			   struct dsa_bridge bridge)
+-{
+-	struct realtek_priv *priv = ds->priv;
+-	struct dsa_port *dp;
+-	u32 port_bitmap = 0;
+-	int ret;
+-
+-	dev_dbg(priv->dev, "[%s]: %d\n", __func__,
+-		port);
+-
+-	/* Loop over all other ports than this one */
+-	dsa_switch_for_each_user_port(dp, ds) {
+-		/* Not on this bridge */
+-		if (!dsa_port_offloads_bridge(dp, &bridge))
+-			continue;
+-
+-		/* Current port handled last */
+-		if (dp->index == port)
+-			continue;
+-
+-		/* Remove this port from any other port on the bridge */
+-		ret = rtl8372n_port_remove_isolation(priv, dp->index,
+-						     BIT(port));
+-		if (ret) {
+-			dev_err(priv->dev,
+-				"failed to leave port %d from port %d: %d\n",
+-				dp->index, port, ret);
+-		}
+-
+-		port_bitmap |= BIT(dp->index);
+-	}
+-	/* Clear the bits for the ports we can not access, leave ourselves */
+-	ret = rtl8372n_port_remove_isolation(priv, port, port_bitmap);
+-	if (ret)
+-		dev_err(priv->dev, "failed to remove port(%d) isolation err: %d\n", port, ret);
+-
+-	ret = rtl837x_lut_port_set_learning(priv, port, false);
+-	if (ret)
+-		dev_err(priv->dev,
+-			"failed to disable learning on port %d: %pe\n",
+-			port, ERR_PTR(ret));
+-}
+-
+ static int rtl8372n_set_mac_eee(struct dsa_switch *ds, int port, struct ethtool_keee *eee)
+ {
+ 	struct realtek_priv *priv = ds->priv;
+@@ -3190,6 +2334,10 @@
+ 
+ 	dsa_switch_for_each_port(dp, ds)
+ 		cancel_delayed_work_sync(&chip_data->ports[dp->index].mib_work);
++
++	rtnl_lock();
++	rtl8372n_teardown_tag_8021q(ds);
++	rtnl_unlock();
+ }
+ 
+ // TODO: init chip based on rtl837x_chip_info
+@@ -3221,6 +2369,7 @@
+ 	struct dsa_port *dp;
+ 	u16 phy_mask = 0;
+ 	u32 phy_enables = RTL837X_RESET_CTRL_GPHY_EN;
++	u32 val;
+ 	int cpu_dp_cnt = 0;
+ 	int ret;
+ 
+@@ -3335,63 +2484,29 @@
+ 		return ret;
+ 	}
+ 
+-	ds->fdb_isolation = true;
+-	ds->assisted_learning_on_cpu_port = true;
+-
+ 	// Reset vlan table
+ 	ret = rtl837x_reg_bits_write(priv, RTL837X_VLAN_CTRL_REG,
+ 				     RTL837X_VLAN_CTRL_TABLE_RST_MASK, 1);
+ 	if (ret)
+ 		return ret;
+-
+-	dsa_switch_for_each_user_port(dp, ds) {
+-		/* Forward only to the CPU */
+-		ret = rtl8372n_port_set_isolation(priv, dp->index,
+-						  dsa_cpu_ports(ds));
+-		if (ret)
+-			return ret;
+-	}
+-
+-	dsa_switch_for_each_cpu_port(dp, ds) {
+-		ret = rtl8372n_port_set_isolation(priv, dp->index,
+-						  dsa_user_ports(ds));
+-		if (ret)
+-			return ret;
+-	}
++	ret = regmap_read_poll_timeout(priv->map, RTL837X_VLAN_CTRL_REG, val,
++				       !(val & RTL837X_VLAN_CTRL_TABLE_RST_MASK),
++				       10, 100000);
++	if (ret)
++		return dev_err_probe(priv->dev, ret, "VLAN table reset timed out\n");
+ 
+ 	dsa_switch_for_each_available_port(dp, ds) {
+-		/* Flood every kind of frame to every port, as DSA expects for
+-		 * standalone ports; port_bridge_flags changes it per bridge port.
+-		 */
+-		ret = rtl8372n_port_set_ucast_flood(priv, dp->index, true);
+-		if (ret)
+-			return ret;
++		int port = dp->index;
+ 
+-		ret = rtl8372n_port_set_mcast_flood(priv, dp->index, true);
++		ret = rtl8372n_port_set_ucast_flood(priv, port, true);
+ 		if (ret)
+ 			return ret;
+-
+-		ret = rtl8372n_port_set_bcast_flood(priv, dp->index, true);
++		ret = rtl8372n_port_set_mcast_flood(priv, port, true);
+ 		if (ret)
+ 			return ret;
+-
+-		/* Disable vlan-filtering for all ports */
+-		ret = rtl8372n_port_vlan_filtering(ds, dp->index, false, NULL);
+-		if (ret) {
+-			dev_err(priv->dev,
+-				"Failed to disable vlan filtering on port %d\n",
+-				dp->index);
+-			return ret;
+-		}
+-
+-		/* The switch default pvid is 1, clean it */
+-		ret = rtl8372n_clean_pvid(priv, dp->index, 1);
+-		if (ret) {
+-			dev_err(priv->dev,
+-				"Failed to clean pvid %d on port %d\n",
+-				1, dp->index);
++		ret = rtl8372n_port_set_bcast_flood(priv, port, true);
++		if (ret)
+ 			return ret;
+-		}
+ 	}
+ 
+ 	ret = rtl837x_lut_l2_flush_all(priv);
+@@ -3411,17 +2526,24 @@
+ 	ret = rtl8372n_set_ageing_time(ds, 300 * MSEC_PER_SEC);
+ 	if (ret)
+ 		return ret;
+-	rtnl_lock();
+-	switch (priv->tag_proto) {
+-	case DSA_TAG_PROTO_MXL862_8021Q:
+-		ret = rtl8372n_set_tag_8021q(ds);
+-		break;
+-	case DSA_TAG_PROTO_RTL8_4:
+-		ret = rtl8372n_set_tag_rtl(ds);
+-		break;
+-	default:
+-		ret = -EPROTONOSUPPORT;
++	/* Clear boot egress bypass before applying native membership. */
++	dsa_switch_for_each_port(dp, ds) {
++		int port = dp->index;
++		u32 mask = GENMASK(9, 0) << ((port % 3) * 10);
++
++		ret = regmap_update_bits(priv->map, 0x4eb8 + (port / 3) * 4, mask, 0);
++		if (ret)
++			return ret;
++		ret = regmap_update_bits(priv->map, 0x6728 + (port / 3) * 4, mask, 0);
++		if (ret)
++			return ret;
+ 	}
++	ret = rtl837x_local_init(ds);
++	if (ret)
++		return ret;
++
++	rtnl_lock();
++	ret = rtl8372n_set_tag_8021q(ds);
+ 	rtnl_unlock();
+ 	if (ret)
+ 		return ret;
+@@ -3433,7 +2555,6 @@
+ 
+ static const struct dsa_switch_ops rtl8372n_switch_ops_mdio = {
+ 	.get_tag_protocol = rtl8372n_get_tag_protocol,
+-	.change_tag_protocol = rtl8372n_change_tag_protocol,
+ 	.setup = rtl8372n_setup,
+ 	.teardown = rtl8372n_teardown,
+ 
+@@ -3451,18 +2572,18 @@
+ 	.port_enable = rtl8372n_port_enable,
+ 	.port_disable = rtl8372n_port_disable,
+ 
+-	.port_vlan_filtering = rtl8372n_port_vlan_filtering,
+-	.port_vlan_add = rtl8372n_vlan_add,
+-	.port_vlan_del = rtl8372n_vlan_del,
++	.port_vlan_filtering = rtl837x_port_vlan_filtering,
++	.port_vlan_add = rtl837x_port_vlan_add,
++	.port_vlan_del = rtl837x_port_vlan_del,
+ 
+-	.port_stp_state_set = rtl8372n_port_stp_state_set,
++	.port_stp_state_set = rtl837x_local_stp_set,
+ 
+ 	.port_pre_bridge_flags = rtl8372n_port_pre_bridge_flags,
+ 	.port_bridge_flags = rtl8372n_port_bridge_flags,
+ 	.port_change_mtu = rtl8372n_port_change_mtu,
+ 	.port_max_mtu = rtl8372n_port_max_mtu,
+-	.port_bridge_join = rtl8372n_port_bridge_join,
+-	.port_bridge_leave = rtl8372n_port_bridge_leave,
++	.port_bridge_join = rtl837x_port_bridge_join,
++	.port_bridge_leave = rtl837x_port_bridge_leave,
+ 
+ 	.port_fdb_add  = rtl8372n_port_fdb_add,
+ 	.port_fdb_del  = rtl8372n_port_fdb_del,
+@@ -3471,8 +2592,8 @@
+ 	.port_mdb_del  = rtl8372n_port_mdb_del,
+ 	.port_fast_age = rtl8372n_port_fast_age,
+ 
+-	.tag_8021q_vlan_add = rtl8372n_tag_8021q_vlan_add,
+-	.tag_8021q_vlan_del = rtl8372n_tag_8021q_vlan_del,
++	.tag_8021q_vlan_add = rtl837x_tag_8021q_vlan_add,
++	.tag_8021q_vlan_del = rtl837x_tag_8021q_vlan_del,
+ 
+ 	.support_eee		= dsa_supports_eee,
+ 	.set_mac_eee		= rtl8372n_set_mac_eee,
+@@ -3494,7 +2615,7 @@
+ const struct rtl837x_variant rtl8372n_variant = {
+ 	.ds_ops_mdio = &rtl8372n_switch_ops_mdio,
+ 	.ops = &rtl8372n_ops,
+-	.def_tag_proto = DSA_TAG_PROTO_RTL8_4,
++	.def_tag_proto = DSA_TAG_PROTO_RTL837X_8021AD,
+ 	.pl_mac_ops = &rtl8372n_phylink_mac_ops,
+ 	.chip_data_sz = sizeof(struct rtl8372n),
+ };
+--- a/src/rtl837x.h
++++ b/src/rtl837x.h
+@@ -43,7 +43,10 @@
+ 	u8 led_id;
+ };
+ 
++struct rtl837x_local;
++
+ struct realtek_priv {
++	struct rtl837x_local *local;
+ 	struct device *dev;
+ 	struct regmap		*map;
+ 	struct mutex		map_lock;	/* Protects regmap access */
+@@ -158,4 +161,17 @@
+ extern const struct rtl837x_variant rtl8372n_variant;
+ 
+ int rtl837x_board_prepare(struct realtek_priv *priv);
++
++int rtl8372n_set_bpdu_l2mc_cpu_trap(struct realtek_priv *priv, u32 vid, u32 cpu_port_mask, bool add);
++int rtl837x_local_init(struct dsa_switch *ds);
++int rtl837x_local_bridge_init(struct dsa_switch *ds);
++void rtl837x_local_stp_set(struct dsa_switch *ds, int port, u8 state);
++int rtl837x_tag_8021q_vlan_add(struct dsa_switch *ds, int port, u16 vid, u16 flags);
++int rtl837x_tag_8021q_vlan_del(struct dsa_switch *ds, int port, u16 vid);
++int rtl837x_port_bridge_join(struct dsa_switch *ds, int port, struct dsa_bridge bridge, bool *tx_fwd_offload, struct netlink_ext_ack *extack);
++void rtl837x_port_bridge_leave(struct dsa_switch *ds, int port, struct dsa_bridge bridge);
++int rtl837x_port_vlan_filtering(struct dsa_switch *ds, int port, bool vlan_filtering, struct netlink_ext_ack *extack);
++int rtl837x_port_vlan_add(struct dsa_switch *ds, int port, const struct switchdev_obj_port_vlan *vlan, struct netlink_ext_ack *extack);
++int rtl837x_port_vlan_del(struct dsa_switch *ds, int port, const struct switchdev_obj_port_vlan *vlan);
++
+ #endif
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -256,6 +256,10 @@
+ 		priv->ds->phys_mii_mask = GENMASK(7, 0);
+ 	else
+ 		priv->ds->phys_mii_mask = GENMASK(7, 4);
++	priv->ds->configure_vlan_while_not_filtering = true;
++	priv->ds->vid_only_fdb = true;
++	priv->ds->needs_standalone_vlan_filtering = true;
++	priv->ds->untag_bridge_pvid = false;
+ 	priv->ds->ageing_time_min = 14000;
+ 	priv->ds->ageing_time_max = 800000;
+ 
+@@ -293,11 +297,6 @@
+ 
+ 	rtl837x_debug_proc_deinit(priv);
+ 
+-	if (priv->ds->tag_8021q_ctx) {
+-		rtnl_lock();
+-		dsa_tag_8021q_unregister(priv->ds);
+-		rtnl_unlock();
+-	}
+ 
+ 	dsa_unregister_switch(priv->ds);
+ 
+--- /dev/null
++++ b/src/rtl837x_policy.c
+@@ -0,0 +1,934 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/* Preserve the local per-port service VLAN and recovery contract on regmap. */
++#include <linux/if_bridge.h>
++#include <linux/if_vlan.h>
++#include "rtl837x.h"
++#include "rtl837x_l2.h"
++#include "rtl837x_vlan.h"
++
++#define RTL837X_VLAN_PORT_EGR_KEEP_ADDR(_p)                      (0x6728 + (((_p / 3) << 2)))
++#define   RTL837X_VLAN_PORT_EGR_KEEP_PMSK_MASK(_p)               (GENMASK(9, 0) << ((_p % 0x3) * 10))
++#define RTL837X_VS_PORT_DFLT_SVID_ADDR(_p)                       (0x57CC + (((_p >> 1) << 2)))
++#define   RTL837X_VS_PORT_DFLT_SVID_PORT_DFLT_SVID_MASK(_p)      (GENMASK(11, 0) << ((_p & 0x1) * 12))
++#define RTL837X_MSPT_STATE_ADDR(_fid)       (0x5310 + (((_fid) << 2))) /* RTL837x_FIDMAX */
++#define RTL837X_MSTP_STATE(port, state) \
++	((state) << ((port) * 2))
++#define RTL837X_MSTP_STATE_MASK(port) \
++	RTL837X_MSTP_STATE((port), GENMASK(1, 0))
++#define RTL837X_PORT_ISO_PORT_PMSK_ADDR(_p)                    (0x50C0 + (((_p) << 2)))
++
++struct rtl837x_vlan_entry { u16 mbr, untag; };
++struct rtl837x_vlan_snapshot {
++	struct rtl837x_vlan_data row;
++	u32 keep, svid;
++	u16 vid, pvid;
++	u8 port;
++	bool filtering;
++};
++struct rtl837x_local {
++	struct realtek_priv *priv;
++	struct dsa_switch *ds;
++	struct device *dev;
++	struct mutex lock;
++	u32 configured_port_mask;
++	int cpu_port;
++	bool bridge_state_dirty, vlan_state_dirty;
++	struct rtl837x_vlan_snapshot vlan_rollback;
++	u8 stp_state[RTL837X_MAX_PORT_COUNT];
++	u16 tag8021q_pvid[RTL837X_MAX_PORT_COUNT];
++	bool tag8021q_pvid_valid[RTL837X_MAX_PORT_COUNT];
++	u16 bridge_pvid[RTL837X_MAX_PORT_COUNT];
++	bool bridge_pvid_valid[RTL837X_MAX_PORT_COUNT];
++};
++static int rtl837x_field_get(struct rtl837x_local *gsw, u32 reg, u32 mask, u32 *value)
++{
++	return rtl837x_reg_bits_read(gsw->priv, reg, mask, value);
++}
++static int rtl837x_field_set(struct rtl837x_local *gsw, u32 reg, u32 mask, u32 value)
++{
++	return rtl837x_reg_bits_write(gsw->priv, reg, mask, value);
++}
++#define LOCAL_FIELD(name, reg, mask) \
++static int rtl837x_##name##_get(struct rtl837x_local *gsw, int port, u32 *value) \
++{ return rtl837x_field_get(gsw, reg, mask, value); } \
++static int rtl837x_##name##_set(struct rtl837x_local *gsw, int port, u32 value) \
++{ return rtl837x_field_set(gsw, reg, mask, value); }
++LOCAL_FIELD(svid, RTL837X_VS_PORT_DFLT_SVID_ADDR(port), RTL837X_VS_PORT_DFLT_SVID_PORT_DFLT_SVID_MASK(port))
++static int rtl837x_keep_set(struct rtl837x_local *gsw, int port, u32 members)
++{
++	return rtl837x_field_set(gsw, RTL837X_VLAN_PORT_EGR_KEEP_ADDR(port),
++				 RTL837X_VLAN_PORT_EGR_KEEP_PMSK_MASK(port), members);
++}
++static int rtl837x_isolation_get(struct rtl837x_local *gsw, int port, u32 *value)
++{
++	return rtl837x_reg_read(gsw->priv, RTL837X_PORT_ISO_PORT_PMSK_ADDR(port), value);
++}
++static int rtl837x_isolation_set(struct rtl837x_local *gsw, int port, u32 value)
++{
++	return rtl837x_reg_write(gsw->priv, RTL837X_PORT_ISO_PORT_PMSK_ADDR(port), value);
++}
++static int rtl837x_mstp_set(struct rtl837x_local *gsw, int fid, int port, u32 value)
++{
++	return rtl837x_field_set(gsw, RTL837X_MSPT_STATE_ADDR(fid), RTL837X_MSTP_STATE_MASK(port), value);
++}
++static int rtl837x_write_vlan(struct rtl837x_local *gsw, u16 vid, u16 member, u16 untag)
++{
++	struct rtl837x_vlan_data row = { 0 };
++	row.mbr = member;
++	row.untag = untag;
++	row.ivl_en = 1;
++	return rtl837x_vlan_set(gsw->priv, vid, &row);
++}
++static bool rtl837x_valid_port(struct rtl837x_local *gsw, int port)
++{
++	return port >= 0 && port < RTL837X_MAX_PORT_COUNT && (gsw->configured_port_mask & BIT(port));
++}
++
++static bool rtl837x_user_port(struct rtl837x_local *gsw, int port)
++{
++	return rtl837x_valid_port(gsw, port) && port != gsw->cpu_port;
++}
++
++static u32 rtl837x_user_ports(struct rtl837x_local *gsw)
++{
++	return gsw->configured_port_mask & ~BIT(gsw->cpu_port);
++}
++
++static u32 rtl837x_bridge_ports(struct rtl837x_local *gsw, int port)
++{
++	struct net_device *bridge;
++	struct dsa_port *dp;
++	u32 members = 0;
++	int other;
++
++	dp = dsa_to_port(gsw->ds, port);
++	bridge = dsa_port_bridge_dev_get(dp);
++	if (!bridge)
++		return 0;
++
++	for (other = 0; other < RTL837X_MAX_PORT_COUNT; other++) {
++		if (other == port || !rtl837x_user_port(gsw, other))
++			continue;
++
++		dp = dsa_to_port(gsw->ds, other);
++		if (dsa_port_bridge_dev_get(dp) == bridge)
++			members |= BIT(other);
++	}
++
++	return members;
++}
++
++static u32 rtl837x_cpu_keep(struct rtl837x_local *gsw, int changing_port,
++				     bool vlan_filtering)
++{
++	u32 cpu_keep = 0;
++	int port;
++
++	for (port = 0; port < RTL837X_MAX_PORT_COUNT; port++) {
++		struct dsa_port *dp;
++		bool filtering;
++
++		if (!rtl837x_user_port(gsw, port))
++			continue;
++		dp = dsa_to_port(gsw->ds, port);
++		filtering = port == changing_port ? vlan_filtering :
++			    dsa_port_is_vlan_filtering(dp);
++		if (!dsa_port_bridge_dev_get(dp) || !filtering)
++			cpu_keep |= BIT(port);
++	}
++
++	return cpu_keep;
++}
++
++static int rtl837x_update_cpu_keep(struct rtl837x_local *gsw, int changing_port,
++				 bool vlan_filtering)
++{
++	u32 cpu_keep = rtl837x_cpu_keep(gsw, changing_port, vlan_filtering);
++	u32 readback = 0;
++	int ret;
++
++
++	/* The S-tag already identifies the source port. Preserve the wire
++	 * C-tag on standalone and VLAN-unaware bridge ingress alike: adding
++	 * the bridge's private PVID here makes PPE see a tag which Linux's
++	 * software PVID untagging hides from the flow offload rule.
++	 */
++	ret = rtl837x_vlan_port_get_egress_vlan_keep_mbr(gsw->priv, gsw->cpu_port, &readback);
++	if (ret)
++		return ret;
++	if (readback == cpu_keep)
++		return 0;
++	ret = rtl837x_keep_set(gsw, gsw->cpu_port, cpu_keep);
++	if (ret)
++		return ret;
++	ret = rtl837x_vlan_port_get_egress_vlan_keep_mbr(gsw->priv, gsw->cpu_port, &readback);
++	if (ret)
++		return ret;
++	if (readback != cpu_keep)
++		return -EIO;
++
++	return 0;
++}
++
++static int rtl837x_update_isolation(struct rtl837x_local *gsw)
++{
++	u32 permit;
++	int port, ret;
++
++	for (port = 0; port < RTL837X_MAX_PORT_COUNT; port++) {
++		if (!rtl837x_valid_port(gsw, port))
++			continue;
++
++		if (port == gsw->cpu_port) {
++			permit = rtl837x_user_ports(gsw);
++		} else {
++			permit = BIT(gsw->cpu_port) |
++				 rtl837x_bridge_ports(gsw, port);
++		}
++
++		ret = rtl837x_isolation_set(gsw, port, permit);
++		if (ret)
++			return ret;
++	}
++
++	return rtl837x_update_cpu_keep(gsw, -1, false);
++}
++
++static int rtl837x_set_stp_state(struct rtl837x_local *gsw, int port, u8 state)
++{
++	u32 mstp_state;
++	int ret;
++
++	if (!rtl837x_valid_port(gsw, port))
++		return -EINVAL;
++
++	gsw->stp_state[port] = state;
++	if ((gsw->bridge_state_dirty || gsw->vlan_state_dirty) &&
++	    rtl837x_user_port(gsw, port))
++		state = BR_STATE_BLOCKING;
++
++	switch (state) {
++	case BR_STATE_DISABLED:
++		mstp_state = 0;
++		break;
++	case BR_STATE_BLOCKING:
++	case BR_STATE_LISTENING:
++		mstp_state = 1;
++		break;
++	case BR_STATE_LEARNING:
++		mstp_state = 2;
++		break;
++	case BR_STATE_FORWARDING:
++		mstp_state = 3;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	ret = rtl837x_mstp_set(gsw, 0, port, mstp_state);
++	return ret;
++}
++
++static void rtl837x_bridge_quarantine(struct rtl837x_local *gsw)
++{
++	int port, ret;
++
++	gsw->bridge_state_dirty = true;
++	for (port = 0; port < RTL837X_MAX_PORT_COUNT; port++) {
++		if (!rtl837x_user_port(gsw, port))
++			continue;
++		ret = rtl837x_mstp_set(gsw, 0, port, 1);
++		if (ret)
++			dev_err(gsw->dev, "bridge quarantine failed: port=%d ret=%d\n",
++				port, (ret));
++	}
++}
++
++static int rtl837x_vlan_snapshot(struct rtl837x_local *gsw, int port, u16 vid,
++				   struct rtl837x_vlan_snapshot *state)
++{
++	int ret;
++
++	memset(state, 0, sizeof(*state));
++	state->port = port;
++	state->vid = vid;
++	if (vid) {
++		ret = rtl837x_vlan_get(gsw->priv, vid, &state->row);
++		if (ret)
++			return ret;
++	}
++	ret = rtl837x_vlan_port_get_pvid(gsw->priv, port, &state->pvid);
++	if (ret)
++		return ret;
++	ret = rtl837x_svid_get(gsw, port, &state->svid);
++	if (ret)
++		return ret;
++	ret = rtl837x_vlan_port_get_ingress_filtering(gsw->priv, port, &state->filtering);
++	if (ret)
++		return ret;
++	return rtl837x_vlan_port_get_egress_vlan_keep_mbr(gsw->priv, gsw->cpu_port, &state->keep);
++}
++
++static bool rtl837x_vlan_state_equal(const struct rtl837x_vlan_snapshot *a,
++				     const struct rtl837x_vlan_snapshot *b)
++{
++	return a->row.mbr == b->row.mbr &&
++	       a->row.untag == b->row.untag &&
++	       a->row.fid == b->row.fid &&
++	       a->row.ivl_en == b->row.ivl_en &&
++	       a->row.svlan_chk_ivl_svl == b->row.svlan_chk_ivl_svl &&
++	       a->pvid == b->pvid && a->svid == b->svid &&
++	       a->filtering == b->filtering &&
++	       a->keep == b->keep;
++}
++
++static int rtl837x_vlan_verify(struct rtl837x_local *gsw,
++			       const struct rtl837x_vlan_snapshot *expected)
++{
++	struct rtl837x_vlan_snapshot actual;
++	int ret;
++
++	ret = rtl837x_vlan_snapshot(gsw, expected->port, expected->vid, &actual);
++	if (ret)
++		return ret;
++	return rtl837x_vlan_state_equal(&actual, expected) ? 0 : -EIO;
++}
++
++static int rtl837x_vlan_restore(struct rtl837x_local *gsw,
++				struct rtl837x_vlan_snapshot *state)
++{
++	int first = 0, ret;
++
++	/* Try every field, including writes whose completion was uncertain. */
++	if (state->vid) {
++		ret = rtl837x_vlan_set(gsw->priv, state->vid, &state->row);
++		if (ret)
++			first = ret;
++	}
++	ret = rtl837x_vlan_port_set_pvid(gsw->priv, state->port, state->pvid);
++	if (ret && !first)
++		first = ret;
++	ret = (rtl837x_svid_set(gsw, state->port, state->svid));
++	if (ret && !first)
++		first = ret;
++	ret = rtl837x_vlan_port_set_ingress_filtering(gsw->priv, state->port, state->filtering);
++	if (ret && !first)
++		first = ret;
++	ret = (rtl837x_keep_set(gsw, gsw->cpu_port, state->keep));
++	if (ret && !first)
++		first = ret;
++	ret = rtl837x_vlan_verify(gsw, state);
++	return first ?: ret;
++}
++
++static int rtl837x_vlan_recover(struct rtl837x_local *gsw)
++{
++	int ret;
++
++	if (!gsw->vlan_state_dirty)
++		return 0;
++	ret = rtl837x_vlan_restore(gsw, &gsw->vlan_rollback);
++	if (ret) {
++		rtl837x_bridge_quarantine(gsw);
++		dev_err(gsw->dev, "VLAN recovery failed: port=%u vid=%u ret=%d\n",
++			gsw->vlan_rollback.port, gsw->vlan_rollback.vid, ret);
++		return ret;
++	}
++	gsw->vlan_state_dirty = false;
++	/* STP stays blocked until update_bridge has rebuilt its own state. */
++	dev_info(gsw->dev, "VLAN hardware state recovered: port=%u vid=%u\n",
++		 gsw->vlan_rollback.port, gsw->vlan_rollback.vid);
++	return 0;
++}
++
++static int rtl837x_vlan_failed(struct rtl837x_local *gsw,
++			       struct rtl837x_vlan_snapshot *old,
++			       const char *phase, int ret)
++{
++	int rollback = rtl837x_vlan_restore(gsw, old);
++
++	if (rollback) {
++		gsw->vlan_rollback = *old;
++		gsw->vlan_state_dirty = true;
++		rtl837x_bridge_quarantine(gsw);
++	}
++	dev_err(gsw->dev, "VLAN transaction failed: phase=%s port=%u vid=%u ret=%d rollback=%d dirty=%u\n",
++		phase, old->port, old->vid, ret, rollback, gsw->vlan_state_dirty);
++	return ret;
++}
++
++static int rtl837x_update_bridge(struct rtl837x_local *gsw)
++{
++	struct rtl837x_vlan_entry old[RTL837X_MAX_PORT_COUNT] = { 0 };
++	struct rtl837x_vlan_entry next[RTL837X_MAX_PORT_COUNT] = { 0 };
++	u32 isolation[RTL837X_MAX_PORT_COUNT] = { 0 };
++	bool changed[RTL837X_MAX_PORT_COUNT] = { 0 };
++	u32 keep = 0;
++	bool recovering = gsw->bridge_state_dirty;
++	const char *phase = "snapshot";
++	int port, ret, err, rollback = 0;
++
++	ret = rtl837x_vlan_recover(gsw);
++	if (ret)
++		return ret;
++
++	/* Snapshot real hardware, not a cache invalidated by a timed-out write. */
++	for (port = 0; port < RTL837X_MAX_PORT_COUNT; port++) {
++		struct rtl837x_vlan_data entry = { 0 };
++
++		if (!rtl837x_valid_port(gsw, port))
++			continue;
++		ret = (rtl837x_isolation_get(gsw, port, &isolation[port]));
++		if (ret)
++			goto snapshot_failed;
++		if (!rtl837x_user_port(gsw, port) || !gsw->tag8021q_pvid_valid[port])
++			continue;
++		ret = rtl837x_vlan_get(gsw->priv, gsw->tag8021q_pvid[port], &entry);
++		if (ret)
++			goto snapshot_failed;
++		old[port].mbr = entry.mbr;
++		old[port].untag = entry.untag;
++		next[port].mbr = BIT(gsw->cpu_port) | BIT(port) |
++				 rtl837x_bridge_ports(gsw, port);
++		next[port].untag = next[port].mbr & rtl837x_user_ports(gsw);
++		changed[port] = recovering ||
++			memcmp(&next[port], &old[port], sizeof(next[port]));
++	}
++	ret = rtl837x_vlan_port_get_egress_vlan_keep_mbr(gsw->priv, gsw->cpu_port, &keep);
++	if (ret)
++		goto snapshot_failed;
++
++	phase = "isolation/keep";
++	ret = rtl837x_update_isolation(gsw);
++	if (ret)
++		goto rollback;
++	phase = "svlan";
++	for (port = 0; port < RTL837X_MAX_PORT_COUNT; port++) {
++		if (!changed[port])
++			continue;
++		ret = rtl837x_write_vlan(gsw, gsw->tag8021q_pvid[port],
++					 next[port].mbr, next[port].untag);
++		if (ret)
++			goto rollback;
++	}
++
++	gsw->bridge_state_dirty = false;
++	if (recovering) {
++		for (port = 0; port < RTL837X_MAX_PORT_COUNT; port++) {
++			if (!rtl837x_user_port(gsw, port))
++				continue;
++			ret = rtl837x_set_stp_state(gsw, port, gsw->stp_state[port]);
++			if (ret) {
++				rtl837x_bridge_quarantine(gsw);
++				return ret;
++			}
++		}
++		dev_info(gsw->dev, "bridge hardware state recovered\n");
++	}
++	return 0;
++
++rollback:
++	/* Include the failed row: completion failure does not prove no commit.
++	 * Restore every candidate, even if isolation failed before VLAN writes.
++	 */
++	for (port = 0; port < RTL837X_MAX_PORT_COUNT; port++) {
++		if (changed[port]) {
++			err = rtl837x_write_vlan(gsw, gsw->tag8021q_pvid[port],
++						 old[port].mbr, old[port].untag);
++			if (err && !rollback)
++				rollback = err;
++		}
++		if (!rtl837x_valid_port(gsw, port))
++			continue;
++		err = (rtl837x_isolation_set(gsw, port, isolation[port]));
++		if (err && !rollback)
++			rollback = err;
++	}
++	err = (rtl837x_keep_set(gsw, gsw->cpu_port, keep));
++	if (err && !rollback)
++		rollback = err;
++	if (rollback || recovering)
++		rtl837x_bridge_quarantine(gsw);
++	dev_err(gsw->dev, "bridge transaction failed: phase=%s ret=%d rollback=%d dirty=%u\n",
++		phase, ret, rollback, gsw->bridge_state_dirty);
++	return ret;
++
++snapshot_failed:
++	dev_err(gsw->dev, "bridge transaction failed: phase=%s port=%d ret=%d\n",
++		phase, port, ret);
++	return ret;
++}
++
++static bool rtl837x_vlan_has_user(struct rtl837x_local *gsw, u16 mbr)
++{
++	return mbr & rtl837x_user_ports(gsw);
++}
++
++static int rtl837x_vlan_prepare(struct rtl837x_local *gsw, int port, u16 vid,
++				  struct rtl837x_vlan_snapshot *old)
++{
++	int ret;
++
++	if (gsw->vlan_state_dirty || gsw->bridge_state_dirty) {
++		ret = rtl837x_update_bridge(gsw);
++		if (ret)
++			return ret;
++	}
++	ret = rtl837x_vlan_snapshot(gsw, port, vid, old);
++	if (ret)
++		dev_err(gsw->dev, "VLAN snapshot failed: port=%d vid=%u ret=%d\n",
++			port, vid, ret);
++	return ret;
++}
++
++static int rtl837x_vlan_update(struct rtl837x_local *gsw, int port, u16 vid,
++			       u16 flags, bool add, bool service)
++{
++	struct rtl837x_vlan_snapshot old, next;
++	bool pvid = flags & BRIDGE_VLAN_INFO_PVID;
++	bool standalone = !dsa_port_bridge_dev_get(dsa_to_port(gsw->ds, port));
++	bool pvid_valid, change_pvid;
++	u16 new_pvid;
++	const char *phase = "row";
++	int ret;
++
++	ret = rtl837x_vlan_prepare(gsw, port, vid, &old);
++	if (ret)
++		return ret;
++	next = old;
++	if (add) {
++		next.row.mbr |= BIT(port);
++		/* A software bridge's RX filter adds VID 1 with flags=0.
++		 * Keep native egress untagged for a standalone user port.
++		 */
++		if (flags & BRIDGE_VLAN_INFO_UNTAGGED ||
++		    (!service && vid == 1 && rtl837x_user_port(gsw, port) &&
++		     standalone))
++			next.row.untag |= BIT(port);
++		else
++			next.row.untag &= ~BIT(port);
++		if (!service && port != gsw->cpu_port) {
++			next.row.mbr |= BIT(gsw->cpu_port);
++			next.row.untag &= ~BIT(gsw->cpu_port);
++		}
++	} else if (!service && vid == 1 &&
++		   (standalone ||
++		    !dsa_port_is_vlan_filtering(dsa_to_port(gsw->ds, port)))) {
++		/* VLAN1 is the private baseline for standalone/unaware ports. */
++		next.row.mbr |= BIT(port) | BIT(gsw->cpu_port);
++		next.row.untag |= BIT(port);
++		next.row.untag &= ~BIT(gsw->cpu_port);
++	} else {
++		next.row.mbr &= ~BIT(port);
++		next.row.untag &= ~BIT(port);
++		if (!service && !rtl837x_vlan_has_user(gsw, next.row.mbr)) {
++			next.row.mbr &= ~BIT(gsw->cpu_port);
++			next.row.untag &= ~BIT(gsw->cpu_port);
++		}
++	}
++	next.row.fid = 0;
++	next.row.svlan_chk_ivl_svl = 0;
++	next.row.ivl_en = 1;
++	new_pvid = service ? gsw->tag8021q_pvid[port] : gsw->bridge_pvid[port];
++	pvid_valid = service ? gsw->tag8021q_pvid_valid[port] : gsw->bridge_pvid_valid[port];
++	change_pvid = (service || port != gsw->cpu_port) &&
++		(pvid || (pvid_valid && new_pvid == vid));
++	if (change_pvid) {
++		struct dsa_port *dp = dsa_to_port(gsw->ds, port);
++
++		pvid_valid = add && pvid;
++		if (pvid_valid)
++			new_pvid = vid;
++		if (service) {
++			next.svid = pvid_valid ? vid : 0;
++		} else if (!dsa_port_is_vlan_filtering(dp)) {
++			next.pvid = 1;
++		} else {
++			/* A VLAN-aware bridge with no PVID must drop untagged
++			 * ingress. VID 0 has no members; VLAN1 is standalone only.
++			 */
++			next.pvid = pvid_valid ? vid :
++				    dsa_port_bridge_dev_get(dp) ? 0 : 1;
++		}
++	}
++	ret = rtl837x_vlan_set(gsw->priv, vid, &next.row);
++	if (ret)
++		goto failed;
++	phase = "pvid";
++	if (change_pvid) {
++		if (service)
++			ret = (rtl837x_svid_set(gsw, port, next.svid));
++		else
++			ret = rtl837x_vlan_port_set_pvid(gsw->priv, port, next.pvid);
++		if (ret)
++			goto failed;
++	}
++	phase = "readback";
++	ret = rtl837x_vlan_verify(gsw, &next);
++	if (ret)
++		goto failed;
++	if (change_pvid) {
++		if (service) {
++			gsw->tag8021q_pvid[port] = new_pvid;
++			gsw->tag8021q_pvid_valid[port] = pvid_valid;
++		} else {
++			gsw->bridge_pvid[port] = new_pvid;
++			gsw->bridge_pvid_valid[port] = pvid_valid;
++		}
++	}
++	return 0;
++
++failed:
++	return rtl837x_vlan_failed(gsw, &old, phase, ret);
++}
++
++static int rtl837x_seed_vlan_table(struct rtl837x_local *gsw)
++{
++	struct rtl837x_vlan_entry vlan1 = {
++		.mbr = gsw->configured_port_mask,
++		.untag = gsw->configured_port_mask,
++	};
++	int port, ret;
++
++	ret = rtl837x_write_vlan(gsw, 1, vlan1.mbr, vlan1.untag);
++	if (ret)
++		return ret;
++
++	for (port = 0; port < RTL837X_MAX_PORT_COUNT; port++) {
++		if (!rtl837x_valid_port(gsw, port))
++			continue;
++
++		ret = rtl837x_vlan_port_set_pvid(gsw->priv, port, 1);
++		if (ret)
++			return ret;
++		ret = rtl837x_vlan_port_set_vlan_egress_mode(gsw->priv, port,
++							    RTL837X_VLAN_EGRESS_MODE_ORIGINAL);
++		if (ret)
++			return ret;
++
++		ret = rtl837x_vlan_port_set_ingress_filtering(gsw->priv, port, false);
++		if (ret)
++			return ret;
++
++		ret = rtl837x_vlan_port_set_framefilter(gsw->priv, port, RTL837X_FRAME_TYPE_ANY_FRAME);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int __rtl837x_tag_8021q_vlan_add(struct dsa_switch *ds, int port, u16 vid, u16 flags)
++{
++	struct rtl837x_local *gsw = ((struct realtek_priv *)ds->priv)->local;
++
++	if (!rtl837x_valid_port(gsw, port) || !vid_is_dsa_8021q(vid) || vid > VLAN_VID_MASK)
++		return -EINVAL;
++	return rtl837x_vlan_update(gsw, port, vid, flags, true, true);
++}
++
++int rtl837x_tag_8021q_vlan_add(struct dsa_switch *ds, int port, u16 vid, u16 flags)
++{
++	struct rtl837x_local *gsw = ((struct realtek_priv *)ds->priv)->local;
++	int ret;
++
++	mutex_lock(&gsw->lock);
++	ret = __rtl837x_tag_8021q_vlan_add(ds, port, vid, flags);
++	mutex_unlock(&gsw->lock);
++
++	return ret;
++}
++
++static int __rtl837x_tag_8021q_vlan_del(struct dsa_switch *ds, int port, u16 vid)
++{
++	struct rtl837x_local *gsw = ((struct realtek_priv *)ds->priv)->local;
++
++	if (!rtl837x_valid_port(gsw, port) || !vid_is_dsa_8021q(vid) || vid > VLAN_VID_MASK)
++		return -EINVAL;
++	return rtl837x_vlan_update(gsw, port, vid, 0, false, true);
++}
++
++int rtl837x_tag_8021q_vlan_del(struct dsa_switch *ds, int port, u16 vid)
++{
++	struct rtl837x_local *gsw = ((struct realtek_priv *)ds->priv)->local;
++	int ret;
++
++	mutex_lock(&gsw->lock);
++	ret = __rtl837x_tag_8021q_vlan_del(ds, port, vid);
++	mutex_unlock(&gsw->lock);
++
++	return ret;
++}
++
++int rtl837x_port_bridge_join(struct dsa_switch *ds, int port,
++			    struct dsa_bridge bridge, bool *tx_fwd_offload,
++			    struct netlink_ext_ack *extack)
++{
++	struct rtl837x_local *gsw = ((struct realtek_priv *)ds->priv)->local;
++	int ret;
++
++	if (!rtl837x_user_port(gsw, port))
++		return -EINVAL;
++
++	mutex_lock(&gsw->lock);
++	ret = rtl837x_update_bridge(gsw);
++	mutex_unlock(&gsw->lock);
++	if (ret) {
++		dev_err(gsw->dev,
++			"SVLAN bridge join failed: port=%d bridge=%s ret=%d\n",
++			port, bridge.dev->name, ret);
++		return ret;
++	}
++
++	/* The CPU's standalone S-VID only forwards to one port. */
++	dev_info(gsw->dev,
++		 "SVLAN bridge join: port=%d bridge=%s source-svid=%d\n",
++		 port, bridge.dev->name,
++		 gsw->tag8021q_pvid_valid[port] ? gsw->tag8021q_pvid[port] : -1);
++
++	return 0;
++}
++
++void rtl837x_port_bridge_leave(struct dsa_switch *ds, int port, struct dsa_bridge bridge)
++{
++	struct rtl837x_local *gsw = ((struct realtek_priv *)ds->priv)->local;
++	int ret;
++
++	if (!rtl837x_user_port(gsw, port))
++		return;
++	mutex_lock(&gsw->lock);
++	ret = rtl837x_update_bridge(gsw);
++	if (!ret)
++		ret = rtl837x_vlan_update(gsw, port, 1,
++				BRIDGE_VLAN_INFO_PVID | BRIDGE_VLAN_INFO_UNTAGGED,
++				true, false);
++	if (ret)
++		rtl837x_bridge_quarantine(gsw);
++	mutex_unlock(&gsw->lock);
++	if (ret)
++		dev_err(gsw->dev,
++			"SVLAN bridge leave failed: port=%d bridge=%s ret=%d\n",
++			port, bridge.dev->name, ret);
++	else
++		dev_info(gsw->dev,
++			 "SVLAN bridge leave: port=%d bridge=%s source-svid=%d\n",
++			 port, bridge.dev->name,
++			 gsw->tag8021q_pvid_valid[port] ? gsw->tag8021q_pvid[port] : -1);
++}
++
++static int __rtl837x_port_vlan_filtering(struct dsa_switch *ds, int port, bool vlan_filtering, struct netlink_ext_ack *extack)
++{
++	struct rtl837x_local *gsw = ((struct realtek_priv *)ds->priv)->local;
++	struct dsa_port *dp = dsa_to_port(ds, port);
++	bool bridge_filtering = vlan_filtering && dsa_port_bridge_dev_get(dp);
++	struct rtl837x_vlan_snapshot old, next;
++	struct bridge_vlan_info vlan1;
++	const char *phase = "filtering";
++	int ret;
++
++	if (!rtl837x_user_port(gsw, port))
++		return 0;
++	ret = rtl837x_vlan_prepare(gsw, port, 1, &old);
++	if (ret)
++		return ret;
++	next = old;
++	if (!vlan_filtering) {
++		next.row.mbr |= BIT(port) | BIT(gsw->cpu_port);
++		next.row.untag |= BIT(port);
++		next.row.untag &= ~BIT(gsw->cpu_port);
++	} else if (bridge_filtering) {
++		/* Leave only explicitly configured members in the native row
++		 * when a port switches from standalone mode to VLAN filtering.
++		 */
++		if (br_vlan_get_info(dp->user, 1, &vlan1)) {
++			next.row.mbr &= ~BIT(port);
++			next.row.untag &= ~BIT(port);
++		} else {
++			next.row.mbr |= BIT(port) | BIT(gsw->cpu_port);
++			next.row.untag &= ~BIT(gsw->cpu_port);
++			if (vlan1.flags & BRIDGE_VLAN_INFO_UNTAGGED)
++				next.row.untag |= BIT(port);
++			else
++				next.row.untag &= ~BIT(port);
++		}
++	}
++	next.filtering = vlan_filtering;
++	next.pvid = 1;
++	if (bridge_filtering) {
++		next.pvid = 0;
++		br_vlan_get_pvid(dp->user, &next.pvid);
++	}
++	next.keep = rtl837x_cpu_keep(gsw, port, vlan_filtering);
++	ret = rtl837x_vlan_set(gsw->priv, 1, &next.row);
++	if (ret)
++		goto failed;
++	ret = rtl837x_vlan_port_set_ingress_filtering(gsw->priv, port, next.filtering);
++	if (ret)
++		goto failed;
++	phase = "filter-pvid";
++	ret = rtl837x_vlan_port_set_pvid(gsw->priv, port, next.pvid);
++	if (ret)
++		goto failed;
++	phase = "filter-keep";
++	ret = (rtl837x_keep_set(gsw, gsw->cpu_port, next.keep));
++	if (ret)
++		goto failed;
++	phase = "filter-readback";
++	ret = rtl837x_vlan_verify(gsw, &next);
++	if (ret)
++		goto failed;
++	if (bridge_filtering) {
++		gsw->bridge_pvid[port] = next.pvid;
++		gsw->bridge_pvid_valid[port] = next.pvid != 0;
++	}
++	return 0;
++
++failed:
++	NL_SET_ERR_MSG_MOD(extack, "VLAN filtering transaction failed; inspect driver recovery state");
++	return rtl837x_vlan_failed(gsw, &old, phase, ret);
++}
++
++int rtl837x_port_vlan_filtering(struct dsa_switch *ds, int port, bool vlan_filtering, struct netlink_ext_ack *extack)
++{
++	struct rtl837x_local *gsw = ((struct realtek_priv *)ds->priv)->local;
++	int ret;
++
++	mutex_lock(&gsw->lock);
++	ret = __rtl837x_port_vlan_filtering(ds, port, vlan_filtering, extack);
++	mutex_unlock(&gsw->lock);
++
++	return ret;
++}
++
++static int __rtl837x_port_vlan_add(struct dsa_switch *ds, int port, const struct switchdev_obj_port_vlan *vlan, struct netlink_ext_ack *extack)
++{
++	struct rtl837x_local *gsw = ((struct realtek_priv *)ds->priv)->local;
++	u16 vid = vlan->vid;
++
++	if (!rtl837x_valid_port(gsw, port))
++		return -EINVAL;
++	if (!vid)
++		return 0;
++	if (vid > VLAN_VID_MASK)
++		return -EINVAL;
++	if (vid_is_dsa_8021q(vid)) {
++		NL_SET_ERR_MSG_MOD(extack, "VLAN ID reserved for internal DSA service tags");
++		return -EBUSY;
++	}
++	return rtl837x_vlan_update(gsw, port, vid, vlan->flags, true, false);
++}
++
++int rtl837x_port_vlan_add(struct dsa_switch *ds, int port, const struct switchdev_obj_port_vlan *vlan, struct netlink_ext_ack *extack)
++{
++	struct rtl837x_local *gsw = ((struct realtek_priv *)ds->priv)->local;
++	int ret;
++
++	mutex_lock(&gsw->lock);
++	ret = __rtl837x_port_vlan_add(ds, port, vlan, extack);
++	mutex_unlock(&gsw->lock);
++
++	return ret;
++}
++
++static int __rtl837x_port_vlan_del(struct dsa_switch *ds, int port, const struct switchdev_obj_port_vlan *vlan)
++{
++	struct rtl837x_local *gsw = ((struct realtek_priv *)ds->priv)->local;
++	u16 vid = vlan->vid;
++	int ret;
++
++	if (!rtl837x_valid_port(gsw, port))
++		return -EINVAL;
++	if (!vid)
++		return 0;
++	if (vid > VLAN_VID_MASK)
++		return 0;
++	if (vid_is_dsa_8021q(vid)) {
++		return -EBUSY;
++	}
++	ret = rtl837x_vlan_update(gsw, port, vid, vlan->flags, false, false);
++	if (ret || !rtl837x_user_port(gsw, port))
++		return ret;
++
++	/* This VID can now be re-used by a different bridge. */
++	ret = rtl837x_lut_l2_flush(gsw->priv, RTL837X_l2_FLUSH_MODE_PORT, port, 0, 0);
++	if (ret)
++		dev_err(gsw->dev, "Failed to age FDB on port %d: %pe\n", port,
++			ERR_PTR(ret));
++	return 0;
++}
++
++int rtl837x_port_vlan_del(struct dsa_switch *ds, int port, const struct switchdev_obj_port_vlan *vlan)
++{
++	struct rtl837x_local *gsw = ((struct realtek_priv *)ds->priv)->local;
++	int ret;
++
++	mutex_lock(&gsw->lock);
++	ret = __rtl837x_port_vlan_del(ds, port, vlan);
++	mutex_unlock(&gsw->lock);
++
++	return ret;
++}
++
++int rtl837x_local_init(struct dsa_switch *ds)
++{
++	struct realtek_priv *priv = ds->priv;
++	struct rtl837x_local *gsw;
++	struct dsa_port *dp;
++	int ret;
++
++	gsw = devm_kzalloc(priv->dev, sizeof(*gsw), GFP_KERNEL);
++	if (!gsw)
++		return -ENOMEM;
++	priv->local = gsw;
++	gsw->priv = priv;
++	gsw->ds = ds;
++	gsw->dev = priv->dev;
++	mutex_init(&gsw->lock);
++	dsa_switch_for_each_available_port(dp, ds) {
++		gsw->configured_port_mask |= BIT(dp->index);
++		if (dsa_port_is_cpu(dp))
++			gsw->cpu_port = dp->index;
++	}
++	ret = rtl837x_seed_vlan_table(gsw);
++	if (ret)
++		return ret;
++
++	/* The CPU service tag selects the user port. Keep the C-tag
++	 * chosen by Linux, including the absence of a tag.
++	 */
++	dsa_switch_for_each_user_port(dp, ds) {
++		ret = rtl837x_vlan_port_set_egress_vlan_keep(priv, gsw->cpu_port,
++							     dp->index, true);
++		if (ret)
++			return ret;
++	}
++
++	dsa_switch_for_each_available_port(dp, ds) {
++		ret = rtl837x_set_stp_state(gsw, dp->index,
++			dsa_port_is_cpu(dp) ? BR_STATE_FORWARDING : BR_STATE_DISABLED);
++		if (ret)
++			return ret;
++	}
++	return rtl8372n_set_bpdu_l2mc_cpu_trap(priv, 1, BIT(gsw->cpu_port), true);
++}
++
++int rtl837x_local_bridge_init(struct dsa_switch *ds)
++{
++	struct rtl837x_local *gsw = ((struct realtek_priv *)ds->priv)->local;
++	return rtl837x_update_isolation(gsw);
++}
++
++void rtl837x_local_stp_set(struct dsa_switch *ds, int port, u8 state)
++{
++	struct rtl837x_local *gsw = ((struct realtek_priv *)ds->priv)->local;
++	int ret;
++
++	if (!rtl837x_valid_port(gsw, port))
++		return;
++
++	mutex_lock(&gsw->lock);
++	ret = rtl837x_set_stp_state(gsw, port, state);
++	mutex_unlock(&gsw->lock);
++	if (ret)
++		dev_err(gsw->dev, "STP update failed: port=%d ret=%d\n", port, ret);
++}

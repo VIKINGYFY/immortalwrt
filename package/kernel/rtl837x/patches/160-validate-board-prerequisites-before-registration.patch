@@ -1,0 +1,189 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Wed, 09 Dec 2026 00:00:13 +0800
+Subject: [PATCH] rtl837x: validate board prerequisites before registration
+
+Validate DT port and host topology, enforce the optional isolation
+policy and defer probe until board suppliers are ready. Unregister DSA
+on GPIO registration failure.
+
+Split from:
+  100-wire-board-and-native-policy-interfaces.patch ([PATCH] rtl837x: wire board and native policy interfaces)
+  package/kernel/rtl837x/patches/120-wire-native-policy-and-board-interfaces.patch ([PATCH] rtl837x: wire native policy and board interfaces)
+  package/kernel/rtl837x/patches/100-migrate-local-behavior-to-upstream-regmap.patch ([PATCH] rtl837x: migrate local board and forwarding policy to regmap)
+  110-preserve-mdio-and-device-lifecycle.patch ([PATCH] rtl837x: preserve mdio and device lifecycle)
+  package/kernel/rtl837x/patches/100-mdio-transport-and-device-lifecycle.patch ([PATCH] rtl837x: preserve MDIO transport and device lifecycle)
+  120-preserve-board-topology-and-leds.patch ([PATCH] rtl837x: preserve board topology and leds)
+  package/kernel/rtl837x/patches/130-preserve-board-topology-and-led-initialization.patch ([PATCH] rtl837x: preserve board topology and LED initialization)
+  210-add-rtl8373n-and-rtl8224-dsa-topology.patch ([PATCH] net: dsa: rtl837x: add RTL8373N and RTL8224 topology)
+  211-allow-rtl8373n-serdes-cpu-port.patch (net: dsa: rtl837x: allow RTL8373N external CPU topology)
+  214-configure-switch-leds-from-device-tree.patch ([PATCH] rtl837x: configure switch LEDs from device tree)
+
+Merged from:
+  100-wire-board-and-native-policy-interfaces.patch ([PATCH] rtl837x: wire board and native policy interfaces)
+  110-preserve-mdio-and-device-lifecycle.patch ([PATCH] rtl837x: preserve mdio and device lifecycle)
+  120-preserve-board-topology-and-leds.patch ([PATCH] rtl837x: preserve board topology and leds)
+  210-add-rtl8373n-and-rtl8224-dsa-topology.patch ([PATCH] net: dsa: rtl837x: add RTL8373N and RTL8224 topology)
+  211-allow-rtl8373n-serdes-cpu-port.patch (net: dsa: rtl837x: allow RTL8373N external CPU topology)
+  214-configure-switch-leds-from-device-tree.patch ([PATCH] rtl837x: configure switch LEDs from device tree)
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/src/Makefile
++++ b/src/Makefile
+@@ -10,6 +10,7 @@
+ obj-$(CONFIG_RTL8372N_DSA) += rtl8372n_dsa.o
+ 
+ rtl8372n_dsa-objs := rtl8372n.o
++rtl8372n_dsa-objs += rtl837x_board.o
+ 
+ rtl8372n_dsa-objs += rtl837x_dbg.o
+ rtl8372n_dsa-objs += rtl837x_mdio.o
+--- a/src/rtl837x.h
++++ b/src/rtl837x.h
+@@ -157,4 +157,5 @@
+ 
+ extern const struct rtl837x_variant rtl8372n_variant;
+ 
++int rtl837x_board_prepare(struct realtek_priv *priv);
+ #endif
+--- /dev/null
++++ b/src/rtl837x_board.c
+@@ -0,0 +1,95 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/* Board initialization retained from the local RTL837x integration. */
++#include <linux/device.h>
++#include <linux/netdevice.h>
++#include <linux/of.h>
++#include <linux/of_net.h>
++
++#include "rtl837x.h"
++
++#define RTL837X_PORT_ISOLATION_REG(_p) (0x50c0 + ((_p) << 2))
++
++int rtl837x_board_prepare(struct realtek_priv *priv)
++{
++	struct device_node *np = priv->dev->of_node;
++	bool rtl8373n = of_device_is_compatible(np, "realtek,rtl8373n");
++	u32 first_port = rtl8373n ? 0 : 3;
++	struct device_node *ports, *port, *ethernet = NULL, *supplier_np;
++	struct mdio_device *supplier;
++	struct net_device *conduit;
++	u32 configured = 0, cpu = 0, index;
++	int ret = 0, cpus = 0;
++	bool ready;
++
++	ports = of_get_child_by_name(np, "ports");
++	if (!ports)
++		ports = of_get_child_by_name(np, "ethernet-ports");
++	if (!ports)
++		return -EINVAL;
++
++	for_each_available_child_of_node(ports, port) {
++		struct device_node *eth;
++
++		ret = of_property_read_u32(port, "reg", &index);
++		if (ret || index < first_port || index >= priv->num_ports) {
++			ret = -EINVAL;
++			of_node_put(port);
++			goto out;
++		}
++		configured |= BIT(index);
++		eth = of_parse_phandle(port, "ethernet", 0);
++		if (eth) {
++			cpus++;
++			cpu = index;
++			of_node_put(ethernet);
++			ethernet = eth;
++		}
++	}
++	if (cpus != 1 ||
++	    (rtl8373n && cpu != RTL8373N_INTERNAL_CPU_PORT &&
++	     cpu != RTL8373N_SERDES_CPU_PORT) ||
++	    (!rtl8373n && cpu != 3 && cpu != 8)) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	/* Close bootloader forwarding before deferring for the host MAC. */
++	if (of_property_read_bool(np, "realtek,quarantine-before-conduit")) {
++		for (index = first_port; index < priv->num_ports; index++) {
++			u32 members = index == cpu ? configured & ~BIT(cpu) :
++				(configured & BIT(index) ? BIT(cpu) : 0);
++
++			ret = rtl837x_reg_write(priv,
++				RTL837X_PORT_ISOLATION_REG(index), members);
++			if (ret)
++				goto out;
++		}
++	}
++
++	rtnl_lock();
++	conduit = of_find_net_device_by_node(ethernet);
++	ready = conduit && conduit->reg_state == NETREG_REGISTERED &&
++		netif_device_present(conduit);
++	if (conduit)
++		put_device(&conduit->dev);
++	rtnl_unlock();
++	if (!ready) {
++		ret = -EPROBE_DEFER;
++		goto out;
++	}
++
++	supplier_np = of_parse_phandle(np, "realtek,init-after", 0);
++	if (supplier_np) {
++		supplier = of_mdio_find_device(supplier_np);
++		of_node_put(supplier_np);
++		ready = supplier && device_is_bound(&supplier->dev);
++		if (supplier)
++			put_device(&supplier->dev);
++		if (!ready)
++			ret = -EPROBE_DEFER;
++	}
++out:
++	of_node_put(ethernet);
++	of_node_put(ports);
++	return ret;
++}
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -226,6 +226,11 @@
+ 		dev_dbg(dev, "deasserted RESET\n");
+ 	}
+ 
++	priv->num_ports = RTL837X_MAX_PORT_COUNT;
++	ret = rtl837x_board_prepare(priv);
++	if (ret)
++		return dev_err_probe(dev, ret, "board initialization prerequisites unavailable\n");
++
+ 	ret = priv->ops->detect(priv);
+ 	if (ret) {
+ 		dev_err(dev, "unable to detect switch\n");
+@@ -257,7 +262,7 @@
+ 	if (of_property_read_bool(np, "gpio-controller")) {
+ 		ret = rtl837x_gpiochip_init(priv);
+ 		if (ret)
+-			dev_err(priv->dev, "Failed to register gpiochip. ret = %d\n", ret);
++			goto err_unregister_switch;
+ 	}
+ #endif /* CONFIG_GPIOLIB */
+ 
+@@ -266,6 +271,10 @@
+ 	rtl837x_debug_proc_init(priv);
+ 
+ 	return 0;
++err_unregister_switch:
++	dsa_unregister_switch(priv->ds);
++	dev_set_drvdata(dev, NULL);
++	return ret;
+ }
+ 
+ static void rtl837x_mdio_remove(struct mdio_device *mdiodev)
+@@ -287,7 +296,7 @@
+ 
+ 	/* leave the device reset asserted */
+ 	if (priv->reset)
+-		gpiod_set_value(priv->reset, 1);
++		gpiod_set_value_cansleep(priv->reset, 1);
+ }
+ 
+ static void rtl837x_mdio_shutdown(struct mdio_device *mdiodev)

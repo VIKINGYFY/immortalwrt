@@ -1,14 +1,27 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Sun, 08 Nov 2026 01:05:01 +0800
-Subject: [PATCH] rtl837x: direct service tagged host egress
+Date: Wed, 09 Dec 2026 00:00:13 +0800
+Subject: [PATCH] rtl837x: steer service-tagged host egress
 
-Use the hardware ACL engine to match CPU ingress and the exact outer service VID, then redirect to one user port. This separates directed host injection from unknown-unicast, multicast and broadcast flood masks without changing the service tag or PPE interface. Keep VLAN/STP checks and reject unowned host service tags.
+Install the ACL rules for CPU-originated service-tagged traffic and
+remove the rules during tag teardown.
+
+Split from:
+  100-wire-board-and-native-policy-interfaces.patch ([PATCH] rtl837x: wire board and native policy interfaces)
+  package/kernel/rtl837x/patches/120-wire-native-policy-and-board-interfaces.patch ([PATCH] rtl837x: wire native policy and board interfaces)
+  package/kernel/rtl837x/patches/100-migrate-local-behavior-to-upstream-regmap.patch ([PATCH] rtl837x: migrate local board and forwarding policy to regmap)
+  160-select-service-tag-and-native-callbacks.patch ([PATCH] rtl837x: select service tag and native forwarding callbacks)
+  package/kernel/rtl837x/patches/160-select-local-service-tag-and-forwarding-callbacks.patch ([PATCH] rtl8372n: select the local service tag and forwarding callbacks)
+
+Merged from:
+  100-wire-board-and-native-policy-interfaces.patch ([PATCH] rtl837x: wire board and native policy interfaces)
+  132-direct-service-tagged-host-egress.patch ([PATCH] rtl837x: direct service tagged host egress)
+  160-select-service-tag-and-native-callbacks.patch ([PATCH] rtl837x: select service tag and native forwarding callbacks)
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/src/Makefile
 +++ b/src/Makefile
-@@ -10,7 +10,7 @@ endif
+@@ -10,7 +10,7 @@
  obj-$(CONFIG_RTL8372N_DSA) += rtl8372n_dsa.o
  
  rtl8372n_dsa-objs := rtl8372n.o
@@ -17,12 +30,32 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  rtl8372n_dsa-objs += rtl837x_dbg.o
  rtl8372n_dsa-objs += rtl837x_mdio.o
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -1102,6 +1102,8 @@
+ 	if (ret)
+ 		return ret;
+ 	ret = rtl837x_local_bridge_init(ds);
++	if (!ret)
++		ret = rtl837x_service_acl_setup(ds);
+ 	if (ret)
+ 		dsa_tag_8021q_unregister(ds);
+ 	return ret;
+@@ -1110,6 +1112,7 @@
+ static int rtl8372n_teardown_tag_8021q(struct dsa_switch *ds)
+ {
+ 	struct realtek_priv *priv = ds->priv;
++	rtl837x_service_acl_teardown(ds);
+ 	if (ds->tag_8021q_ctx)
+ 		dsa_tag_8021q_unregister(ds);
+ 	return rtl837x_reg_write(priv, RTL837X_VS_UPLINK_PORT_REG, 0);
 --- a/src/rtl837x.h
 +++ b/src/rtl837x.h
-@@ -176,4 +176,7 @@ int rtl837x_port_vlan_add(struct dsa_swi
+@@ -174,4 +174,8 @@
+ int rtl837x_port_vlan_add(struct dsa_switch *ds, int port, const struct switchdev_obj_port_vlan *vlan, struct netlink_ext_ack *extack);
  int rtl837x_port_vlan_del(struct dsa_switch *ds, int port, const struct switchdev_obj_port_vlan *vlan);
  
- 
++
 +int rtl837x_service_acl_setup(struct dsa_switch *ds);
 +void rtl837x_service_acl_teardown(struct dsa_switch *ds);
 +

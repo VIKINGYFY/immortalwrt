@@ -1,20 +1,27 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Thu, 03 Dec 2026 00:33:59 +0800
-Subject: [PATCH] net: dsa: rtl837x: add RTL8373N and RTL8224 topology
+Date: Wed, 09 Dec 2026 00:00:13 +0800
+Subject: [PATCH] rtl837x: initialize PHY banks and shared SerDes
 
-Recognize RTL8373N through its own compatible and reset bond mode.
-Preserve the GPHY and 8051 enables across reset and wake the PHYs
-before registering the switch MDIO bus. Let phylink drive the host
-MAC on internal port 7.
+Use per-model PHY masks and port capabilities. Bring integrated PHYs
+out of reset and configure the RTL8224 and its 10G-QXGMII lane before
+MDIO discovery. Tie DSA port enable and disable to the PHY state.
 
-Configure the RTL8224N and switch SerDes 0 for a shared 10G-QXGMII
-link. Leave the four PHYs available to the Linux Clause 45 driver and
-expose SerDes 1 as an independent phylink PCS for the external port.
+Split from:
+  180-preserve-mtu-controls-and-stats-lifecycle.patch ([PATCH] rtl837x: preserve mtu controls and stats lifecycle)
+  package/kernel/rtl837x/patches/180-preserve-statistics-mtu-and-teardown.patch ([PATCH] rtl8372n: preserve statistics, MTU and teardown)
+  package/kernel/rtl837x/patches/100-migrate-local-behavior-to-upstream-regmap.patch ([PATCH] rtl837x: migrate local board and forwarding policy to regmap)
+  202-negotiate-standard-usxgmii-cpu-transport.patch ([PATCH] rtl837x: negotiate standard USXGMII CPU transport)
+  210-add-rtl8373n-and-rtl8224-dsa-topology.patch ([PATCH] net: dsa: rtl837x: add RTL8373N and RTL8224 topology)
+  211-allow-rtl8373n-serdes-cpu-port.patch (net: dsa: rtl837x: allow RTL8373N external CPU topology)
 
-The reset-register layout is documented in the public RTL8373 SDK
-and JiaY-shi's OpenWrt patch 101-preserve-phy-enables-during-soft-reset.
-The RTL8224 analog and digital settings come from RTLPlayground
-firmware fbcd8ae5ba457e1c653b7e52262b9874a34e2deb.
+Merged from:
+  180-preserve-mtu-controls-and-stats-lifecycle.patch ([PATCH] rtl837x: preserve mtu controls and stats lifecycle)
+  201-release-internal-phy-initialization.patch ([PATCH] rtl837x: release internal PHY initialization)
+  202-negotiate-standard-usxgmii-cpu-transport.patch ([PATCH] rtl837x: negotiate standard USXGMII CPU transport)
+  package/kernel/rtl837x/patches/150-preserve-cpu-pcs-and-realtek-nway.patch ([PATCH] rtl837x: preserve cpu pcs and realtek nway)
+  210-add-rtl8373n-and-rtl8224-dsa-topology.patch ([PATCH] net: dsa: rtl837x: add RTL8373N and RTL8224 topology)
+  211-allow-rtl8373n-serdes-cpu-port.patch (net: dsa: rtl837x: allow RTL8373N external CPU topology)
+  212-enable-rtl8372n-internal-phys.patch (net: dsa: rtl837x: enable RTL8372N integrated PHYs before discovery)
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
@@ -36,34 +43,16 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #include <linux/of_net.h>
  #include <linux/spinlock.h>
  #include <linux/workqueue.h>
-@@ -16,6 +17,8 @@
- 
- #define RTL837X_NUM_PORTS 9
- #define RTL837X_LUT_MAX 4160
-+#define RTL8373_MODEL_ID 0x8373
-+#define RTL8373N_CPU_PORT 7
- 
- #define RTL8372N_SUPPORTED_BRIDGE_FLAGS \
- 	    (BR_LEARNING | BR_FLOOD | BR_MCAST_FLOOD | BR_BCAST_FLOOD)
-@@ -29,6 +32,17 @@
- #define   RTL837X_CHIP_ID_CHAR1_MASK         GENMASK(15, 11)
- #define   RTL837X_CHIP_ID_CHAR2_MASK         GENMASK(10, 6)
- 
-+#define RTL837X_RESET_CTRL_REG              0x24
-+#define   RTL837X_RESET_CTRL_SW_CHIP_RST    BIT(0)
-+#define   RTL837X_RESET_CTRL_GPHY_EN        GENMASK(10, 7)
-+#define   RTL837X_RESET_CTRL_8051_EN        BIT(11)
-+#define RTL837X_BOND_INFO_REG               0x7f60
-+#define   RTL837X_BOND_MODE_MASK            GENMASK(1, 0)
-+#define   RTL8372_BOND_MODE                 2
-+#define   RTL8373N_BOND_MODE                3
+@@ -38,6 +39,8 @@
+ #define   RTL837X_BOND_MODE_MASK            GENMASK(1, 0)
+ #define   RTL8372_BOND_MODE                 2
+ #define   RTL8373N_BOND_MODE                3
 +#define RTL837X_8051_CFG_REG                0x6040
 +#define   RTL837X_8051_READY                BIT(0)
-+
+ 
  /* Ports whose link status is polled by the switch itself */
  #define RTL837X_PORT_POLLING_REG             0x6334
- #define   RTL837X_PORT_POLLING_PORT_BIT(_p)  BIT(_p) /* port 0~8 */
-@@ -173,12 +187,6 @@
+@@ -182,12 +185,6 @@
  #define RTL837X_RS_LAYER_CONFIG_REG                          0xB7C
  #define   RTL837X_RS_LAYER_CONFIG_RS_LINK_FAULT_INDI_OFF_MASK BIT(5)
  
@@ -76,7 +65,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #define PORT_TO_SERDES_IDX(_p) ((_p) == 3 ? 0 : 1)
  
  enum rtl8372n_mib_counter_index {
-@@ -391,7 +399,7 @@
+@@ -400,7 +397,7 @@
  	RTL837X_PORT_FEATURE_NONEXIST = 0,
  	RTL837X_PORT_FEATURE_PORT = BIT(0),
  	RTL837X_PORT_FEATURE_SERDES = BIT(1),
@@ -85,12 +74,8 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	RTL837X_PORT_FEATURE_INTERNAL = BIT(3),
  };
  
-@@ -457,30 +465,30 @@
- 	},
- 	{
- 		.name = "RTL8373N",
--		.chip_model_id = 0x8373,
-+		.chip_model_id = RTL8373_MODEL_ID,
+@@ -469,10 +466,10 @@
+ 		.chip_model_id = RTL8373_MODEL_ID,
  		.chip_model_char1 = 14,
  		.port_feature = {
 -			[0] = RTL837X_PORT_FEATURE_PORT,
@@ -104,18 +89,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			[4] = RTL837X_PORT_FEATURE_PORT | RTL837X_PORT_FEATURE_INTERNAL,
  			[5] = RTL837X_PORT_FEATURE_PORT | RTL837X_PORT_FEATURE_INTERNAL,
  			[6] = RTL837X_PORT_FEATURE_PORT | RTL837X_PORT_FEATURE_INTERNAL,
- 			[7] = RTL837X_PORT_FEATURE_PORT | RTL837X_PORT_FEATURE_INTERNAL,
- 			[8] = RTL837X_PORT_FEATURE_PORT | RTL837X_PORT_FEATURE_SERDES,
- 		},
--		.is_support = false,
-+		.is_support = true,
- 	},
- 	{
- 		.name = "RTL8373",
--		.chip_model_id = 0x8373,
-+		.chip_model_id = RTL8373_MODEL_ID,
- 		.chip_model_char1 = 0,
- 		.port_feature = {
+@@ -489,7 +486,7 @@
  			[0] = RTL837X_PORT_FEATURE_PORT,
  			[1] = RTL837X_PORT_FEATURE_PORT,
  			[2] = RTL837X_PORT_FEATURE_PORT,
@@ -124,89 +98,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			[4] = RTL837X_PORT_FEATURE_PORT | RTL837X_PORT_FEATURE_INTERNAL,
  			[5] = RTL837X_PORT_FEATURE_PORT | RTL837X_PORT_FEATURE_INTERNAL,
  			[6] = RTL837X_PORT_FEATURE_PORT | RTL837X_PORT_FEATURE_INTERNAL,
-@@ -505,6 +513,20 @@
- 	},
- };
- 
-+static bool rtl837x_is_rtl8373n(struct realtek_priv *priv)
-+{
-+	struct rtl8372n *chip_data = priv->chip_data;
-+
-+	return chip_data->chip_info->chip_model_id == RTL8373_MODEL_ID;
-+}
-+
-+static unsigned int rtl837x_port_features(struct realtek_priv *priv, int port)
-+{
-+	struct rtl8372n *chip_data = priv->chip_data;
-+
-+	return chip_data->chip_info->port_feature[port];
-+}
-+
- static int rtl837x_get_chip_info(struct realtek_priv *priv,
- 				 const struct rtl837x_chip_info **chip_info)
- {
-@@ -536,15 +558,27 @@
-  */
- static int rtl8372n_reset_chip(struct realtek_priv *priv)
- {
-+	bool rtl8373n = rtl837x_is_rtl8373n(priv);
-+	u32 bond_mode = rtl8373n ? RTL8373N_BOND_MODE : RTL8372_BOND_MODE;
-+	u32 reset = RTL837X_RESET_CTRL_SW_CHIP_RST;
- 	u32 value;
- 	int port, ret;
- 
--	ret = regmap_write(priv->map, 0x24, BIT(0));
-+	if (rtl8373n) {
-+		/* The PHY and 8051 enables share the reset register. */
-+		ret = regmap_read(priv->map, RTL837X_RESET_CTRL_REG, &value);
-+		if (ret)
-+			return ret;
-+		reset |= value & (RTL837X_RESET_CTRL_GPHY_EN |
-+				  RTL837X_RESET_CTRL_8051_EN);
-+	}
-+
-+	ret = regmap_write(priv->map, RTL837X_RESET_CTRL_REG, reset);
- 	if (ret)
- 		return ret;
- 	msleep(50);
--	ret = regmap_read_poll_timeout(priv->map, 0x7f60, value,
--				       (value & GENMASK(1, 0)) == 2,
-+	ret = regmap_read_poll_timeout(priv->map, RTL837X_BOND_INFO_REG, value,
-+				       (value & RTL837X_BOND_MODE_MASK) == bond_mode,
- 				       1000, 1000000);
- 	if (ret)
- 		return dev_err_probe(priv->dev, ret, "switch reset did not complete\n");
-@@ -552,7 +586,7 @@
- 	/* Reset defaults permit flooding. Isolate every physical MAC while
- 	 * the normal DSA setup reconstructs the forwarding policy.
- 	 */
--	for (port = 3; port < RTL837X_NUM_PORTS; port++) {
-+	for (port = rtl8373n ? 0 : 3; port < RTL837X_NUM_PORTS; port++) {
- 		ret = regmap_write(priv->map, 0x50c0 + port * 4, 0);
- 		if (ret)
- 			return ret;
-@@ -566,6 +600,7 @@
- 	const struct rtl837x_chip_info *chip_info;
- 	struct rtl8372n *chip_data = priv->chip_data;
- 	struct device *dev = priv->dev;
-+	bool rtl8373n = of_device_is_compatible(dev->of_node, "realtek,rtl8373n");
- 	int ret;
- 
- 	ret = rtl837x_get_chip_info(priv, &chip_info);
-@@ -574,9 +609,11 @@
- 
- 	dev_info(dev, "found an %s switch\n", chip_info->name);
- 	if (!chip_info->is_support) {
--		dev_err(priv->dev, "Chip %s is not support now\n", chip_info->name);
-+		dev_err(priv->dev, "Unsupported switch %s\n", chip_info->name);
- 		return -ENODEV;
- 	}
-+	if (rtl8373n != (chip_info->chip_model_id == RTL8373_MODEL_ID))
-+		return dev_err_probe(dev, -ENODEV, "switch ID does not match compatible\n");
- 
- 	chip_data->chip_info = chip_info;
- 	priv->num_ports = RTL837X_NUM_PORTS;
-@@ -732,31 +769,12 @@
+@@ -935,26 +932,12 @@
  	}
  }
  
@@ -231,17 +123,21 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 -	int port = port_priv->index;
  	int ret;
  
--	/* A fixed host MAC still exchanges USXGMII control words with the PCS. */
--	if (dsa_is_cpu_port(priv->ds, port) &&
--	    interface == PHY_INTERFACE_MODE_USXGMII)
--		neg_mode = PHYLINK_PCS_NEG_INBAND_ENABLED;
--
 -	sds_idx = PORT_TO_SERDES_IDX(port);
 -
  	dev_dbg(priv->dev, "[%s]PCS config serdes(%d) mode(%s) neg_mode(0x%x)\n", __func__,
  		sds_idx,
  			  phy_modes(interface), neg_mode);
-@@ -797,6 +815,7 @@
+@@ -978,6 +961,8 @@
+ 
+ 	ret = rtl837x_serdes_set_autoneg(priv, sds_idx,
+ 					 interface, advertising, neg_mode);
++	if (ret)
++		return ret;
+ 
+ 	ret = rtl837x_serdes_on(priv, sds_idx);
+ 	if (ret)
+@@ -993,18 +978,32 @@
  	msleep(50);
  
  	switch (interface) {
@@ -249,10 +145,18 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	case PHY_INTERFACE_MODE_USXGMII:
  	case PHY_INTERFACE_MODE_10GBASER:
  		dev_dbg(priv->dev, "[%s]Reset Serdes RX R\n", __func__);
-@@ -807,6 +826,27 @@
+-		rtl837x_serdes_reset_10G(priv, PORT_TO_SERDES_IDX(port));
+-		break;
++		return rtl837x_serdes_reset_10G(priv, sds_idx);
+ 	default:
+ 		dev_dbg(priv->dev, "[%s]Reset Serdes RX X\n", __func__);
+-		rtl837x_serdes_reset_XSG(priv, PORT_TO_SERDES_IDX(port));
+-		break;
++		return rtl837x_serdes_reset_XSG(priv, sds_idx);
  	}
- }
++}
  
+-	return 0;
 +/*
 + * The PCS needs a SerDes reset even on an advertisement-only change,
 + * which drops the link briefly.
@@ -266,18 +170,12 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	struct realtek_priv *priv = port_priv->priv;
 +	int port = port_priv->index;
 +
-+	/* A fixed host MAC still exchanges USXGMII control words with the PCS. */
-+	if (dsa_is_cpu_port(priv->ds, port) && interface == PHY_INTERFACE_MODE_USXGMII)
-+		neg_mode = PHYLINK_PCS_NEG_INBAND_ENABLED;
-+
 +	return rtl8372n_serdes_configure(priv, PORT_TO_SERDES_IDX(port),
 +					neg_mode, interface, advertising);
-+}
-+
+ }
+ 
  static void rtl8372n_sds_pcs_link_up(struct phylink_pcs *pcs, unsigned int neg_mode,
- 				     phy_interface_t interface, int speed, int duplex)
- {
-@@ -841,7 +881,10 @@
+@@ -1041,7 +1040,10 @@
  static void rtl8372n_phylink_get_caps(struct dsa_switch *ds, int port,
  				      struct phylink_config *config)
  {
@@ -289,7 +187,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		/* TODO: check whether 100BASEX and USXGMII are really wired
  		 * up on the SerDes ports
  		 */
-@@ -862,7 +905,10 @@
+@@ -1062,7 +1064,10 @@
  					   MAC_100 | MAC_10 |
  					   MAC_SYM_PAUSE | MAC_ASYM_PAUSE;
  	} else {
@@ -301,7 +199,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		config->mac_capabilities = MAC_2500FD | MAC_1000 | MAC_100 | MAC_10 |
  				    MAC_SYM_PAUSE | MAC_ASYM_PAUSE;
  	}
-@@ -892,7 +938,7 @@
+@@ -1092,7 +1097,7 @@
  
  	priv = dp->ds->priv;
  
@@ -310,54 +208,25 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		return;
  	dev_dbg(priv->dev,
  		"[%s]: port:%d interface:%s speed:%s duplex:%s advertising:%*pb pause:0x%x\n",
-@@ -903,10 +949,8 @@
- 		state->pause);
- }
- 
--/* A fixed-link phylink has no PHY-polled MAC state. Program the host MAC
-- * from its link parameters instead of inheriting the bootloader force word.
-- */
--static int rtl8372n_fixed_mac(struct realtek_priv *priv, int port, bool link,
-+/* Program the host MAC speed, duplex and flow control from phylink. */
-+static int rtl8372n_force_mac(struct realtek_priv *priv, int port, bool link,
- 			    int speed, int duplex, bool tx_pause, bool rx_pause)
- {
- 	u32 value = BIT(0);
-@@ -938,11 +982,12 @@
- 	struct dsa_port *dp = dsa_phylink_to_port(config);
+@@ -1112,7 +1117,7 @@
  
  	priv = dp->ds->priv;
--	if (dsa_port_is_cpu(dp) && mode == MLO_AN_FIXED &&
--	    rtl8372n_fixed_mac(priv, dp->index, false, 0, 0, false, false))
-+	if (dsa_port_is_cpu(dp) &&
-+	    (mode == MLO_AN_FIXED || rtl837x_is_rtl8373n(priv)) &&
-+	    rtl8372n_force_mac(priv, dp->index, false, 0, 0, false, false))
- 		dev_err(priv->dev, "failed to force host MAC down\n");
  
 -	if (!rtl8372n_is_serdes_port(dp->index))
 +	if (!(rtl837x_port_features(priv, dp->index) & RTL837X_PORT_FEATURE_SERDES))
  		return;
  
  	dev_dbg(priv->dev, "[%s]: port:%d interface:%s\n", __func__,
-@@ -958,12 +1003,13 @@
- 	struct dsa_port *dp = dsa_phylink_to_port(config);
+@@ -1129,7 +1134,7 @@
  
  	priv = dp->ds->priv;
--	if (dsa_port_is_cpu(dp) && mode == MLO_AN_FIXED &&
--	    rtl8372n_fixed_mac(priv, dp->index, true, speed, duplex,
-+	if (dsa_port_is_cpu(dp) &&
-+	    (mode == MLO_AN_FIXED || rtl837x_is_rtl8373n(priv)) &&
-+	    rtl8372n_force_mac(priv, dp->index, true, speed, duplex,
- 			      tx_pause, rx_pause))
--		dev_err(priv->dev, "failed to set fixed host MAC parameters\n");
-+		dev_err(priv->dev, "failed to force host MAC parameters\n");
  
 -	if (!rtl8372n_is_serdes_port(dp->index))
 +	if (!(rtl837x_port_features(priv, dp->index) & RTL837X_PORT_FEATURE_SERDES))
  		return;
  	dev_dbg(priv->dev,
  		"[%s]: port:%d mode:%s speed:%s duplex:%s tx_pause:%d rx_pause:%d\n", __func__,
-@@ -1759,8 +1805,9 @@
+@@ -2648,8 +2653,9 @@
  			phy_mdio_dn = NULL;
  		}
  
@@ -369,7 +238,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		    (!phy_dn || !phy_mdio_dn ||
  		     phy_mdio_dn != mdio_dn ||
  		     phy_addr != dp->index)) {
-@@ -1769,7 +1816,7 @@
+@@ -2658,7 +2664,7 @@
  			if (phy_mdio_dn)
  				of_node_put(phy_mdio_dn);
  			dev_err(priv->dev,
@@ -378,7 +247,12 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  				dp->index, phy_addr);
  			ret = -ENODEV;
  			goto out;
-@@ -1879,10 +1926,6 @@
+@@ -2764,15 +2770,10 @@
+ static int rtl8372n_setup_mdio(struct realtek_priv *priv)
+ {
+ 	struct device_node *mdio_dn;
+-	struct dsa_switch *ds = priv->ds;
+ 	struct mii_bus *bus;
  	static int idx;
  	int ret = 0;
  
@@ -389,7 +263,27 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	mdio_dn = of_get_child_by_name(priv->dev->of_node, "mdio");
  
  	if (!mdio_dn || !of_device_is_available(mdio_dn)) {
-@@ -2048,8 +2091,6 @@
+@@ -2787,9 +2788,6 @@
+ 		goto out;
+ 	}
+ 
+-	if (!mdio_dn)
+-		ds->user_mii_bus = bus;
+-
+ 	bus->priv = priv;
+ 	bus->name = KBUILD_MODNAME "-mdio";
+ 	snprintf(bus->id, MII_BUS_ID_SIZE, KBUILD_MODNAME "-%d", idx++);
+@@ -2927,6 +2925,9 @@
+ 	if (chip_info->port_feature[port] == RTL837X_PORT_FEATURE_NONEXIST)
+ 		return 0;
+ 
++	if (dsa_port_is_unused(dp))
++		return rtl8372n_port_set_isolation(priv, port, 0);
++
+ 	if (of_get_phy_mode(dn, &mode)) {
+ 		dev_warn(priv->dev,
+ 			 "Failed to get port(%d) phy-mode, Use PHY_INTERFACE_MODE_INTERNAL by default",
+@@ -2938,50 +2939,33 @@
  	if (mode != PHY_INTERFACE_MODE_INTERNAL) {
  		if (chip_info->port_feature[port] & RTL837X_PORT_FEATURE_SERDES)
  			port_type = RTL837X_SMI_MAC_TYPE_SERDES;
@@ -398,27 +292,100 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	}
  
  	ret = regmap_update_bits(priv->map, RTL837X_SMI_MAC_TYPE_REG,
-@@ -2161,7 +2202,8 @@
- 	struct realtek_priv *priv = ds->priv;
- 	int ret;
+ 				 RTL837X_SMI_MAC_TYPE_MASK(port),
+-				    port_type << __ffs(RTL837X_SMI_MAC_TYPE_MASK(port))
+-				);
++				 port_type << __ffs(RTL837X_SMI_MAC_TYPE_MASK(port)));
+ 	if (ret)
+ 		return ret;
  
--	if (rtl8372n_is_serdes_port(port))
+-	if (!dsa_port_is_unused(dp)) {
+-		if (port_type == RTL837X_SMI_MAC_TYPE_PORT) {
+-			// TODO?: may be we can add poll phy status?
+-			port_priv->have_pcs = false;
+-
+-			/*
+-			 * Configure ports to poll the phy internal status register.
+-			 *
+-			 * Will this have any effect on the RTL8372N/RTL8372? I tried
+-			 * disabling these bits and checked the status of the MAC
+-			 * and MIB registers; it did not affect the normal
+-			 * behavior/updates of these registers.
+-			 */
+-			ret = regmap_set_bits(priv->map, RTL837X_PORT_POLLING_REG,
+-					      RTL837X_PORT_POLLING_PORT_BIT(port)
+-						);
+-			if (ret)
+-				return ret;
+-		} else if (port_type == RTL837X_SMI_MAC_TYPE_SERDES) {
+-			port_priv->have_pcs = true;
+-			port_priv->pcs.ops = &rtl8372n_sds_pcs_ops;
+-			port_priv->pcs.poll = true;
+-		}
+-
+-		/* Use the polled (PHY/Serdes). */
+-		ret = regmap_set_bits(priv->map, RTL837X_SMI_GLB_CTRL_REG,
+-				      RTL837X_SMI_GLB_CTRL_POLLING_PORT_BIT(port)
+-			);
++	if (port_type == RTL837X_SMI_MAC_TYPE_PORT) {
++		/* Configure the port to poll the internal PHY status. */
++		ret = regmap_set_bits(priv->map, RTL837X_PORT_POLLING_REG,
++				      RTL837X_PORT_POLLING_PORT_BIT(port));
+ 		if (ret)
+ 			return ret;
++	} else if (port_type == RTL837X_SMI_MAC_TYPE_SERDES) {
++		port_priv->have_pcs = true;
++		port_priv->pcs.ops = &rtl8372n_sds_pcs_ops;
++		port_priv->pcs.poll = true;
+ 	}
+ 
+-	/* Clean the force link bit */
++	/* Use the polled PHY/SerDes state. */
++	ret = regmap_set_bits(priv->map, RTL837X_SMI_GLB_CTRL_REG,
++			      RTL837X_SMI_GLB_CTRL_POLLING_PORT_BIT(port));
++	if (ret)
++		return ret;
++
++	/* Clear forced link state before phylink starts. */
+ 	ret = regmap_clear_bits(priv->map, RTL837X_MAC_FORCE_MODE_REG(port),
+ 				RTL837X_MAC_FORCE_MODE_FORCE_LINK_MASK);
+ 	if (ret)
+@@ -3025,6 +3009,34 @@
+ 	return 0;
+ }
+ 
++static int rtl8372n_port_enable(struct dsa_switch *ds, int port,
++			       struct phy_device *phy)
++{
++	struct realtek_priv *priv = ds->priv;
++	int ret;
++
 +	if ((rtl837x_port_features(priv, port) & RTL837X_PORT_FEATURE_SERDES) ||
 +	    rtl837x_port_features(priv, port) == RTL837X_PORT_FEATURE_NONEXIST)
- 		return 0;
- 
- 	ret = priv->ops->phy_write_c45(priv, port, 31, 0xa610, 0x2058);
-@@ -2175,7 +2217,8 @@
++		return 0;
++
++	ret = priv->ops->phy_write_c45(priv, port, 31, 0xa610, 0x2058);
++	if (ret)
++		return ret;
++
++	return 0;
++}
++
++static void rtl8372n_port_disable(struct dsa_switch *ds, int port)
++{
++	struct realtek_priv *priv = ds->priv;
++
++	if ((rtl837x_port_features(priv, port) & RTL837X_PORT_FEATURE_SERDES) ||
++	    rtl837x_port_features(priv, port) == RTL837X_PORT_FEATURE_NONEXIST)
++		return;
++
++	priv->ops->phy_write_c45(priv, port, 31, 0xa610, 0x2858);
++}
++
+ static void rtl8372n_stats_update(struct realtek_priv *priv, int port)
  {
- 	struct realtek_priv *priv = ds->priv;
- 
--	if (rtl8372n_is_serdes_port(port))
-+	if ((rtl837x_port_features(priv, port) & RTL837X_PORT_FEATURE_SERDES) ||
-+	    rtl837x_port_features(priv, port) == RTL837X_PORT_FEATURE_NONEXIST)
- 		return;
- 
- 	priv->ops->phy_write_c45(priv, port, 31, 0xa610, 0x2858);
-@@ -2303,21 +2346,52 @@
+ 	static const int idx[] = {
+@@ -3143,22 +3155,54 @@
  }
  
  // TODO: init chip based on rtl837x_chip_info
@@ -445,14 +412,16 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +
  static int rtl8372n_setup(struct dsa_switch *ds)
  {
+-	struct rtl8372n *chip_data;
  	struct realtek_priv *priv = ds->priv;
 +	bool rtl8373n = rtl837x_is_rtl8373n(priv);
  	struct dsa_port *dp;
 +	u16 phy_mask = 0;
- 	u32 val;
++	u32 phy_enables = RTL837X_RESET_CTRL_GPHY_EN;
  	int cpu_dp_cnt = 0;
  	int ret;
  
+-	chip_data = priv->chip_data;
  
 -	dsa_switch_for_each_port(dp, ds) {
 +	dsa_switch_for_each_available_port(dp, ds) {
@@ -461,9 +430,11 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			return -EOPNOTSUPP;
  		}
  
-+		if (rtl8373n && dsa_port_is_cpu(dp) != (dp->index == RTL8373N_CPU_PORT))
++		if (rtl8373n && dsa_port_is_cpu(dp) &&
++		    dp->index != RTL8373N_INTERNAL_CPU_PORT &&
++		    dp->index != RTL8373N_SERDES_CPU_PORT)
 +			return dev_err_probe(priv->dev, -EOPNOTSUPP,
-+					     "unsupported RTL8373N topology on port %d\n",
++					     "unsupported RTL8373N CPU port %d\n",
 +					     dp->index);
 +
 +		if (ds->phys_mii_mask & BIT(dp->index))
@@ -472,24 +443,23 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		if (dsa_port_is_cpu(dp)) {
  			cpu_dp_cnt++;
  			// TODO: multi CPU port support
-@@ -2382,11 +2456,30 @@
+@@ -3223,6 +3267,30 @@
  			return ret;
  	}
  
--	ret = regmap_set_bits(priv->map, 0x6040, BIT(0));
-+	if (rtl8373n) {
-+		ret = regmap_set_bits(priv->map, RTL837X_RESET_CTRL_REG,
-+				      RTL837X_RESET_CTRL_GPHY_EN |
-+				      RTL837X_RESET_CTRL_8051_EN);
-+		if (ret)
-+			return ret;
-+	}
++	/* Bring the integrated PHYs out of reset before MDIO discovery. */
++	if (rtl8373n)
++		phy_enables |= RTL837X_RESET_CTRL_8051_EN;
++
++	ret = regmap_set_bits(priv->map, RTL837X_RESET_CTRL_REG, phy_enables);
++	if (ret)
++		return ret;
 +
 +	ret = regmap_set_bits(priv->map, RTL837X_8051_CFG_REG, RTL837X_8051_READY);
- 	if (ret)
- 		return ret;
- 	msleep(100);
- 
++	if (ret)
++		return ret;
++	msleep(100);
++
 +	ret = rtl8372n_mdiobus_map_ports(priv);
 +	if (ret)
 +		return ret;
@@ -504,92 +474,29 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	ret = rtl8372n_setup_mdio(priv);
  	if (ret) {
  		dev_err(priv->dev, "rtl8372n_setup_mdio Fail, error:%d\n", ret);
+@@ -3334,6 +3402,8 @@
+ 	.get_eth_phy_stats = rtl8372n_get_phy_stats,
+ 	.get_eth_mac_stats = rtl8372n_get_mac_stats,
+ 	.get_eth_ctrl_stats = rtl8372n_get_ctrl_stats,
++	.port_enable = rtl8372n_port_enable,
++	.port_disable = rtl8372n_port_disable,
+ 
+ 	.port_vlan_filtering = rtl8372n_port_vlan_filtering,
+ 	.port_vlan_add = rtl8372n_vlan_add,
 --- a/src/rtl837x_mdio.c
 +++ b/src/rtl837x_mdio.c
-@@ -252,7 +252,10 @@
+@@ -252,6 +252,11 @@
  	if (var->pl_mac_ops)
  		priv->ds->phylink_mac_ops = var->pl_mac_ops;
  
--	priv->ds->phys_mii_mask = GENMASK(7, 4);
 +	if (of_device_is_compatible(np, "realtek,rtl8373n"))
 +		priv->ds->phys_mii_mask = GENMASK(7, 0);
 +	else
 +		priv->ds->phys_mii_mask = GENMASK(7, 4);
- 	priv->ds->configure_vlan_while_not_filtering = true;
- 	priv->ds->vid_only_fdb = true;
- 	priv->ds->needs_standalone_vlan_filtering = true;
-@@ -321,6 +324,7 @@
- 
- static const struct of_device_id rtk_mdio_match[] = {
- 	{ .compatible = "realtek,rtl8372n", .data = &rtl8372n_variant},
-+	{ .compatible = "realtek,rtl8373n", .data = &rtl8372n_variant},
- 	{},
- };
- MODULE_DEVICE_TABLE(of, rtk_mdio_match);
-@@ -339,4 +343,4 @@
- 
- MODULE_LICENSE("GPL");
- MODULE_AUTHOR("StarField Xu <air_jinkela@163.com>");
--MODULE_DESCRIPTION("rtl8372n switch driver for MT7988");
-+MODULE_DESCRIPTION("Realtek RTL8372N/RTL8373N DSA switch driver");
---- a/src/rtl837x_serdes.c
-+++ b/src/rtl837x_serdes.c
-@@ -744,6 +744,7 @@
- {
- 	u32 sds_sub_mode_mask, sds_mode_mask;
- 	enum rtl837x_serdes_mode mode;
-+	u32 sub_mode = RTL837X_SERDES_USXGMII_SM_NONE;
- 	int ret;
- 
- 	sds_sub_mode_mask = sds_idx == 0 ?
-@@ -763,13 +764,11 @@
- 	if (ret)
- 		return ret;
- 
--	// TODO: USXGMII submode support
--	ret = rtl837x_reg_bits_write(priv, RTL837X_SDS_MODE_SEL_REG,
--				     sds_sub_mode_mask, RTL837X_SERDES_USXGMII_SM_NONE);
--	if (ret)
--		return ret;
--
- 	switch (interface) {
-+	case PHY_INTERFACE_MODE_10G_QXGMII:
-+		sub_mode = RTL837X_SERDES_USXGMII_SM_10GQXGMII;
-+		mode = RTL837X_SERDES_MODE_USXGMII;
-+		break;
- 	case PHY_INTERFACE_MODE_USXGMII:
- 		mode = RTL837X_SERDES_MODE_USXGMII;
- 		break;
-@@ -795,6 +794,11 @@
- 	}
- 
- 	ret = rtl837x_reg_bits_write(priv, RTL837X_SDS_MODE_SEL_REG,
-+				     sds_sub_mode_mask, sub_mode);
-+	if (ret)
-+		return ret;
 +
-+	ret = rtl837x_reg_bits_write(priv, RTL837X_SDS_MODE_SEL_REG,
- 				     sds_mode_mask, mode);
- 	if (ret)
- 		return ret;
-@@ -1018,6 +1022,7 @@
- 		if (ret)
- 			return ret;
- 		break;
-+	case PHY_INTERFACE_MODE_10G_QXGMII:
- 	case PHY_INTERFACE_MODE_USXGMII:
- 		if (neg_mode == PHYLINK_PCS_NEG_INBAND_ENABLED)
- 			ret = rtl837x_sds_reg_bits_write(priv, sds_idx,
---- a/src/rtl837x_serdes.h
-+++ b/src/rtl837x_serdes.h
-@@ -21,6 +21,7 @@
- int rtl837x_serdes_off(struct realtek_priv *priv, u8 sds_idx);
- int rtl837x_serdes_ana_patch(struct realtek_priv *priv, u8 sds_idx, phy_interface_t interface);
- int rtl837x_serdes_mac_patch(struct realtek_priv *priv, u8 sds_idx);
-+int rtl837x_rtl8224_init(struct realtek_priv *priv);
- 
- int rtl837x_serdes_set_autoneg(struct realtek_priv *priv, u8 sds_idx,
- 			       phy_interface_t interface,
+ 	ret = dsa_register_switch(priv->ds);
+ 	if (ret) {
+ 		dev_err(priv->dev, "unable to register switch ret = %d\n", ret);
 --- /dev/null
 +++ b/src/rtl837x_rtl8224.c
 @@ -0,0 +1,173 @@

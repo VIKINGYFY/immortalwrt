@@ -1,0 +1,110 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Wed, 09 Dec 2026 00:00:13 +0800
+Subject: [PATCH] rtl837x: synchronize MIB statistics and workers
+
+Serialize pause counter reads, use bottom-half-safe stats locking and
+initialize and cancel the MIB work for every DSA port.
+
+Split from:
+  180-preserve-mtu-controls-and-stats-lifecycle.patch ([PATCH] rtl837x: preserve mtu controls and stats lifecycle)
+  package/kernel/rtl837x/patches/180-preserve-statistics-mtu-and-teardown.patch ([PATCH] rtl8372n: preserve statistics, MTU and teardown)
+  package/kernel/rtl837x/patches/100-migrate-local-behavior-to-upstream-regmap.patch ([PATCH] rtl837x: migrate local board and forwarding policy to regmap)
+
+Merged from:
+  180-preserve-mtu-controls-and-stats-lifecycle.patch ([PATCH] rtl837x: preserve mtu controls and stats lifecycle)
+  213-cancel-mib-work-for-all-ports.patch (net: dsa: rtl837x: cancel MIB workers for all ports)
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -3055,6 +3055,24 @@
+ 	return 0;
+ }
+ 
++static void rtl8372n_get_pause_stats(struct dsa_switch *ds, int port,
++				      struct ethtool_pause_stats *pause_stats)
++{
++	struct realtek_priv *priv = ds->priv;
++
++	pause_stats->rx_pause_frames = 0;
++	pause_stats->tx_pause_frames = 0;
++
++	mutex_lock(&priv->mib_lock);
++	priv->ops->get_mib_counter(priv, port,
++		&priv->mib_counters[RTL837X_MIB_dot3InPauseFrames],
++		&pause_stats->rx_pause_frames);
++	priv->ops->get_mib_counter(priv, port,
++		&priv->mib_counters[RTL837X_MIB_dot3OutPauseFrames],
++		&pause_stats->tx_pause_frames);
++	mutex_unlock(&priv->mib_lock);
++}
++
+ static int rtl8372n_port_enable(struct dsa_switch *ds, int port,
+ 			       struct phy_device *phy)
+ {
+@@ -3123,7 +3141,7 @@
+ 	if (ret)
+ 		return;
+ 
+-	spin_lock(&p->stats_lock);
++	spin_lock_bh(&p->stats_lock);
+ 
+ 	stats->rx_packets = cnt[RTL837X_MIB_ifInUcastPkts] +
+ 			    cnt[RTL837X_MIB_ifInMulticastPkts] +
+@@ -3150,7 +3168,7 @@
+ 	stats->tx_window_errors = cnt[RTL837X_MIB_dot3StatsLateCollisions];
+ 	stats->tx_errors = stats->tx_aborted_errors + stats->tx_window_errors;
+ 
+-	spin_unlock(&p->stats_lock);
++	spin_unlock_bh(&p->stats_lock);
+ }
+ 
+ static void rtl8372n_stats_poll(struct work_struct *work)
+@@ -3169,9 +3187,9 @@
+ 	struct rtl8372n *chip_data = priv->chip_data;
+ 	struct rtl8372n_port *p = &chip_data->ports[port];
+ 
+-	spin_lock(&p->stats_lock);
++	spin_lock_bh(&p->stats_lock);
+ 	memcpy(s, &p->stats, sizeof(*s));
+-	spin_unlock(&p->stats_lock);
++	spin_unlock_bh(&p->stats_lock);
+ }
+ 
+ static void rtl8372n_stats_start(struct dsa_switch *ds)
+@@ -3180,13 +3198,14 @@
+ 	struct rtl8372n *chip_data = priv->chip_data;
+ 	struct dsa_port *dp;
+ 
+-	/* priv and index are set in rtl8372n_setup_port() */
+-	dsa_switch_for_each_available_port(dp, ds) {
++	/* Initialize every port, including ports that may become unused. */
++	dsa_switch_for_each_port(dp, ds) {
+ 		struct rtl8372n_port *p = &chip_data->ports[dp->index];
+ 
+ 		spin_lock_init(&p->stats_lock);
+ 		INIT_DELAYED_WORK(&p->mib_work, rtl8372n_stats_poll);
+-		schedule_delayed_work(&p->mib_work, 0);
++		if (!dsa_port_is_unused(dp))
++			schedule_delayed_work(&p->mib_work, 0);
+ 	}
+ }
+ 
+@@ -3196,7 +3215,7 @@
+ 	struct rtl8372n *chip_data = priv->chip_data;
+ 	struct dsa_port *dp;
+ 
+-	dsa_switch_for_each_available_port(dp, ds)
++	dsa_switch_for_each_port(dp, ds)
+ 		cancel_delayed_work_sync(&chip_data->ports[dp->index].mib_work);
+ }
+ 
+@@ -3448,6 +3467,7 @@
+ 	.get_eth_phy_stats = rtl8372n_get_phy_stats,
+ 	.get_eth_mac_stats = rtl8372n_get_mac_stats,
+ 	.get_eth_ctrl_stats = rtl8372n_get_ctrl_stats,
++	.get_pause_stats = rtl8372n_get_pause_stats,
+ 	.port_enable = rtl8372n_port_enable,
+ 	.port_disable = rtl8372n_port_disable,
+ 

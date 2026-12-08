@@ -1,0 +1,206 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Wed, 09 Dec 2026 00:00:13 +0800
+Subject: [PATCH] rtl837x: detect and reset supported switch cores
+
+Match the switch model to its DT compatible. Reset the identified core,
+preserve PHY enables, wait for the bond mode and isolate the MACs before
+DSA setup.
+
+Split from:
+  100-wire-board-and-native-policy-interfaces.patch ([PATCH] rtl837x: wire board and native policy interfaces)
+  package/kernel/rtl837x/patches/120-wire-native-policy-and-board-interfaces.patch ([PATCH] rtl837x: wire native policy and board interfaces)
+  package/kernel/rtl837x/patches/100-migrate-local-behavior-to-upstream-regmap.patch ([PATCH] rtl837x: migrate local board and forwarding policy to regmap)
+  210-add-rtl8373n-and-rtl8224-dsa-topology.patch ([PATCH] net: dsa: rtl837x: add RTL8373N and RTL8224 topology)
+
+Merged from:
+  100-wire-board-and-native-policy-interfaces.patch ([PATCH] rtl837x: wire board and native policy interfaces)
+  200-reset-switch-core-before-dsa-setup.patch ([PATCH] rtl837x: reset switch core before DSA setup)
+  210-add-rtl8373n-and-rtl8224-dsa-topology.patch ([PATCH] net: dsa: rtl837x: add RTL8373N and RTL8224 topology)
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -16,6 +16,7 @@
+ 
+ #define RTL837X_NUM_PORTS 9
+ #define RTL837X_LUT_MAX 4160
++#define RTL8373_MODEL_ID 0x8373
+ 
+ #define RTL8372N_SUPPORTED_BRIDGE_FLAGS \
+ 	    (BR_LEARNING | BR_FLOOD | BR_MCAST_FLOOD | BR_BCAST_FLOOD)
+@@ -29,6 +30,15 @@
+ #define   RTL837X_CHIP_ID_CHAR1_MASK         GENMASK(15, 11)
+ #define   RTL837X_CHIP_ID_CHAR2_MASK         GENMASK(10, 6)
+ 
++#define RTL837X_RESET_CTRL_REG              0x24
++#define   RTL837X_RESET_CTRL_SW_CHIP_RST    BIT(0)
++#define   RTL837X_RESET_CTRL_GPHY_EN        GENMASK(10, 7)
++#define   RTL837X_RESET_CTRL_8051_EN        BIT(11)
++#define RTL837X_BOND_INFO_REG               0x7f60
++#define   RTL837X_BOND_MODE_MASK            GENMASK(1, 0)
++#define   RTL8372_BOND_MODE                 2
++#define   RTL8373N_BOND_MODE                3
++
+ /* Ports whose link status is polled by the switch itself */
+ #define RTL837X_PORT_POLLING_REG             0x6334
+ #define   RTL837X_PORT_POLLING_PORT_BIT(_p)  BIT(_p) /* port 0~8 */
+@@ -456,7 +466,7 @@
+ 	},
+ 	{
+ 		.name = "RTL8373N",
+-		.chip_model_id = 0x8373,
++		.chip_model_id = RTL8373_MODEL_ID,
+ 		.chip_model_char1 = 14,
+ 		.port_feature = {
+ 			[0] = RTL837X_PORT_FEATURE_PORT,
+@@ -469,11 +479,11 @@
+ 			[7] = RTL837X_PORT_FEATURE_PORT | RTL837X_PORT_FEATURE_INTERNAL,
+ 			[8] = RTL837X_PORT_FEATURE_PORT | RTL837X_PORT_FEATURE_SERDES,
+ 		},
+-		.is_support = false,
++		.is_support = true,
+ 	},
+ 	{
+ 		.name = "RTL8373",
+-		.chip_model_id = 0x8373,
++		.chip_model_id = RTL8373_MODEL_ID,
+ 		.chip_model_char1 = 0,
+ 		.port_feature = {
+ 			[0] = RTL837X_PORT_FEATURE_PORT,
+@@ -514,6 +524,20 @@
+ 	}
+ }
+ 
++static bool rtl837x_is_rtl8373n(struct realtek_priv *priv)
++{
++	struct rtl8372n *chip_data = priv->chip_data;
++
++	return chip_data->chip_info->chip_model_id == RTL8373_MODEL_ID;
++}
++
++static unsigned int rtl837x_port_features(struct realtek_priv *priv, int port)
++{
++	struct rtl8372n *chip_data = priv->chip_data;
++
++	return chip_data->chip_info->port_feature[port];
++}
++
+ static int rtl837x_get_chip_info(struct realtek_priv *priv,
+ 				 const struct rtl837x_chip_info **chip_info)
+ {
+@@ -539,11 +563,55 @@
+ 	return -ENODEV;
+ }
+ 
++/* Reset the switch core before creating ports or starting MIB workers.
++ * The board straps are sampled by hardware; do not reuse bootloader VLAN,
++ * forwarding, SMI, MAC-force or SerDes configuration.
++ */
++static int rtl8372n_reset_chip(struct realtek_priv *priv)
++{
++	bool rtl8373n = rtl837x_is_rtl8373n(priv);
++	u32 bond_mode = rtl8373n ? RTL8373N_BOND_MODE : RTL8372_BOND_MODE;
++	u32 enables = RTL837X_RESET_CTRL_GPHY_EN;
++	u32 value;
++	int port, ret;
++
++	/* The PHY and 8051 enables share the reset register. */
++	if (rtl8373n)
++		enables |= RTL837X_RESET_CTRL_8051_EN;
++
++	ret = regmap_read(priv->map, RTL837X_RESET_CTRL_REG, &value);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(priv->map, RTL837X_RESET_CTRL_REG,
++			   RTL837X_RESET_CTRL_SW_CHIP_RST | (value & enables));
++	if (ret)
++		return ret;
++	msleep(50);
++	ret = regmap_read_poll_timeout(priv->map, RTL837X_BOND_INFO_REG, value,
++				       (value & RTL837X_BOND_MODE_MASK) == bond_mode,
++				       1000, 1000000);
++	if (ret)
++		return dev_err_probe(priv->dev, ret, "switch reset did not complete\n");
++
++	/* Reset defaults permit flooding. Isolate every physical MAC while
++	 * the normal DSA setup reconstructs the forwarding policy.
++	 */
++	for (port = rtl8373n ? 0 : 3; port < RTL837X_NUM_PORTS; port++) {
++		ret = regmap_write(priv->map, 0x50c0 + port * 4, 0);
++		if (ret)
++			return ret;
++	}
++	dev_info(priv->dev, "switch core reset; rebuilding hardware state\n");
++	return 0;
++}
++
+ static int rtl8372n_detect(struct realtek_priv *priv)
+ {
+ 	const struct rtl837x_chip_info *chip_info;
+ 	struct rtl8372n *chip_data = priv->chip_data;
+ 	struct device *dev = priv->dev;
++	bool rtl8373n = of_device_is_compatible(dev->of_node, "realtek,rtl8373n");
+ 	int ret;
+ 
+ 	ret = rtl837x_get_chip_info(priv, &chip_info);
+@@ -552,9 +620,11 @@
+ 
+ 	dev_info(dev, "found an %s switch\n", chip_info->name);
+ 	if (!chip_info->is_support) {
+-		dev_err(priv->dev, "Chip %s is not support now\n", chip_info->name);
++		dev_err(priv->dev, "Unsupported switch %s\n", chip_info->name);
+ 		return -ENODEV;
+ 	}
++	if (rtl8373n != (chip_info->chip_model_id == RTL8373_MODEL_ID))
++		return dev_err_probe(dev, -ENODEV, "switch ID does not match compatible\n");
+ 
+ 	chip_data->chip_info = chip_info;
+ 	priv->num_ports = RTL837X_NUM_PORTS;
+@@ -3294,6 +3364,7 @@
+ 
+ static const struct rtl837x_ops rtl8372n_ops = {
+ 	.detect		= rtl8372n_detect,
++	.reset_chip	= rtl8372n_reset_chip,
+ 	.get_vlan_4k	= rtl8372n_get_vlan_4k,
+ 	.set_vlan_4k	= rtl8372n_set_vlan_4k,
+ 	.get_mib_counter = rtl8372n_get_mib_counter,
+--- a/src/rtl837x.h
++++ b/src/rtl837x.h
+@@ -14,6 +14,8 @@
+ #define RTL837x_C2SIDXMAX       127
+ #define RTL837x_FIDMAX          15
+ #define RTL837X_MAX_PORT_COUNT  9 /* 0~8 */
++#define RTL8373N_INTERNAL_CPU_PORT 7
++#define RTL8373N_SERDES_CPU_PORT 8
+ #define RTL837X_PORT_LED_COUNT  4
+ #define RTL837X_LED_SET_COUNT   4
+ 
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -232,6 +232,10 @@
+ 		return ret;
+ 	}
+ 
++	ret = priv->ops->reset_chip(priv);
++	if (ret)
++		return ret;
++
+ 	priv->ds = devm_kzalloc(dev, sizeof(*priv->ds), GFP_KERNEL);
+ 	if (!priv->ds)
+ 		return -ENOMEM;
+@@ -300,6 +304,7 @@
+ 
+ static const struct of_device_id rtk_mdio_match[] = {
+ 	{ .compatible = "realtek,rtl8372n", .data = &rtl8372n_variant},
++	{ .compatible = "realtek,rtl8373n", .data = &rtl8372n_variant},
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(of, rtk_mdio_match);
+@@ -318,4 +323,4 @@
+ 
+ MODULE_LICENSE("GPL");
+ MODULE_AUTHOR("StarField Xu <air_jinkela@163.com>");
+-MODULE_DESCRIPTION("rtl8372n switch driver for MT7988");
++MODULE_DESCRIPTION("Realtek RTL8372N/RTL8373N DSA switch driver");

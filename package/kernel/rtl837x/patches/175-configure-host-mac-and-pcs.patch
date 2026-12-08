@@ -1,0 +1,191 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Wed, 09 Dec 2026 00:00:13 +0800
+Subject: [PATCH] rtl837x: configure host MAC and PCS from phylink
+
+Negotiate standard USXGMII control words, drive fixed CPU MACs from
+phylink and mark the link down on a failed PCS read.
+
+Split from:
+  202-negotiate-standard-usxgmii-cpu-transport.patch ([PATCH] rtl837x: negotiate standard USXGMII CPU transport)
+  210-add-rtl8373n-and-rtl8224-dsa-topology.patch ([PATCH] net: dsa: rtl837x: add RTL8373N and RTL8224 topology)
+
+Merged from:
+  202-negotiate-standard-usxgmii-cpu-transport.patch ([PATCH] rtl837x: negotiate standard USXGMII CPU transport)
+  package/kernel/rtl837x/patches/150-preserve-cpu-pcs-and-realtek-nway.patch ([PATCH] rtl837x: preserve cpu pcs and realtek nway)
+  203-program-fixed-host-mac-from-phylink.patch ([PATCH] rtl837x: program fixed host MAC from phylink)
+  205-report-pcs-read-failures.patch ([PATCH] rtl837x: report link down on PCS read errors)
+  210-add-rtl8373n-and-rtl8224-dsa-topology.patch ([PATCH] net: dsa: rtl837x: add RTL8373N and RTL8224 topology)
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -903,7 +903,7 @@
+ 		case PHY_INTERFACE_MODE_10GBASER:
+ 			return LINK_INBAND_DISABLE;
+ 		case PHY_INTERFACE_MODE_USXGMII:
+-			return LINK_INBAND_ENABLE;
++			return LINK_INBAND_ENABLE | LINK_INBAND_DISABLE;
+ 		default:
+ 			return 0;
+ 		}
+@@ -918,18 +918,24 @@
+ 	struct rtl8372n_port *port_priv = container_of(pcs, struct rtl8372n_port, pcs);
+ 	struct realtek_priv *priv = port_priv->priv;
+ 	int port = port_priv->index;
++	int ret;
+ 
+ 	switch (state->interface) {
+ 	case PHY_INTERFACE_MODE_SGMII:
+ 	case PHY_INTERFACE_MODE_1000BASEX:
+ 	case PHY_INTERFACE_MODE_2500BASEX:
+-		rtl837x_serdes_get_status_c37(priv, PORT_TO_SERDES_IDX(port),
+-					      neg_mode, state);
++		ret = rtl837x_serdes_get_status_c37(priv, PORT_TO_SERDES_IDX(port),
++						    neg_mode, state);
+ 		break;
+ 	default:
+-		rtl837x_serdes_get_status_mac(priv, port, state);
++		ret = rtl837x_serdes_get_status_mac(priv, port, state);
+ 		break;
+ 	}
++
++	if (ret) {
++		state->link = false;
++		state->an_complete = false;
++	}
+ }
+ 
+ static int rtl8372n_serdes_configure(struct realtek_priv *priv, u8 sds_idx,
+@@ -1002,6 +1008,10 @@
+ 	struct realtek_priv *priv = port_priv->priv;
+ 	int port = port_priv->index;
+ 
++	/* A fixed host MAC still exchanges USXGMII control words with the PCS. */
++	if (dsa_is_cpu_port(priv->ds, port) && interface == PHY_INTERFACE_MODE_USXGMII)
++		neg_mode = PHYLINK_PCS_NEG_INBAND_ENABLED;
++
+ 	return rtl8372n_serdes_configure(priv, PORT_TO_SERDES_IDX(port),
+ 					neg_mode, interface, advertising);
+ }
+@@ -1108,6 +1118,31 @@
+ 		state->pause);
+ }
+ 
++/* Program the host MAC speed, duplex and flow control from phylink. */
++static int rtl8372n_force_mac(struct realtek_priv *priv, int port, bool link,
++			    int speed, int duplex, bool tx_pause, bool rx_pause)
++{
++	u32 value = BIT(0);
++	int code;
++
++	if (link) {
++		switch (speed) {
++		case SPEED_10: code = 0; break;
++		case SPEED_100: code = 1; break;
++		case SPEED_1000: code = 2; break;
++		case SPEED_10000: code = 4; break;
++		case SPEED_2500: code = 5; break;
++		case SPEED_5000: code = 6; break;
++		default: return -EINVAL;
++		}
++		value |= BIT(1) | (duplex == DUPLEX_FULL ? BIT(2) : 0) |
++			 (code << 3) | BIT(9) |
++			 (tx_pause ? BIT(7) : 0) | (rx_pause ? BIT(8) : 0);
++	}
++	return regmap_update_bits(priv->map, RTL837X_MAC_FORCE_MODE_REG(port),
++				  GENMASK(11, 0), value);
++}
++
+ static void rtl8372n_phylink_mac_link_down(struct phylink_config *config,
+ 					   unsigned int mode,
+ 					   phy_interface_t interface)
+@@ -1116,6 +1151,10 @@
+ 	struct dsa_port *dp = dsa_phylink_to_port(config);
+ 
+ 	priv = dp->ds->priv;
++	if (dsa_port_is_cpu(dp) &&
++	    (mode == MLO_AN_FIXED || rtl837x_is_rtl8373n(priv)) &&
++	    rtl8372n_force_mac(priv, dp->index, false, 0, 0, false, false))
++		dev_err(priv->dev, "failed to force host MAC down\n");
+ 
+ 	if (!(rtl837x_port_features(priv, dp->index) & RTL837X_PORT_FEATURE_SERDES))
+ 		return;
+@@ -1133,6 +1172,11 @@
+ 	struct dsa_port *dp = dsa_phylink_to_port(config);
+ 
+ 	priv = dp->ds->priv;
++	if (dsa_port_is_cpu(dp) &&
++	    (mode == MLO_AN_FIXED || rtl837x_is_rtl8373n(priv)) &&
++	    rtl8372n_force_mac(priv, dp->index, true, speed, duplex,
++			      tx_pause, rx_pause))
++		dev_err(priv->dev, "failed to force host MAC parameters\n");
+ 
+ 	if (!(rtl837x_port_features(priv, dp->index) & RTL837X_PORT_FEATURE_SERDES))
+ 		return;
+--- a/src/rtl837x_serdes.c
++++ b/src/rtl837x_serdes.c
+@@ -744,6 +744,7 @@
+ {
+ 	u32 sds_sub_mode_mask, sds_mode_mask;
+ 	enum rtl837x_serdes_mode mode;
++	u32 sub_mode = RTL837X_SERDES_USXGMII_SM_NONE;
+ 	int ret;
+ 
+ 	sds_sub_mode_mask = sds_idx == 0 ?
+@@ -763,13 +764,11 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	// TODO: USXGMII submode support
+-	ret = rtl837x_reg_bits_write(priv, RTL837X_SDS_MODE_SEL_REG,
+-				     sds_sub_mode_mask, RTL837X_SERDES_USXGMII_SM_NONE);
+-	if (ret)
+-		return ret;
+-
+ 	switch (interface) {
++	case PHY_INTERFACE_MODE_10G_QXGMII:
++		sub_mode = RTL837X_SERDES_USXGMII_SM_10GQXGMII;
++		mode = RTL837X_SERDES_MODE_USXGMII;
++		break;
+ 	case PHY_INTERFACE_MODE_USXGMII:
+ 		mode = RTL837X_SERDES_MODE_USXGMII;
+ 		break;
+@@ -795,6 +794,11 @@
+ 	}
+ 
+ 	ret = rtl837x_reg_bits_write(priv, RTL837X_SDS_MODE_SEL_REG,
++				     sds_sub_mode_mask, sub_mode);
++	if (ret)
++		return ret;
++
++	ret = rtl837x_reg_bits_write(priv, RTL837X_SDS_MODE_SEL_REG,
+ 				     sds_mode_mask, mode);
+ 	if (ret)
+ 		return ret;
+@@ -1018,6 +1022,7 @@
+ 		if (ret)
+ 			return ret;
+ 		break;
++	case PHY_INTERFACE_MODE_10G_QXGMII:
+ 	case PHY_INTERFACE_MODE_USXGMII:
+ 		if (neg_mode == PHYLINK_PCS_NEG_INBAND_ENABLED)
+ 			ret = rtl837x_sds_reg_bits_write(priv, sds_idx,
+@@ -1037,6 +1042,7 @@
+ 							 0x0);
+ 		if (ret)
+ 			return ret;
++		break;
+ 	default:
+ 		break;
+ 	}
+--- a/src/rtl837x_serdes.h
++++ b/src/rtl837x_serdes.h
+@@ -21,6 +21,7 @@
+ int rtl837x_serdes_off(struct realtek_priv *priv, u8 sds_idx);
+ int rtl837x_serdes_ana_patch(struct realtek_priv *priv, u8 sds_idx, phy_interface_t interface);
+ int rtl837x_serdes_mac_patch(struct realtek_priv *priv, u8 sds_idx);
++int rtl837x_rtl8224_init(struct realtek_priv *priv);
+ 
+ int rtl837x_serdes_set_autoneg(struct realtek_priv *priv, u8 sds_idx,
+ 			       phy_interface_t interface,

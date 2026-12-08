@@ -1,0 +1,65 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Wed, 09 Dec 2026 00:00:13 +0800
+Subject: [PATCH] rtl837x: configure the per-port frame length
+
+Program the hardware frame-length limit using the Ethernet, VLAN and
+FCS overhead and enable the port limit.
+
+Split from:
+  180-preserve-mtu-controls-and-stats-lifecycle.patch ([PATCH] rtl837x: preserve mtu controls and stats lifecycle)
+  package/kernel/rtl837x/patches/180-preserve-statistics-mtu-and-teardown.patch ([PATCH] rtl8372n: preserve statistics, MTU and teardown)
+  package/kernel/rtl837x/patches/100-migrate-local-behavior-to-upstream-regmap.patch ([PATCH] rtl837x: migrate local board and forwarding policy to regmap)
+  207-simplify-fixed-tag-and-frame-length.patch ([PATCH] rtl837x: reuse MTU definitions and the fixed tag path)
+
+Merged from:
+  180-preserve-mtu-controls-and-stats-lifecycle.patch ([PATCH] rtl837x: preserve mtu controls and stats lifecycle)
+  207-simplify-fixed-tag-and-frame-length.patch ([PATCH] rtl837x: reuse MTU definitions and the fixed tag path)
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -104,6 +104,7 @@
+ #define RTL837X_MAC_MAX_LEN_REG(_p)                     (0x1250 + (((_p) << 8)))
+ #define   RTL837X_MAC_MAX_LEN_LO_MASK                   GENMASK(13, 0)
+ #define   RTL837X_MAC_MAX_LEN_HI_MASK                   GENMASK(27, 14)
++#define   RTL837X_MAC_MAX_LEN_EN                       BIT(28)
+ #define RTL837X_MAC_MAX_LEN_MAX                         0x3FFF
+ 
+ /* Energy Efficient Ethernet control and status */
+@@ -2088,25 +2089,26 @@
+ 				      BIT(port), enable);
+ }
+ 
+-static int rtl8372n_port_change_mtu(struct dsa_switch *ds, int port,
+-				    int new_mtu)
++static int rtl8372n_port_change_mtu(struct dsa_switch *ds, int port, int mtu)
+ {
+ 	struct realtek_priv *priv = ds->priv;
+-	u32 len = new_mtu + VLAN_ETH_HLEN + ETH_FCS_LEN;
++	u32 length = mtu + ETH_HLEN + 2 * VLAN_HLEN + ETH_FCS_LEN;
+ 
+-	if (len > RTL837X_MAC_MAX_LEN_MAX)
+-		return -EINVAL;
++	if (length > RTL837X_MAC_MAX_LEN_MAX)
++		return -ERANGE;
+ 
+ 	return regmap_update_bits(priv->map, RTL837X_MAC_MAX_LEN_REG(port),
+ 				  RTL837X_MAC_MAX_LEN_LO_MASK |
+-				  RTL837X_MAC_MAX_LEN_HI_MASK,
+-				  FIELD_PREP(RTL837X_MAC_MAX_LEN_LO_MASK, len) |
+-				  FIELD_PREP(RTL837X_MAC_MAX_LEN_HI_MASK, len));
++				  RTL837X_MAC_MAX_LEN_HI_MASK |
++				  RTL837X_MAC_MAX_LEN_EN,
++				  FIELD_PREP(RTL837X_MAC_MAX_LEN_LO_MASK, length) |
++				  FIELD_PREP(RTL837X_MAC_MAX_LEN_HI_MASK, length) |
++				  RTL837X_MAC_MAX_LEN_EN);
+ }
+ 
+ static int rtl8372n_port_max_mtu(struct dsa_switch *ds, int port)
+ {
+-	return RTL837X_MAC_MAX_LEN_MAX - VLAN_ETH_HLEN - ETH_FCS_LEN;
++	return RTL837X_MAC_MAX_LEN_MAX - ETH_HLEN - 2 * VLAN_HLEN - ETH_FCS_LEN;
+ }
+ 
+ static int rtl8372n_port_pre_bridge_flags(struct dsa_switch *ds, int port,

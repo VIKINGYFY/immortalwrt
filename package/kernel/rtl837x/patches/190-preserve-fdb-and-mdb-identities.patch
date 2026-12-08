@@ -1,32 +1,25 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Wed, 02 Dec 2026 23:14:20 +0800
-Subject: [PATCH] rtl837x: preserve native fdb and mdb identities
+Date: Wed, 09 Dec 2026 00:00:13 +0800
+Subject: [PATCH] rtl837x: preserve FDB and MDB identities
 
-Keep the local VLAN-zero/default FDB and MDB identities without replacing the upstream FDB dump error handling.
+Use customer VID keys for forwarding entries and hide DSA transport
+VIDs in FDB dumps.
 
 Split from:
-  package/kernel/rtl837x/patches/170-preserve-local-fdb-and-mdb-identities.patch ([PATCH] rtl8372n: preserve local FDB and MDB identities)
+  160-select-service-tag-and-native-callbacks.patch ([PATCH] rtl837x: select service tag and native forwarding callbacks)
+  package/kernel/rtl837x/patches/160-select-local-service-tag-and-forwarding-callbacks.patch ([PATCH] rtl8372n: select the local service tag and forwarding callbacks)
   package/kernel/rtl837x/patches/100-migrate-local-behavior-to-upstream-regmap.patch ([PATCH] rtl837x: migrate local board and forwarding policy to regmap)
+  package/kernel/rtl837x/patches/170-preserve-local-fdb-and-mdb-identities.patch ([PATCH] rtl8372n: preserve local FDB and MDB identities)
+
+Merged from:
+  160-select-service-tag-and-native-callbacks.patch ([PATCH] rtl837x: select service tag and native forwarding callbacks)
+  170-preserve-native-fdb-and-mdb-identities.patch ([PATCH] rtl837x: preserve native fdb and mdb identities)
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/src/rtl8372n.c
 +++ b/src/rtl8372n.c
-@@ -1178,11 +1178,11 @@ static void rtl8372n_get_ctrl_stats(stru
-  * to the CPU and to no other port", whereas the member port mask of an L2
-  * multicast entry can.
-  */
--static int rtl8372n_set_bpdu_l2mc_cpu_trap(struct realtek_priv *priv, u32 vid,
-+int rtl8372n_set_bpdu_l2mc_cpu_trap(struct realtek_priv *priv, u32 vid,
- 					   u32 cpu_port_mask, bool add)
- {
--	struct rtl837x_lut_entry entry = {0};
- 	const u8 bpdu[] = { 0x01, 0x80, 0xC2, 0x00, 0x00, 0x00 };
-+	struct rtl837x_lut_entry entry = {0};
- 	int ret;
- 
- 	entry.type = RTL837X_LUT_TYPE_L2_MC;
-@@ -1393,56 +1393,31 @@ rtl8372n_port_fdb_static_del(struct real
+@@ -2362,56 +2362,30 @@
  
  static int
  rtl8372n_port_fdb_add(struct dsa_switch *ds, int port,
@@ -47,12 +40,12 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
 -	if (db.type == DSA_DB_BRIDGE && is_8021q_tag(priv->tag_proto)) {
 -		/*
--		 * When the DSA tag protocol is DSA_TAG_PROTO_RTL837X_8021AD, the L2 VLAN
+-		 * When the DSA tag protocol is DSA_TAG_PROTO_MXL862_8021Q, the L2 VLAN
 -		 * learned on the CPU port is the 802.1q DSA TAG rather than the port's own
 -		 * VLAN ID.
 -		 * We need add the correct fdb entry
 -		 */
--		if (vid == 0) {
+-		if (!vid) {
 -			struct dsa_port *dp;
 -
 -			dsa_switch_for_each_user_port(dp, ds) {
@@ -63,21 +56,19 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 -				if (ret)
 -					return ret;
 -			}
--		} else {
--			ret = rtl8372n_port_fdb_static_add(priv, port, addr,
--							   vid);
--			if (ret)
--				return ret;
+-			return 0;
 -		}
--	} else {
--		return rtl8372n_port_fdb_static_add(priv, port, addr, vid);
 -	}
--	return 0;
+-
+-	if (db.type == DSA_DB_PORT && is_8021q_tag(priv->tag_proto)) {
+-		if (!vid)
+-			vid = dsa_tag_8021q_standalone_vid(db.dp);
+-	}
+-
 +	if (dsa_is_cpu_port(ds, port))
 +		return 0;
 +	vid = vid ?: 1;
-+	return rtl8372n_port_fdb_static_add(priv, port, addr, vid);
-+
+ 	return rtl8372n_port_fdb_static_add(priv, port, addr, vid);
  }
  
  static int
@@ -91,12 +82,12 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	if (db.type != DSA_DB_PORT && db.type != DSA_DB_BRIDGE)
  		return -EOPNOTSUPP;
-@@ -1450,25 +1425,11 @@ rtl8372n_port_fdb_del(struct dsa_switch
+@@ -2419,27 +2393,9 @@
  	if (dsa_fdb_present_in_other_db(ds, port, addr, vid, db))
  		return 0;
  
 -	if (db.type == DSA_DB_BRIDGE && is_8021q_tag(priv->tag_proto)) {
--		if (vid == 0) {
+-		if (!vid) {
 -			struct dsa_port *dp;
 -
 -			dsa_switch_for_each_user_port(dp, ds) {
@@ -107,22 +98,31 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 -				if (ret)
 -					return ret;
 -			}
--		} else {
--			return rtl8372n_port_fdb_static_del(priv, addr, vid);
+-			return 0;
 -		}
--	} else {
--		return rtl8372n_port_fdb_static_del(priv, addr, vid);
 -	}
--	return 0;
+-
+-	if (db.type == DSA_DB_PORT && is_8021q_tag(priv->tag_proto)) {
+-		if (!vid)
+-			vid = dsa_tag_8021q_standalone_vid(db.dp);
+-	}
+-
 +	if (dsa_is_cpu_port(ds, port))
 +		return 0;
 +	vid = vid ?: 1;
-+	return rtl8372n_port_fdb_static_del(priv, addr, vid);
-+
+ 	return rtl8372n_port_fdb_static_del(priv, addr, vid);
  }
  
- static int
-@@ -1511,7 +1472,7 @@ rtl8372n_port_mdb_add(struct dsa_switch
+@@ -2463,7 +2419,7 @@
+ 		if (entry.addr < i)
+ 			break;
+ 		/* We need to hide the dsa_8021q VLANs from the user. */
+-		if (vid_is_dsa_8021q(entry.uc.key.vid_fid) && is_8021q_tag(priv->tag_proto))
++		if (vid_is_dsa_8021q(entry.uc.key.vid_fid))
+ 			entry.uc.key.vid_fid = 0;
+ 		ret = cb(entry.uc.key.mac_addr, entry.uc.key.vid_fid, entry.uc.is_static,
+ 			 data);
+@@ -2483,7 +2439,7 @@
  	struct rtl837x_lut_entry entry = {0};
  	struct realtek_priv *priv = ds->priv;
  	const u8 *addr = mdb->addr;
@@ -131,7 +131,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	int ret;
  
  	memcpy(entry.mc.key.mac_addr, addr, ETH_ALEN);
-@@ -1555,7 +1516,7 @@ rtl8372n_port_mdb_del(struct dsa_switch
+@@ -2527,7 +2483,7 @@
  	struct rtl837x_lut_entry entry = {0};
  	struct realtek_priv *priv = ds->priv;
  	const u8 *addr = mdb->addr;
