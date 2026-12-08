@@ -103,7 +103,7 @@ define Device/xiaomi_be7000
 	DEVICE_MODEL := BE7000
 	SOC := ipq9554
 	DEVICE_PACKAGES += ipq-wifi-xiaomi_be7000 \
-		luci-app-xiaomi-control luci-i18n-xiaomi-control-zh-cn
+		luci-app-xiaomi-controller luci-i18n-xiaomi-controller-zh-cn
 	SUPPORTED_DEVICES += xiaomi,be7000
 endef
 TARGET_DEVICES += xiaomi_be7000
@@ -132,7 +132,7 @@ define Device/xiaomi_be10000
 	DEVICE_MODEL := BE10000
 	SOC := ipq9570
 	DEVICE_PACKAGES += ipq-wifi-xiaomi_be10000 \
-		luci-app-xiaomi-control luci-i18n-xiaomi-control-zh-cn
+		luci-app-xiaomi-controller luci-i18n-xiaomi-controller-zh-cn
 endef
 TARGET_DEVICES += xiaomi_be10000
 

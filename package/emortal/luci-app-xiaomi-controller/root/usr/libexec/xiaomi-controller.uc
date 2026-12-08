@@ -7,7 +7,7 @@ import * as uloop from 'uloop';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 
-const STATUS = '/var/run/xiaomi-control.json';
+const STATUS = '/var/run/xiaomi-controller.json';
 // start temperature, full-speed temperature, hysteresis, minimum PWM
 const PROFILES = {
 	auto: [45, 85, 3, 51],
@@ -21,7 +21,7 @@ const WHEEL = [ [255, 0, 0], [255, 255, 0], [0, 255, 0],
 	[0, 255, 255], [0, 0, 255], [255, 0, 255], [255, 0, 0] ];
 
 let uci = cursor();
-let cfg = uci.get_all('xiaomi-control', 'settings') || {};
+let cfg = uci.get_all('xiaomi-controller', 'settings') || {};
 let profile_name = PROFILES[cfg.profile] ? cfg.profile : 'auto';
 let profile = PROFILES[profile_name];
 let mode = index(MODES, cfg.mode) >= 0 ? cfg.mode : 'breathe';
@@ -311,7 +311,7 @@ fan_timer = uloop.timer(1, () => {
 	catch (e) {
 		set_pwm(255);
 		fan.error = 'fan-control-failed';
-		warn('xiaomi-control: ' + e + '\n');
+		warn('xiaomi-controller: ' + e + '\n');
 		fan_timer.set(1000);
 	}
 });
@@ -319,7 +319,7 @@ led_timer = uloop.timer(1, () => {
 	try { update_led(); }
 	catch (e) {
 		led.error = 'led-control-failed';
-		warn('xiaomi-control: ' + e + '\n');
+		warn('xiaomi-controller: ' + e + '\n');
 		led_timer.set(1000);
 	}
 });

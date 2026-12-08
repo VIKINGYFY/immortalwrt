@@ -5,7 +5,7 @@
 import * as fs from 'fs';
 import { cursor } from 'uci';
 
-const CONFIG = '/etc/config/xiaomi-control';
+const CONFIG = '/etc/config/xiaomi-controller';
 const WIRELESS = '/etc/config/wireless';
 const STATUS = '/var/run/xiaomi-nfc.json';
 const EMPTY = chr(3, 0, 254, 0);

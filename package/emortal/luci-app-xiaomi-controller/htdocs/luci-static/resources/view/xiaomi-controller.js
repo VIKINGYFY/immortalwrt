@@ -135,16 +135,16 @@ function metric(label, value) {
 
 return view.extend({
 	load: function() {
-		return Promise.all([ uci.load('xiaomi-control'), uci.load('wireless'), callSystemBoard() ]);
+		return Promise.all([ uci.load('xiaomi-controller'), uci.load('wireless'), callSystemBoard() ]);
 	},
 
 	updateStatus: function() {
 		return Promise.all([
-			L.resolveDefault(fs.read('/var/run/xiaomi-control.json'), ''),
-			L.resolveDefault(callServiceList('xiaomi-control'), {}),
+			L.resolveDefault(fs.read('/var/run/xiaomi-controller.json'), ''),
+			L.resolveDefault(callServiceList('xiaomi-controller'), {}),
 			L.resolveDefault(fs.read('/var/run/xiaomi-nfc.json'), '')
 		]).then(L.bind(function(result) {
-			const instances = result[1]['xiaomi-control']?.instances || {};
+			const instances = result[1]['xiaomi-controller']?.instances || {};
 			const running = Object.keys(instances).some(function(key) { return instances[key].running; });
 			let status = {};
 			try {
@@ -176,7 +176,7 @@ return view.extend({
 	},
 
 	render: function(data) {
-		const m = new form.Map('xiaomi-control', _('Xiaomi Control'),
+		const m = new form.Map('xiaomi-controller', _('Xiaomi Control'),
 			_('Fan, RGB lighting and NFC control for supported Xiaomi routers.'));
 		const s = m.section(form.NamedSection, 'settings', 'control');
 		s.addremove = false;
