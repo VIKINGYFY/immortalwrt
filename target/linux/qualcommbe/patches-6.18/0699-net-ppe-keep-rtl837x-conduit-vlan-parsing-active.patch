@@ -1,0 +1,132 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Wed, 09 Dec 2026 23:30:37 +0800
+Subject: [PATCH] net: ppe: keep RTL837x conduit VLAN parsing active
+
+RTL837x CPU frames carry a DSA S-tag. With the ingress port in the
+default edge role, the PPE does not find the IP header in these
+frames and sends host traffic to the first EDMA receive queue.
+Enabling only the ingress role can strip the S-tag on CPU egress.
+
+Hold an ingress core-role reference for each active RTL837x conduit
+and a shared CPU egress reference for tag preservation. Follow DSA
+upper links and reuse existing VLAN flow references. The CPU port
+and tagger are known through the DSA user when its upper link becomes
+visible, before DSA starts receiving through the conduit.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -416,6 +416,7 @@
+  * @vlan_ports: Shared port-L3 selection and untagged fallback ownership.
+  * @core_ingress_refs: Users requiring core-role ingress parsing per port.
+  * @core_egress_refs: Users requiring core-role egress formatting per port.
++ * @rtl837x_conduits: PPE ports holding QinQ roles for RTL837x host traffic.
+  * @ppp_nb: PPP channel lifecycle notifier.
+  * @account_nb: Release statistics references when uppers unregister.
+  * @block_cb_list: Flow block callbacks bound to the PPE ports.
+@@ -464,6 +465,7 @@
+ 	struct ppe_ft_vlan_port vlan_ports[PPE_L3_PORT_FALLBACKS];
+ 	unsigned int core_ingress_refs[PPE_PORT_PARSING_REG_ENTRIES];
+ 	unsigned int core_egress_refs[PPE_PORT_EG_VLAN_TBL_ENTRIES];
++	unsigned long rtl837x_conduits;
+ 	struct ppe_ft_tunnel tunnels[PPE_FT_TUNNELS];
+ 	struct ppe_ft_tunnel_underlay tunnel_underlays[PPE_FT_TUNNEL_UNDERLAYS];
+ 	struct ppe_ft_tunnel_pppoe_port tunnel_pppoe_ports[PPE_PORT_ID_COUNT];
+@@ -5060,6 +5062,71 @@
+ 	return NOTIFY_DONE;
+ }
+ 
++static bool ppe_ft_has_rtl837x_users(struct net_device *dev)
++{
++	struct net_device *upper;
++	struct list_head *iter;
++
++	/* DSA links its user ports before setting the conduit's dsa_ptr.
++	 * The attached users already carry the selected tagging protocol.
++	 */
++	guard(rcu)();
++	netdev_for_each_upper_dev_rcu(dev, upper, iter) {
++		struct dsa_port *dp = dsa_port_from_netdev(upper);
++
++		if (!IS_ERR(dp) && dp->cpu_dp && dp->cpu_dp->tag_ops &&
++		    dp->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_RTL837X_8021AD)
++			return true;
++	}
++
++	return false;
++}
++
++static void ppe_ft_sync_rtl837x_conduit(struct ppe_flowtable *ft,
++					struct net_device *dev, bool registered)
++{
++	struct edma_port_priv *priv;
++	int port, ret;
++	bool active;
++
++	if (!dev || !edma_port_dev_check(dev))
++		return;
++
++	priv = netdev_priv(dev);
++	if (priv->ppe_port->ppe_dev != ft->ppe_dev)
++		return;
++
++	port = priv->ppe_port->port_id;
++	active = registered && ppe_ft_has_rtl837x_users(dev);
++
++	guard(mutex)(&ft->lock);
++	if (active == test_bit(port, &ft->rtl837x_conduits))
++		return;
++
++	if (!active) {
++		if (ppe_ft_core_port_put(ft, port, true))
++			return;
++		clear_bit(port, &ft->rtl837x_conduits);
++		ppe_ft_core_port_put(ft, 0, false);
++		return;
++	}
++
++	/* Parse the conduit S-tag for RSS, and keep it on CPU delivery so
++	 * DSA can still identify the ingress switch and port.
++	 */
++	ret = ppe_ft_core_port_get(ft, 0, false);
++	if (!ret) {
++		ret = ppe_ft_core_port_get(ft, port, true);
++		if (!ret) {
++			set_bit(port, &ft->rtl837x_conduits);
++			return;
++		}
++		ppe_ft_core_port_put(ft, 0, false);
++	}
++	netdev_warn(dev, "failed to configure RTL837x conduit VLAN roles: %d\n",
++		    ret);
++}
++
+ static int ppe_ft_account_event(struct notifier_block *nb,
+ 				unsigned long event, void *ptr)
+ {
+@@ -5069,6 +5136,24 @@
+ 	struct rhashtable_iter iter;
+ 	struct ppe_ft_flow *flow;
+ 
++	/* Conduit users own the parser independently of offloaded flows.
++	 * REGISTER also covers a conduit already present during replay.
++	 */
++	if (event == NETDEV_REGISTER || event == NETDEV_CHANGEUPPER ||
++	    event == NETDEV_UNREGISTER)
++		ppe_ft_sync_rtl837x_conduit(ft, dev, event != NETDEV_UNREGISTER);
++
++	/* A failed upper-link notification can roll back the link before
++	 * DSA unregisters the user, without a separate unlink event.
++	 */
++	if (event == NETDEV_UNREGISTER && dsa_user_dev_check(dev)) {
++		struct dsa_port *dp = dsa_port_from_netdev(dev);
++
++		if (!IS_ERR(dp) && dp->cpu_dp)
++			ppe_ft_sync_rtl837x_conduit(ft, dsa_port_to_conduit(dp),
++						    true);
++	}
++
+ 	switch (event) {
+ 	case NETDEV_UNREGISTER:
+ 	case NETDEV_DOWN:
