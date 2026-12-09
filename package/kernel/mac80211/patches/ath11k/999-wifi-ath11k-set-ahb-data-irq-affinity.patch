@@ -1,9 +1,10 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Mon, 30 Nov 2026 09:42:49 +0800
-Subject: [PATCH] wifi: ath11k: set AX AHB data IRQ affinity in the driver
+Date: Wed, 09 Dec 2026 20:40:57 +0800
+Subject: [PATCH] wifi: ath11k: assign AHB data IRQ affinity from the ring layout
 
-Apply the AX REO, WBM and PPDU affinity defaults to the IRQs selected
-by the AHB driver. Use the same setup with host and NSS ring masks.
+Apply REO, WBM and PPDU placements to the IRQs selected by the AHB
+driver, including IPQ9574 which uses the same ring layout. The host
+and NSS ring masks select only the vectors each path registers.
 Clear the hints during removal and partial setup unwind.
 
 Merged from:
@@ -36,18 +37,13 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	netif_napi_del(&irq_grp->napi);
  	free_netdev(irq_grp->napi_ndev);
-@@ -547,6 +552,35 @@
+@@ -547,6 +552,30 @@
  	return IRQ_HANDLED;
  }
  
-+static void ath11k_ahb_set_irq_affinity(struct ath11k_base *ab, int irq,
-+				       int index)
++static void ath11k_ahb_set_irq_affinity(int irq, int index)
 +{
 +	unsigned int cpu;
-+
-+	/* IPQ9574 uses this driver on the BE target, with its own policy. */
-+	if (ab->hw_rev == ATH11K_HW_IPQ9574_HW10)
-+		return;
 +
 +	switch (index) {
 +	case reo2host_destination_ring4 ... reo2host_destination_ring1:
@@ -72,11 +68,11 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static int ath11k_ahb_config_ext_irq(struct ath11k_base *ab)
  {
  	struct ath11k_hw_params *hw = &ab->hw_params;
-@@ -633,6 +667,7 @@
+@@ -633,6 +662,7 @@
  				goto err_request_irq;
  			}
  			ab->irq_num[irq_idx] = irq;
-+			ath11k_ahb_set_irq_affinity(ab, irq, irq_idx);
++			ath11k_ahb_set_irq_affinity(irq, irq_idx);
  		}
  
  		irq_grp->num_irq = num_irq;
