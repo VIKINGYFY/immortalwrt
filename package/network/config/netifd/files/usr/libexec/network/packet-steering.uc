@@ -84,11 +84,12 @@ function set_netdev_cpu(dev, cpu, rx_queue) {
 			writefile(queue, `${val}`);
 	}
 	queues = glob(`/sys/class/net/${dev}/queues/${rx_queue}/rps_flow_cnt`);
+	let flows = disable ? 0 : local_flows;
 	for (let queue in queues) {
 		if (debug || do_nothing)
-			warn(`echo ${local_flows} > ${queue}\n`);
+			warn(`echo ${flows} > ${queue}\n`);
 		if (!do_nothing)
-			writefile(queue, `${local_flows}`);
+			writefile(queue, `${flows}`);
 	}
 }
 
@@ -234,10 +235,10 @@ function assign_dev_queues_cpu(dev) {
 		if (!rxq)
 			continue;
 
-		if (num >= length(cpus))
-			cpu = cpus[(i + 1) % length(cpus)].id;
-		else if (all_cpus)
+		if (all_cpus)
 			cpu = -1;
+		else if (num >= length(cpus))
+			cpu = cpus[(i + 1) % length(cpus)].id;
 		else
 			cpu = get_next_cpu(napi_weight, cpu);
 		for (let netdev in dev.netdev)
@@ -287,6 +288,11 @@ function dev_irqs(path)
 
 	let node = realpath(`${path}/of_node`);
 	let spec = node ? readfile(`${node}/interrupts`) : null;
+	// PPE keeps its receive and completion interrupts on the DMA child.
+	if (node && !spec) {
+		node = `${node}/ethernet-dma`;
+		spec = readfile(`${node}/interrupts`);
+	}
 	if (!spec || length(spec) % 12)
 		return [];
 
@@ -316,16 +322,25 @@ function dev_irqs(path)
 // completions do not say where received packets are handled
 function dev_irq_cpus(path)
 {
-	let pinned = {};
+	let pinned = {}, data_pinned = {};
+	let has_data_irqs = false;
 	for (let irq in dev_irqs(path)) {
 		let name = readfile(`/sys/kernel/irq/${irq}/actions`) ?? "";
 		if (match(name, /tx/i) && !match(name, /rx/i))
 			continue;
 
+		// Prefer data path vectors over control or error interrupts.
+		let data_irq = match(name, /rxdesc|reo2host-destination-ring|DP_EXT_IRQ/i);
+		has_data_irqs ||= !!data_irq;
 		let cpu = trim(readfile(`/proc/irq/${irq}/effective_affinity_list`));
-		if (match(cpu, /^\d+$/))
+		if (match(cpu, /^\d+$/)) {
 			pinned[cpu] = true;
+			if (data_irq)
+				data_pinned[cpu] = true;
+		}
 	}
+	if (has_data_irqs)
+		pinned = data_pinned;
 	return map(filter(cpus, (cpu) => pinned[`${cpu.id}`]), (cpu) => cpu.id);
 }
 
@@ -357,19 +372,39 @@ function assign_dev_cpu(dev) {
 	}
 
 	if (length(dev.tasks) > 0) {
-		let cpu = dev.napi_cpu = get_next_cpu(napi_weight);
-		for (let task in dev.tasks)
+		dev.napi_cpus = [];
+		for (let task in dev.tasks) {
+			let cpu = get_next_cpu(napi_weight);
 			set_task_cpu(task, cpu);
+			if (index(dev.napi_cpus, cpu) < 0)
+				push(dev.napi_cpus, cpu);
+		}
+
+		// Several independent NAPI threads can share a single netdev.
+		// Avoid funneling their receive work back onto one of those CPUs.
+		if (!all_cpus && length(dev.tasks) > 1) {
+			rps_cpus = map(filter(cpus, (cpu) =>
+				index(dev.napi_cpus, cpu.id) < 0), (cpu) => cpu.id);
+			if (!length(rps_cpus))
+				rps_cpus = map(cpus, (cpu) => cpu.id);
+			for (let cpu in rps_cpus)
+				cpu_add_weight(cpu, rx_weight / length(rps_cpus));
+		}
 	}
 
 	if (length(dev.netdev) > 0) {
 		let cpu;
 		if (all_cpus)
 			cpu = -1;
-		else if (rps_cpus)
+		else if (rps_cpus != null)
 			cpu = rps_cpus;
+		else if (hw_spread && dev.rss)
+			// Wireless RSS assigns whole flows to a ring. Let the
+			// network stack spread over all CPUs even if the driver
+			// receives every flow of one station on a single ring.
+			cpu = -1;
 		else if (!hw_spread)
-			cpu = get_next_cpu(rx_weight, dev.napi_cpu);
+			cpu = get_next_cpu(rx_weight, dev.napi_cpus?.[0]);
 		for (let netdev in dev.netdev)
 			set_netdev_cpu(netdev, cpu);
 	}
@@ -385,9 +420,8 @@ for (let devname in phys_devs) {
 // Add bias to avoid assigning other tasks to CPUs with ethernet NAPI
 for (let devname in phys_devs) {
 	let dev = phys_devs[devname];
-	if (!length(dev.tasks) || dev.napi_cpu == null)
-		continue;
-	cpu_add_weight(dev.napi_cpu, eth_bias);
+	for (let cpu in dev.napi_cpus ?? [])
+		cpu_add_weight(cpu, eth_bias);
 }
 
 // Assign WLAN devices

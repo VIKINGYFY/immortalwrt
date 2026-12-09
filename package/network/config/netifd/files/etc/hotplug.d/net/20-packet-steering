@@ -1,0 +1,16 @@
+#!/bin/sh
+
+# A radio can create or replace WLAN interfaces without a netifd
+# interface event. Coalesce the additions before applying steering.
+[ "$ACTION" = add ] && [ "$DEVTYPE" = wlan ] || exit 0
+[ -x /etc/init.d/packet_steering ] || exit 0
+/etc/init.d/packet_steering enabled || exit 0
+
+pending=/var/run/packet-steering.pending
+mkdir "$pending" 2>/dev/null || exit 0
+
+(
+	sleep 3
+	rmdir "$pending"
+	/etc/init.d/packet_steering reload
+) &
