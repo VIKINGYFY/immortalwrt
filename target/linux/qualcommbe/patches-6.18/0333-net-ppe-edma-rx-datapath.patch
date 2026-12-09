@@ -1,11 +1,15 @@
 From: Suruchi Agarwal <quic_suruchia@quicinc.com>
-Date: Sun, 29 Nov 2026 23:39:30 +0800
-Subject: [PATCH] net: ppe: implement EDMA RX rings and delivery
+Date: Wed, 09 Dec 2026 20:39:37 +0800
+Subject: [PATCH] net: ppe: configure EDMA RX rings and record receive queues
 
 Provide RX ring setup, receive delivery and steering configuration in the post-update form. Keep transmit mappings and completion handling in the TX unit.
 
 Program the validated receive mitigation timer when configuring RX
 rings.
+
+Use the same unicast queue assignment for EDMA receive and PPE
+backpressure, clear the association on reset, and record the descriptor
+ring index on physical-port packets delivered to the Linux stack.
 
 Split from:
   0644-02-net-ethernet-qualcomm-ppe-use-configured-mitigation-timers.patch - net: ethernet: qualcomm: ppe: use configured mitigation timers
@@ -43,7 +47,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- /dev/null
 +++ b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c
-@@ -0,0 +1,1022 @@
+@@ -0,0 +1,1023 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Copyright (c) 2025 Qualcomm Innovation Center, Inc. All rights reserved.
 + */
@@ -78,8 +82,6 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +/* EDMA Queue ID to Ring ID Table. */
 +#define EDMA_QID2RID_TABLE_MEM(q)	(0xb9000 + (0x4 * (q)))
 +
-+int rx_queues[] = {0, 8, 16, 24};
-+
 +static u32 edma_rx_ring_queue_map[][EDMA_MAX_CORE] = {{ 0, 8, 16, 24 },
 +						{ 1, 9, 17, 25 },
 +						{ 2, 10, 18, 26 },
@@ -103,7 +105,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +		rxdesc_ring = &edma_ctx->rx_rings[i];
 +
 +		ret = ppe_edma_ring_to_queues_config(edma_ctx->ppe_dev, rxdesc_ring->ring_id,
-+						     ARRAY_SIZE(rx_queues), rx_queues);
++						     0, NULL);
 +		if (ret) {
 +			pr_err("Error in unmapping rxdesc ring %d to PPE queue mapping to disable its backpressure configuration\n",
 +			       i);
@@ -168,22 +170,25 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +{
 +	struct edma_hw_info *hw_info = edma_ctx->hw_info;
 +	struct edma_ring_info *rx = hw_info->rx;
-+	u32 i;
++	int queues[EDMA_MAX_PRI_PER_CORE];
++	u32 i, pri;
 +	int ret;
 +
-+	/* Rxdesc ring to PPE queue mapping */
++	/* Apply backpressure to the unicast queues feeding each ring. */
 +	for (i = 0; i < rx->num_rings; i++) {
 +		struct edma_rxdesc_ring *rxdesc_ring;
 +
 +		rxdesc_ring = &edma_ctx->rx_rings[i];
++		for (pri = 0; pri < ARRAY_SIZE(queues); pri++)
++			queues[pri] = edma_rx_ring_queue_map[pri][i];
 +
 +		ret = ppe_edma_ring_to_queues_config(edma_ctx->ppe_dev,
 +						     rxdesc_ring->ring_id,
-+						ARRAY_SIZE(rx_queues), rx_queues);
++						     ARRAY_SIZE(queues), queues);
 +		if (ret) {
 +			pr_err("Error in configuring Rx ring to PPE queue mapping, ret: %d, id: %d\n",
 +			       ret, rxdesc_ring->ring_id);
-+			if (!edma_cfg_rx_desc_rings_reset_queue_mapping())
++			if (edma_cfg_rx_desc_rings_reset_queue_mapping())
 +				pr_err("Error in resetting Rx desc ring configurations\n");
 +
 +			return ret;
@@ -1145,7 +1150,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +#endif
 --- /dev/null
 +++ b/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
-@@ -0,0 +1,622 @@
+@@ -0,0 +1,624 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Copyright (c) 2025 Qualcomm Innovation Center, Inc. All rights reserved.
 + */
@@ -1363,6 +1368,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	pr_debug("edma_context:%pK skb:%pK Jumbo pkt_length:%u\n",
 +		 edma_ctx, skb_head, skb_head->len);
 +
++	skb_record_rx_queue(skb_head, rxdesc_ring - edma_ctx->rx_rings);
 +	skb_head->protocol = eth_type_trans(skb_head, dev);
 +
 +	/* Send packet up the stack. */
@@ -1514,6 +1520,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	netdev_dbg(skb->dev, "edma_context:%pK, skb:%pK pkt_length:%u\n",
 +		   edma_ctx, skb, skb->len);
 +
++	skb_record_rx_queue(skb, rxdesc_ring - edma_ctx->rx_rings);
 +	skb->protocol = eth_type_trans(skb, skb->dev);
 +	if (skb->dev->features & NETIF_F_GRO)
 +		napi_gro_receive(&rxdesc_ring->napi, skb);

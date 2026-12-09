@@ -1,5 +1,5 @@
 From: Kenneth Kasilag <kenneth@kasilag.me>
-Date: Wed, 11 Nov 2026 16:11:45 +0800
+Date: Wed, 09 Dec 2026 20:41:25 +0800
 Subject: [PATCH] net: ethernet: qualcomm: offload and deliver virtual port flows
 
 Offload the wired-to-wireless direction of a routed or NAT'd flow whose
@@ -67,7 +67,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  static int edma_rx_alloc_buffer_list(struct edma_rxfill_ring *rxfill_ring, int alloc_count)
  {
-@@ -215,6 +222,16 @@ static void edma_rx_process_last_segment
+@@ -215,6 +222,16 @@
  	pr_debug("edma_context:%pK skb:%pK Jumbo pkt_length:%u\n",
  		 edma_ctx, skb_head, skb_head->len);
  
@@ -81,10 +81,10 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +		return;
 +	}
 +
+ 	skb_record_rx_queue(skb_head, rxdesc_ring - edma_ctx->rx_rings);
  	skb_head->protocol = eth_type_trans(skb_head, dev);
  
- 	/* Send packet up the stack. */
-@@ -314,6 +331,65 @@ static void edma_rx_handle_nr_frags(stru
+@@ -315,6 +332,65 @@
  	edma_rx_process_last_segment(rxdesc_ring, rxdesc_pri);
  }
  
@@ -150,7 +150,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static bool edma_rx_handle_linear_packets(struct edma_rxdesc_ring *rxdesc_ring,
  					  struct edma_rxdesc_pri *rxdesc_pri,
  					  struct sk_buff *skb)
-@@ -366,6 +442,12 @@ send_to_stack:
+@@ -367,6 +443,12 @@
  	netdev_dbg(skb->dev, "edma_context:%pK, skb:%pK pkt_length:%u\n",
  		   edma_ctx, skb, skb->len);
  
@@ -160,9 +160,9 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	if (edma_rx_deliver_vp(rxdesc_pri, skb))
 +		return true;
 +
+ 	skb_record_rx_queue(skb, rxdesc_ring - edma_ctx->rx_rings);
  	skb->protocol = eth_type_trans(skb, skb->dev);
  	if (skb->dev->features & NETIF_F_GRO)
- 		napi_gro_receive(&rxdesc_ring->napi, skb);
 --- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
 +++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
 @@ -42,6 +42,7 @@
