@@ -1,10 +1,13 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Wed, 09 Dec 2026 00:00:13 +0800
+Date: Wed, 09 Dec 2026 17:45:37 +0800
 Subject: [PATCH] rtl837x: initialize PHY banks and shared SerDes
 
-Use per-model PHY masks and port capabilities. Bring integrated PHYs
-out of reset and configure the RTL8224 and its 10G-QXGMII lane before
-MDIO discovery. Tie DSA port enable and disable to the PHY state.
+Apply the model-specific PHY masks and port capabilities. Configure
+the RTL8224 and the shared 10G-QXGMII lane before MDIO discovery.
+Wait for the receive PCS after releasing both PHY banks. If the
+lane fails to lock, run the vendor RX reset sequence once.
+
+Tie DSA port enable and disable to the PHY state.
 
 Split from:
   180-preserve-mtu-controls-and-stats-lifecycle.patch ([PATCH] rtl837x: preserve mtu controls and stats lifecycle)
@@ -22,6 +25,7 @@ Merged from:
   210-add-rtl8373n-and-rtl8224-dsa-topology.patch ([PATCH] net: dsa: rtl837x: add RTL8373N and RTL8224 topology)
   211-allow-rtl8373n-serdes-cpu-port.patch (net: dsa: rtl837x: allow RTL8373N external CPU topology)
   212-enable-rtl8372n-internal-phys.patch (net: dsa: rtl837x: enable RTL8372N integrated PHYs before discovery)
+  240-recover-rtl8373n-qxgmii-rx-at-setup.patch (realtek: recover RTL8373N RX after RTL8224 PHY release)
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
@@ -137,11 +141,13 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	ret = rtl837x_serdes_on(priv, sds_idx);
  	if (ret)
-@@ -993,18 +978,32 @@
+@@ -993,18 +978,34 @@
  	msleep(50);
  
  	switch (interface) {
 +	case PHY_INTERFACE_MODE_10G_QXGMII:
++		/* Check RX lock after releasing the RTL8224 PHY bank. */
++		return 0;
  	case PHY_INTERFACE_MODE_USXGMII:
  	case PHY_INTERFACE_MODE_10GBASER:
  		dev_dbg(priv->dev, "[%s]Reset Serdes RX R\n", __func__);
@@ -175,7 +181,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  static void rtl8372n_sds_pcs_link_up(struct phylink_pcs *pcs, unsigned int neg_mode,
-@@ -1041,7 +1040,10 @@
+@@ -1041,7 +1042,10 @@
  static void rtl8372n_phylink_get_caps(struct dsa_switch *ds, int port,
  				      struct phylink_config *config)
  {
@@ -187,7 +193,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		/* TODO: check whether 100BASEX and USXGMII are really wired
  		 * up on the SerDes ports
  		 */
-@@ -1062,7 +1064,10 @@
+@@ -1062,7 +1066,10 @@
  					   MAC_100 | MAC_10 |
  					   MAC_SYM_PAUSE | MAC_ASYM_PAUSE;
  	} else {
@@ -199,7 +205,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		config->mac_capabilities = MAC_2500FD | MAC_1000 | MAC_100 | MAC_10 |
  				    MAC_SYM_PAUSE | MAC_ASYM_PAUSE;
  	}
-@@ -1092,7 +1097,7 @@
+@@ -1092,7 +1099,7 @@
  
  	priv = dp->ds->priv;
  
@@ -208,7 +214,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		return;
  	dev_dbg(priv->dev,
  		"[%s]: port:%d interface:%s speed:%s duplex:%s advertising:%*pb pause:0x%x\n",
-@@ -1112,7 +1117,7 @@
+@@ -1112,7 +1119,7 @@
  
  	priv = dp->ds->priv;
  
@@ -217,7 +223,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		return;
  
  	dev_dbg(priv->dev, "[%s]: port:%d interface:%s\n", __func__,
-@@ -1129,7 +1134,7 @@
+@@ -1129,7 +1136,7 @@
  
  	priv = dp->ds->priv;
  
@@ -226,7 +232,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		return;
  	dev_dbg(priv->dev,
  		"[%s]: port:%d mode:%s speed:%s duplex:%s tx_pause:%d rx_pause:%d\n", __func__,
-@@ -2648,8 +2653,9 @@
+@@ -2648,8 +2655,9 @@
  			phy_mdio_dn = NULL;
  		}
  
@@ -238,7 +244,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		    (!phy_dn || !phy_mdio_dn ||
  		     phy_mdio_dn != mdio_dn ||
  		     phy_addr != dp->index)) {
-@@ -2658,7 +2664,7 @@
+@@ -2658,7 +2666,7 @@
  			if (phy_mdio_dn)
  				of_node_put(phy_mdio_dn);
  			dev_err(priv->dev,
@@ -247,7 +253,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  				dp->index, phy_addr);
  			ret = -ENODEV;
  			goto out;
-@@ -2764,15 +2770,10 @@
+@@ -2764,15 +2772,10 @@
  static int rtl8372n_setup_mdio(struct realtek_priv *priv)
  {
  	struct device_node *mdio_dn;
@@ -263,7 +269,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	mdio_dn = of_get_child_by_name(priv->dev->of_node, "mdio");
  
  	if (!mdio_dn || !of_device_is_available(mdio_dn)) {
-@@ -2787,9 +2788,6 @@
+@@ -2787,9 +2790,6 @@
  		goto out;
  	}
  
@@ -273,7 +279,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	bus->priv = priv;
  	bus->name = KBUILD_MODNAME "-mdio";
  	snprintf(bus->id, MII_BUS_ID_SIZE, KBUILD_MODNAME "-%d", idx++);
-@@ -2927,6 +2925,9 @@
+@@ -2927,6 +2927,9 @@
  	if (chip_info->port_feature[port] == RTL837X_PORT_FEATURE_NONEXIST)
  		return 0;
  
@@ -283,7 +289,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (of_get_phy_mode(dn, &mode)) {
  		dev_warn(priv->dev,
  			 "Failed to get port(%d) phy-mode, Use PHY_INTERFACE_MODE_INTERNAL by default",
-@@ -2938,50 +2939,33 @@
+@@ -2938,50 +2941,33 @@
  	if (mode != PHY_INTERFACE_MODE_INTERNAL) {
  		if (chip_info->port_feature[port] & RTL837X_PORT_FEATURE_SERDES)
  			port_type = RTL837X_SMI_MAC_TYPE_SERDES;
@@ -350,7 +356,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	ret = regmap_clear_bits(priv->map, RTL837X_MAC_FORCE_MODE_REG(port),
  				RTL837X_MAC_FORCE_MODE_FORCE_LINK_MASK);
  	if (ret)
-@@ -3025,6 +3009,34 @@
+@@ -3025,6 +3011,34 @@
  	return 0;
  }
  
@@ -385,16 +391,17 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static void rtl8372n_stats_update(struct realtek_priv *priv, int port)
  {
  	static const int idx[] = {
-@@ -3143,22 +3155,54 @@
+@@ -3143,22 +3157,66 @@
  }
  
  // TODO: init chip based on rtl837x_chip_info
 +static int rtl8373n_setup_phys(struct realtek_priv *priv, u16 phy_mask)
 +{
 +	__ETHTOOL_DECLARE_LINK_MODE_MASK(advertising) = {};
++	bool has_rtl8224 = phy_mask & GENMASK(3, 0);
 +	int ret;
 +
-+	if (phy_mask & GENMASK(3, 0)) {
++	if (has_rtl8224) {
 +		ret = rtl837x_rtl8224_init(priv);
 +		if (ret)
 +			return dev_err_probe(priv->dev, ret, "failed to initialize RTL8224\n");
@@ -407,7 +414,18 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	}
 +
 +	/* Release both PHY banks before Clause 45 discovery. */
-+	return rtl837x_phys_write_c45(priv, phy_mask, MDIO_MMD_VEND2, 0xa610, 0x2058);
++	ret = rtl837x_phys_write_c45(priv, phy_mask, MDIO_MMD_VEND2, 0xa610, 0x2058);
++	if (ret || !has_rtl8224)
++		return ret;
++
++	/* Copper link can be up before the shared lane has RX lock. */
++	ret = rtl837x_serdes_ensure_10g_rx(priv, 0);
++	if (ret == -ENOLINK) {
++		dev_warn(priv->dev, "RTL8224 10G-QXGMII RX did not lock\n");
++		return 0;
++	}
++
++	return ret;
 +}
 +
  static int rtl8372n_setup(struct dsa_switch *ds)
@@ -443,7 +461,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		if (dsa_port_is_cpu(dp)) {
  			cpu_dp_cnt++;
  			// TODO: multi CPU port support
-@@ -3223,6 +3267,30 @@
+@@ -3223,6 +3281,30 @@
  			return ret;
  	}
  
@@ -474,7 +492,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	ret = rtl8372n_setup_mdio(priv);
  	if (ret) {
  		dev_err(priv->dev, "rtl8372n_setup_mdio Fail, error:%d\n", ret);
-@@ -3334,6 +3402,8 @@
+@@ -3334,6 +3416,8 @@
  	.get_eth_phy_stats = rtl8372n_get_phy_stats,
  	.get_eth_mac_stats = rtl8372n_get_mac_stats,
  	.get_eth_ctrl_stats = rtl8372n_get_ctrl_stats,
@@ -673,3 +691,134 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +
 +	return 0;
 +}
+--- a/src/rtl837x_serdes.c
++++ b/src/rtl837x_serdes.c
+@@ -3,6 +3,8 @@
+  * Copyright (C) 2025 StarField Xu <air_jinkela@163.com>
+  */
+ 
++#include <linux/iopoll.h>
++
+ #include "rtl837x.h"
+ #include "rtl837x_serdes.h"
+ 
+@@ -483,6 +485,68 @@
+ 	return 0;
+ }
+ 
++static int rtl837x_serdes_pulse_10g_rx(struct realtek_priv *priv, u8 sds_idx)
++{
++	static const u8 sequence[] = {
++		ANA_MISC_FRC_RX_EN_CFG_FORCE_ON,
++		ANA_MISC_FRC_RX_EN_CFG_FORCE_OFF,
++		ANA_MISC_FRC_RX_EN_CFG_FORCE_ON,
++		ANA_MISC_FRC_RX_EN_CFG_AUTO,
++	};
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(sequence); i++) {
++		ret = rtl837x_sds_reg_bits_write(priv, sds_idx, PAGE_ANA_MISC,
++						 ANA_MISC_FRC, ANA_MISC_FRC_RX_EN_CFG_MASK,
++						 sequence[i]);
++		if (ret) {
++			rtl837x_sds_reg_bits_write(priv, sds_idx, PAGE_ANA_MISC,
++						  ANA_MISC_FRC, ANA_MISC_FRC_RX_EN_CFG_MASK,
++						  ANA_MISC_FRC_RX_EN_CFG_AUTO);
++			return ret;
++		}
++		msleep(20);
++	}
++
++	return 0;
++}
++
++static int rtl837x_serdes_wait_10g_rx(struct realtek_priv *priv, u8 sds_idx)
++{
++	const u16 link = TGR_STD_1_10GR_STS_SYNC_OK_MASK |
++			 TGR_STD_1_10GR_STS_LINK_OK_MASK;
++	const u16 mask = link | TGR_STD_1_10GR_STS_HI_BER_MASK;
++	u16 status;
++	int ret, poll_ret;
++
++	poll_ret = read_poll_timeout(rtl837x_sds_reg_read, ret,
++				     ret || (status & mask) == link,
++				     20000, 500000, false, priv, sds_idx,
++				     PAGE_TGR_STD_1, TGR_STD_1_10GR_STS, &status);
++	if (ret)
++		return ret;
++
++	return poll_ret ? -ENOLINK : 0;
++}
++
++int rtl837x_serdes_ensure_10g_rx(struct realtek_priv *priv, u8 sds_idx)
++{
++	int ret;
++
++	ret = rtl837x_serdes_wait_10g_rx(priv, sds_idx);
++	if (ret != -ENOLINK)
++		return ret;
++
++	ret = rtl837x_serdes_pulse_10g_rx(priv, sds_idx);
++	if (ret)
++		return ret;
++
++	ret = rtl837x_serdes_wait_10g_rx(priv, sds_idx);
++	if (!ret)
++		dev_info(priv->dev, "10G SerDes %u RX recovered after reset\n", sds_idx);
++	return ret;
++}
++
+ int rtl837x_serdes_reset_10G(struct realtek_priv *priv, u8 sds_idx)
+ {
+ 	/* nsq: noise squelch, hi_ber: high bit error rate */
+@@ -548,39 +612,7 @@
+ 	return 0;
+ 
+ do_reset:
+-	ret = rtl837x_sds_reg_bits_write(priv, sds_idx, PAGE_ANA_MISC,
+-					 ANA_MISC_FRC,
+-					 ANA_MISC_FRC_RX_EN_VAL_MASK |
+-					 ANA_MISC_FRC_RX_EN_ON_MASK, 0x3);
+-	if (ret)
+-		return ret;
+-	msleep(20);
+-
+-	ret = rtl837x_sds_reg_bits_write(priv, sds_idx, PAGE_ANA_MISC,
+-					 ANA_MISC_FRC,
+-					 ANA_MISC_FRC_RX_EN_VAL_MASK |
+-					 ANA_MISC_FRC_RX_EN_ON_MASK, 0x1);
+-	if (ret)
+-		return ret;
+-	msleep(20);
+-
+-	ret = rtl837x_sds_reg_bits_write(priv, sds_idx, PAGE_ANA_MISC,
+-					 ANA_MISC_FRC,
+-					 ANA_MISC_FRC_RX_EN_VAL_MASK |
+-					 ANA_MISC_FRC_RX_EN_ON_MASK, 0x3);
+-	if (ret)
+-		return ret;
+-	msleep(20);
+-
+-	ret = rtl837x_sds_reg_bits_write(priv, sds_idx, PAGE_ANA_MISC,
+-					 ANA_MISC_FRC,
+-					 ANA_MISC_FRC_RX_EN_VAL_MASK |
+-					 ANA_MISC_FRC_RX_EN_ON_MASK, 0x0);
+-	if (ret)
+-		return ret;
+-	msleep(20);
+-
+-	return 0;
++	return rtl837x_serdes_pulse_10g_rx(priv, sds_idx);
+ }
+ 
+ int rtl837x_serdes_wdig_soft_reset(struct realtek_priv *priv, u8 sds_idx, bool reset)
+--- a/src/rtl837x_serdes.h
++++ b/src/rtl837x_serdes.h
+@@ -13,6 +13,7 @@
+ 
+ int rtl837x_serdes_reset_XSG(struct realtek_priv *priv, u8 sds_idx);
+ int rtl837x_serdes_reset_10G(struct realtek_priv *priv, u8 sds_idx);
++int rtl837x_serdes_ensure_10g_rx(struct realtek_priv *priv, u8 sds_idx);
+ int rtl837x_serdes_wdig_soft_reset(struct realtek_priv *priv, u8 sds_idx, bool reset);
+ 
+ int rtl837x_serdes_set_serdes_mode(struct realtek_priv *priv, u8 sds_idx,
