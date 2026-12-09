@@ -1,0 +1,76 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Wed, 09 Dec 2026 17:45:02 +0800
+Subject: [PATCH] net: dsa: sync bridge FDB entries across independent switch trees
+
+A DSA bridge port may share its bridge with other independent DSA
+trees. Dispatch its FDB events to the originating port and to foreign
+bridge ports whose driver requests CPU assisted learning. Reuse each
+port's existing host FDB work for additions, deletes and moves.
+Keep local and replayed notifications scoped to their existing target.
+
+Merged from:
+  0699-net-dsa-sync-bridge-fdb-across-switch-trees.patch (net: dsa: sync bridge FDB entries across independent switch trees)
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/net/dsa/user.c
++++ b/net/dsa/user.c
+@@ -4138,6 +4138,46 @@
+ }
+ 
+ /* Called under rcu_read_lock() */
++static int
++dsa_user_fdb_event_dispatch(struct net_device *dev, unsigned long event,
++			    const struct switchdev_notifier_fdb_info *fdb_info)
++{
++	struct net_device *bridge, *peer;
++	struct list_head *iter;
++	int err;
++
++	if (!dsa_user_dev_check(dev))
++		return switchdev_handle_fdb_event_to_device(dev, event, fdb_info,
++							   dsa_user_dev_check,
++							   dsa_foreign_dev_check,
++							   dsa_user_fdb_event);
++
++	err = dsa_user_fdb_event(dev, dev, event, fdb_info->info.ctx, fdb_info);
++	if (err && err != -EOPNOTSUPP)
++		return err;
++	if (fdb_info->is_local || fdb_info->info.ctx)
++		return 0;
++
++	bridge = netdev_master_upper_dev_get_rcu(dev);
++	if (!bridge || !netif_is_bridge_master(bridge))
++		return 0;
++
++	/* Other DSA trees in this bridge reach this port through the CPU. */
++	iter = &bridge->adj_list.lower;
++	while ((peer = netdev_next_lower_dev_rcu(bridge, &iter))) {
++		if (!dsa_user_dev_check(peer) ||
++		    !dsa_user_to_port(peer)->ds->assisted_learning_on_cpu_port ||
++		    !dsa_foreign_dev_check(peer, dev))
++			continue;
++
++		err = dsa_user_fdb_event(peer, dev, event, NULL, fdb_info);
++		if (err && err != -EOPNOTSUPP)
++			return err;
++	}
++
++	return 0;
++}
++
+ static int dsa_user_switchdev_event(struct notifier_block *unused,
+ 				    unsigned long event, void *ptr)
+ {
+@@ -4152,10 +4192,7 @@
+ 		return notifier_from_errno(err);
+ 	case SWITCHDEV_FDB_ADD_TO_DEVICE:
+ 	case SWITCHDEV_FDB_DEL_TO_DEVICE:
+-		err = switchdev_handle_fdb_event_to_device(dev, event, ptr,
+-							   dsa_user_dev_check,
+-							   dsa_foreign_dev_check,
+-							   dsa_user_fdb_event);
++		err = dsa_user_fdb_event_dispatch(dev, event, ptr);
+ 		return notifier_from_errno(err);
+ 	default:
+ 		return NOTIFY_DONE;

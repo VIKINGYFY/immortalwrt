@@ -1,9 +1,15 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Wed, 09 Dec 2026 00:00:13 +0800
-Subject: [PATCH] rtl837x: preserve FDB and MDB identities
+Date: Wed, 09 Dec 2026 17:45:37 +0800
+Subject: [PATCH] rtl837x: preserve FDB and MDB identities and learn bridge hosts
 
 Use customer VID keys for forwarding entries and hide DSA transport
-VIDs in FDB dumps.
+VIDs in FDB dumps. Delete a static unicast entry only if it still
+points to the requesting port.
+
+Use CPU port assisted learning on BE3600 P8 and RG-EG310MG-P.
+Each switch on those boards is an independent DSA tree. A bridge
+destination learned through the other tree is reached through the
+local CPU port. Keep this scoped to bridge FDB entries.
 
 Split from:
   160-select-service-tag-and-native-callbacks.patch ([PATCH] rtl837x: select service tag and native forwarding callbacks)
@@ -14,12 +20,34 @@ Split from:
 Merged from:
   160-select-service-tag-and-native-callbacks.patch ([PATCH] rtl837x: select service tag and native forwarding callbacks)
   170-preserve-native-fdb-and-mdb-identities.patch ([PATCH] rtl837x: preserve native fdb and mdb identities)
+  250-assist-be3600-p8-host-fdb-learning.patch (realtek: learn BE3600 P8 bridge hosts on the CPU port)
+  250-assist-dual-rtl837x-host-fdb-learning.patch (realtek: learn bridge hosts on the CPU ports of dual RTL837x boards)
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/src/rtl8372n.c
 +++ b/src/rtl8372n.c
-@@ -2362,56 +2362,30 @@
+@@ -2334,7 +2334,7 @@
+ }
+ 
+ static int
+-rtl8372n_port_fdb_static_del(struct realtek_priv *priv,
++rtl8372n_port_fdb_static_del(struct realtek_priv *priv, int port,
+ 			     const unsigned char *addr, u16 vid)
+ {
+ 	struct rtl837x_lut_entry entry = {0};
+@@ -2357,6 +2357,10 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/* The destination may have moved since deletion was queued. */
++	if (!entry.uc.is_static || entry.uc.port != port)
++		return 0;
++
+ 	dev_dbg(priv->dev, "[%s]:deleted mac:%pM vid:%04d addr: %04d\n",
+ 		__func__, addr, vid, entry.addr);
+ 	return rtl837x_lut_del(priv, entry.addr);
+@@ -2364,56 +2368,31 @@
  
  static int
  rtl8372n_port_fdb_add(struct dsa_switch *ds, int port,
@@ -65,7 +93,8 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 -			vid = dsa_tag_8021q_standalone_vid(db.dp);
 -	}
 -
-+	if (dsa_is_cpu_port(ds, port))
++	if (dsa_is_cpu_port(ds, port) &&
++	    (!ds->assisted_learning_on_cpu_port || db.type != DSA_DB_BRIDGE))
 +		return 0;
 +	vid = vid ?: 1;
  	return rtl8372n_port_fdb_static_add(priv, port, addr, vid);
@@ -82,7 +111,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	if (db.type != DSA_DB_PORT && db.type != DSA_DB_BRIDGE)
  		return -EOPNOTSUPP;
-@@ -2419,27 +2393,9 @@
+@@ -2421,28 +2400,11 @@
  	if (dsa_fdb_present_in_other_db(ds, port, addr, vid, db))
  		return 0;
  
@@ -107,13 +136,16 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 -			vid = dsa_tag_8021q_standalone_vid(db.dp);
 -	}
 -
-+	if (dsa_is_cpu_port(ds, port))
+-	return rtl8372n_port_fdb_static_del(priv, addr, vid);
++	if (dsa_is_cpu_port(ds, port) &&
++	    (!ds->assisted_learning_on_cpu_port || db.type != DSA_DB_BRIDGE))
 +		return 0;
 +	vid = vid ?: 1;
- 	return rtl8372n_port_fdb_static_del(priv, addr, vid);
++	return rtl8372n_port_fdb_static_del(priv, port, addr, vid);
  }
  
-@@ -2463,7 +2419,7 @@
+ static int
+@@ -2465,7 +2427,7 @@
  		if (entry.addr < i)
  			break;
  		/* We need to hide the dsa_8021q VLANs from the user. */
@@ -122,7 +154,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			entry.uc.key.vid_fid = 0;
  		ret = cb(entry.uc.key.mac_addr, entry.uc.key.vid_fid, entry.uc.is_static,
  			 data);
-@@ -2483,7 +2439,7 @@
+@@ -2485,7 +2447,7 @@
  	struct rtl837x_lut_entry entry = {0};
  	struct realtek_priv *priv = ds->priv;
  	const u8 *addr = mdb->addr;
@@ -131,7 +163,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	int ret;
  
  	memcpy(entry.mc.key.mac_addr, addr, ETH_ALEN);
-@@ -2527,7 +2483,7 @@
+@@ -2529,7 +2491,7 @@
  	struct rtl837x_lut_entry entry = {0};
  	struct realtek_priv *priv = ds->priv;
  	const u8 *addr = mdb->addr;
@@ -140,3 +172,15 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	int ret;
  
  	dev_dbg(priv->dev, "[%s]:mac:%pM port:%d vid:%04d\n",
+@@ -3377,7 +3339,10 @@
+ 	}
+ 
+ 	ds->fdb_isolation = true;
+-	ds->assisted_learning_on_cpu_port = true;
++	/* Each switch on these boards is a separate DSA tree. */
++	ds->assisted_learning_on_cpu_port =
++		of_machine_is_compatible("xiaomi,be3600-pro-wired-p8") ||
++		of_machine_is_compatible("ruijie,rg-eg310mg-p");
+ 
+ 	// Reset vlan table
+ 	ret = rtl837x_reg_bits_write(priv, RTL837X_VLAN_CTRL_REG,
