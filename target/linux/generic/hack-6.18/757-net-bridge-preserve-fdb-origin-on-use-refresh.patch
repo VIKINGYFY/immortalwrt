@@ -1,0 +1,83 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Wed, 09 Dec 2026 17:45:02 +0800
+Subject: [PATCH] net: bridge: preserve learned FDB entries on NTF_USE refresh
+
+Bridger refreshes active entries with NTF_USE without create or
+replace flags. Changing the origin of a learned entry on that port
+suppresses its subsequent switchdev delete notification. A switch can
+then retain a static host entry after the bridge deletes the entry.
+
+Keep the origin for an in-place refresh. Preserve the existing
+handling of new entries, moves and explicit create or replace
+requests.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/net/bridge/br_fdb.c
++++ b/net/bridge/br_fdb.c
+@@ -999,8 +999,10 @@
+ 		  test_and_clear_bit(BR_FDB_NOTIFY_INACTIVE, &fdb->flags));
+ }
+ 
+-void br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
+-		   const unsigned char *addr, u16 vid, unsigned long flags)
++static void __br_fdb_update(struct net_bridge *br,
++			    struct net_bridge_port *source,
++			    const unsigned char *addr, u16 vid,
++			    unsigned long flags, bool refresh)
+ {
+ 	struct net_bridge_fdb_entry *fdb;
+ 
+@@ -1017,6 +1019,7 @@
+ 					source->dev->name, addr, vid);
+ 		} else {
+ 			unsigned long now = jiffies;
++			bool same_port = source == READ_ONCE(fdb->dst);
+ 			bool fdb_modified = false;
+ 
+ 			if (now != READ_ONCE(fdb->updated)) {
+@@ -1025,7 +1028,7 @@
+ 			}
+ 
+ 			/* fastpath: update of existing entry */
+-			if (unlikely(source != READ_ONCE(fdb->dst) &&
++			if (unlikely(!same_port &&
+ 				     !test_bit(BR_FDB_STICKY, &fdb->flags))) {
+ 				br_switchdev_fdb_notify(br, fdb, RTM_DELNEIGH);
+ 				WRITE_ONCE(fdb->dst, source);
+@@ -1042,7 +1045,8 @@
+ 					clear_bit(BR_FDB_LOCKED, &fdb->flags);
+ 			}
+ 
+-			if (unlikely(test_bit(BR_FDB_ADDED_BY_USER, &flags))) {
++			if (unlikely(test_bit(BR_FDB_ADDED_BY_USER, &flags) &&
++			             (!refresh || !same_port))) {
+ 				set_bit(BR_FDB_ADDED_BY_USER, &fdb->flags);
+ 				if (test_and_clear_bit(BR_FDB_DYNAMIC_LEARNED,
+ 						       &fdb->flags))
+@@ -1067,6 +1071,12 @@
+ 	}
+ }
+ 
++void br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
++		   const unsigned char *addr, u16 vid, unsigned long flags)
++{
++	__br_fdb_update(br, source, addr, vid, flags, false);
++}
++
+ /* Dump information about entries, in response to GETNEIGH */
+ int br_fdb_dump(struct sk_buff *skb,
+ 		struct netlink_callback *cb,
+@@ -1291,7 +1301,11 @@
+ 
+ 		local_bh_disable();
+ 		rcu_read_lock();
+-		br_fdb_update(br, p, addr, vid, BIT(BR_FDB_ADDED_BY_USER));
++		/* A refresh of an existing entry must keep its learning flags.
++		 * Switchdev uses them to decide if it needs a delete event.
++		 */
++		__br_fdb_update(br, p, addr, vid, BIT(BR_FDB_ADDED_BY_USER),
++				!(nlh_flags & (NLM_F_CREATE | NLM_F_REPLACE)));
+ 		rcu_read_unlock();
+ 		local_bh_enable();
+ 	} else if (ndm->ndm_flags & NTF_EXT_LEARNED) {
