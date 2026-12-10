@@ -1648,12 +1648,13 @@ struct ppe_sb_occ {
 	u32 max;
 };
 
-/* RTL9303 transports an external DSA user port over the PPE conduit as a
- * private outer 802.1ad VLAN. Keep one routed VSI/XLT pair per service VID so
- * the ingress tag can be removed for L3 parsing and restored for CPU misses.
+/* A private 802.1ad service tag identifies a downstream DSA user port.
+ * Give each service and customer VID pair its own routed VSI and restore
+ * its tags for packets delivered to the CPU.
  */
 struct ppe_dsa_service {
 	u16 vid;
+	u16 cvid;
 	u32 refs;
 	s8 port;
 	s8 vsi;

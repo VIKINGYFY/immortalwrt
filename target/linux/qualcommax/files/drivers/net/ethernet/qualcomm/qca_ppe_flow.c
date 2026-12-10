@@ -604,7 +604,7 @@ static int ppe_dsa_services_show(struct seq_file *s, void *data)
 	struct qca_ppe_priv *priv = s->private;
 	int i;
 
-	seq_puts(s, "slot refs port vid vsi xlt\n");
+	seq_puts(s, "slot refs port vid vsi xlt cvid\n");
 	guard(mutex)(&priv->vlan_lock);
 	{
 		u32 ingress_qinq, egress_qinq;
@@ -620,8 +620,9 @@ static int ppe_dsa_services_show(struct seq_file *s, void *data)
 
 		if (!service->refs)
 			continue;
-		seq_printf(s, "%d %u %d %u %d %d\n", i, service->refs,
-			   service->port, service->vid, service->vsi, service->xlt);
+		seq_printf(s, "%d %u %d %u %d %d %u\n", i, service->refs,
+			   service->port, service->vid, service->vsi, service->xlt,
+			   service->cvid);
 	}
 	return 0;
 }
@@ -700,6 +701,7 @@ static int ppe_pipeline_state_show(struct seq_file *s, void *data)
 			   service->port, service->vid, service->vsi, service->xlt,
 			   rule[0], rule[1], action[0], action[1], action[2],
 			   counter_enabled, counter_id);
+		seq_printf(s, " cvid=%u", service->cvid);
 		if (!counter_enabled) {
 			seq_putc(s, '\n');
 			continue;
