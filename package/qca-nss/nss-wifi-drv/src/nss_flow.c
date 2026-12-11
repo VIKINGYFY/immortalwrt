@@ -25,20 +25,26 @@
 #include <linux/cleanup.h>
 #include <linux/etherdevice.h>
 #include <linux/if_arp.h>
+#include <linux/if_bridge.h>
 #include <linux/if_vlan.h>
 #include <linux/hashtable.h>
 #include <linux/jhash.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/rhashtable.h>
+#include <linux/rtnetlink.h>
 #include <linux/sizes.h>
 #include <linux/sysfs.h>
+#include <linux/unaligned.h>
 #include <linux/soc/qcom/nss_wifi.h>
 #include <net/flow_offload.h>
 #include <net/netfilter/nf_conntrack.h>
 #include <net/netfilter/nf_conntrack_acct.h>
 #include <net/netfilter/nf_flow_table.h>
 #include <net/dsa.h>
+#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
+#include <net/cfg80211.h>
+#endif
 #include <net/pkt_cls.h>
 
 #include "nss_drv.h"
@@ -59,11 +65,12 @@
  * encapsulation.
  */
 struct nss_flow_dir {
-	u8 mac[ETH_ALEN];	/* address the other direction delivers to */
+	u8 mac[ETH_ALEN];	/* Ethernet destination of this direction */
 	u8 smac[ETH_ALEN];
 	int ifindex;		/* the device this direction arrives on */
 	int ifnum;
 	u32 mtu;
+	u32 service_tag;	/* private bidirectional VLAN on a DSA conduit */
 	u16 vid;
 	u16 vtpid;		/* 0: untagged */
 	u16 sid;
@@ -522,6 +529,250 @@ int nss_flow_ifnum(struct nss_core *core, int ifindex, u32 *mtu)
 	return -ENODEV;
 }
 
+/* The logical user port does not have an NSS interface. Only a switch
+ * that can deliver a symmetric VLAN to one port may use its conduit.
+ */
+static int nss_flow_dsa_ifnum(struct nss_core *core, struct nss_flow_dir *dir)
+{
+	struct net_device *conduit, *dev;
+	struct dsa_port *dp;
+	__be16 proto;
+	u16 vid;
+	int ifnum, ret;
+
+	guard(rcu)();
+	dev = dev_get_by_index_rcu(&init_net, dir->ifindex);
+	if (!dev || !dsa_user_dev_check(dev))
+		return -ENODEV;
+	dp = dsa_port_from_netdev(dev);
+	if (IS_ERR(dp) || !dp->ds->ops->port_get_symmetric_vlan)
+		return -EOPNOTSUPP;
+	conduit = dsa_port_to_conduit(dp);
+	if (!conduit)
+		return -ENODEV;
+	ret = dp->ds->ops->port_get_symmetric_vlan(dp->ds, dp->index, &proto, &vid);
+	if (ret)
+		return ret;
+	if (!eth_type_vlan(proto) || !vid || vid >= VLAN_VID_MASK)
+		return -EINVAL;
+	ifnum = nss_flow_ifnum(core, conduit->ifindex, &dir->mtu);
+	if (ifnum < 0)
+		return ifnum;
+
+	dir->mtu = min_t(u32, dir->mtu, dev->mtu);
+	dir->service_tag = (u32)ntohs(proto) << 16 | vid;
+	return ifnum;
+}
+
+static bool nss_flow_bridge_port_forwarding(struct net_device *dev)
+{
+	return br_port_get_stp_state(dev) == BR_STATE_FORWARDING &&
+	       !br_port_flag_is_set(dev, BR_PORT_LOCKED);
+}
+
+static bool nss_flow_tuple_vlan(const struct flow_offload_tuple *tuple, u16 vid)
+{
+	return tuple->encap_num == 1 && tuple->encap[0].proto == htons(ETH_P_8021Q) &&
+	       tuple->encap[0].id == vid;
+}
+
+static bool nss_flow_tuple_untagged(const struct flow_offload_tuple *tuple, u16 vid)
+{
+	return !tuple->encap_num || (nss_flow_tuple_vlan(tuple, vid) &&
+				    tuple->in_vlan_ingress == BIT(0));
+}
+
+static bool nss_flow_dsa_vlan_route(const struct nss_flow_dir *egress,
+				    const struct flow_offload_tuple *in,
+				    const struct flow_offload_tuple *out,
+				    struct net_device *port, struct net_device *master)
+{
+	const u16 access = BRIDGE_VLAN_INFO_PVID | BRIDGE_VLAN_INFO_UNTAGGED;
+	struct net_device *l3 = out->route_cache->dev;
+	struct bridge_vlan_info info;
+	bool vlan = is_vlan_dev(l3);
+	bool tagged;
+	u16 vid, proto;
+
+	if (netif_is_bridge_port(l3) || !netif_running(l3) || !netif_carrier_ok(l3))
+		return false;
+
+	if (vlan) {
+		if (vlan_dev_vlan_proto(l3) != htons(ETH_P_8021Q) || l3->ifindex != out->out.ifidx)
+			return false;
+		vid = vlan_dev_vlan_id(l3);
+	} else {
+		if (!master || l3 != master || !netif_is_bridge_master(master) ||
+		    out->out.ifidx != port->ifindex || br_vlan_get_pvid(master, &vid))
+			return false;
+	}
+
+	if (!vid || vid >= VLAN_VID_MASK)
+		return false;
+	tagged = nss_flow_tuple_vlan(in, vid) && !in->in_vlan_ingress &&
+		 egress->vtpid == ETH_P_8021Q && egress->vid == vid;
+
+	if (!master)
+		return vlan && tagged && !out->bridge_path && vlan_dev_real_dev(l3) == port;
+
+	/* A VLAN upper and an untagged bridge master both name a routed VLAN.
+	 * Check the path, the local and port membership, and the current FDB.
+	 */
+	if (!out->bridge_path || out->port_vlans ||
+	    !netif_is_bridge_master(master) || !br_vlan_enabled(master) || br_mst_enabled(master) ||
+	    br_vlan_get_proto(master, &proto) || proto != ETH_P_8021Q ||
+	    br_vlan_get_info(master, vid, &info) || !(info.flags & BRIDGE_VLAN_INFO_BRENTRY))
+		return false;
+	if (vlan) {
+		if (vlan_dev_real_dev(l3) != master || in->num_uppers != 2 ||
+		    in->upper_ifidx[0] != l3->ifindex || in->upper_ifidx[1] != master->ifindex)
+			return false;
+	} else if ((info.flags & access) != access || in->num_uppers != 1 ||
+		   in->upper_ifidx[0] != master->ifindex) {
+		return false;
+	}
+	if (br_vlan_get_info(port, vid, &info) || !nss_flow_bridge_port_forwarding(port) ||
+	    br_fdb_find_port(master, egress->mac, vid) != port)
+		return false;
+
+	/* The bridge may retain an implicit hardware VID for an access port.
+	 * Only a real tag is passed to the firmware's VLAN rule.
+	 */
+	if (info.flags & BRIDGE_VLAN_INFO_UNTAGGED)
+		return (info.flags & BRIDGE_VLAN_INFO_PVID) && !egress->vtpid &&
+		       nss_flow_tuple_untagged(in, vid);
+	return tagged && out->bridge_vlan;
+}
+
+static bool nss_flow_dsa_route_valid(struct nss_flow_entry *e,
+				     const struct flow_offload *flow,
+				     struct net_device *const ports[], int wired)
+{
+	const struct dst_entry *dst[FLOW_OFFLOAD_DIR_MAX];
+	int dir;
+
+	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
+		const struct flow_offload_tuple *tuple = &flow->tuplehash[dir].tuple;
+		const struct flow_offload_tuple *reverse = &flow->tuplehash[!dir].tuple;
+		struct net_device *out = ports[!dir];
+		struct net_device *master = netdev_master_upper_dev_get(out);
+
+		dst[dir] = tuple->route_cache;
+		if (tuple->xmit_type != FLOW_OFFLOAD_XMIT_DIRECT ||
+		    tuple->out.hw_ifidx != out->ifindex || !dst[dir] ||
+		    !ether_addr_equal(e->dir[dir].smac, dst[dir]->dev->dev_addr))
+			return false;
+		if (dir == wired && e->dir[dir].vtpid)
+			return false;
+		if (e->dir[dir].vtpid || reverse->encap_num || is_vlan_dev(dst[dir]->dev) ||
+		    (master && netif_is_bridge_master(master) && br_vlan_enabled(master))) {
+			if (!nss_flow_dsa_vlan_route(&e->dir[dir], reverse, tuple, out, master))
+				return false;
+			continue;
+		}
+		if (tuple->out.ifidx != out->ifindex)
+			return false;
+		if (!master) {
+			if (dst[dir]->dev != out)
+				return false;
+			continue;
+		}
+		if (!tuple->bridge_path || dst[dir]->dev != master ||
+		    !netif_is_bridge_master(master) || br_vlan_enabled(master) ||
+		    !nss_flow_bridge_port_forwarding(out) ||
+		    br_fdb_find_port(master, e->dir[dir].mac, 0) != out)
+			return false;
+	}
+
+	if (dst[0]->dev == dst[1]->dev)
+		return false;
+	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++)
+		e->dir[!dir].mtu = min_t(u32, e->dir[!dir].mtu, dst[dir]->dev->mtu);
+	return true;
+}
+
+static bool nss_flow_dsa_bridge_vlan(const struct flow_offload *flow,
+				     const struct nss_flow_dir *egress, int wired,
+				     struct net_device *bridge, struct net_device *lan,
+				     struct net_device *ap, u16 *vid)
+{
+	const struct flow_offload_tuple *wire = &flow->tuplehash[wired].tuple;
+	const struct flow_offload_tuple *air = &flow->tuplehash[!wired].tuple;
+	const u16 access = BRIDGE_VLAN_INFO_PVID | BRIDGE_VLAN_INFO_UNTAGGED;
+	struct bridge_vlan_info lan_vlan, air_vlan;
+	u16 proto;
+
+	if (egress->vtpid)
+		*vid = egress->vid;
+	else if (br_vlan_get_pvid(lan, vid))
+		return false;
+
+	if (!wire->bridge_path || !air->bridge_path || wire->port_vlans || air->port_vlans ||
+	    !*vid || *vid >= VLAN_VID_MASK || !nss_flow_tuple_untagged(air, *vid) ||
+	    br_mst_enabled(bridge) || br_vlan_get_proto(bridge, &proto) || proto != ETH_P_8021Q ||
+	    br_vlan_get_info(ap, *vid, &air_vlan) || (air_vlan.flags & access) != access ||
+	    br_vlan_get_info(lan, *vid, &lan_vlan))
+		return false;
+
+	if ((lan_vlan.flags & access) == access)
+		return !egress->vtpid && nss_flow_tuple_untagged(wire, *vid);
+	return !(lan_vlan.flags & access) && nss_flow_tuple_vlan(wire, *vid) &&
+	       !wire->in_vlan_ingress && egress->vtpid == ETH_P_8021Q;
+}
+
+static bool nss_flow_dsa_path_valid(struct nss_flow_entry *e,
+				    const struct flow_offload *flow)
+{
+	const struct nss_flow_dir *orig = &e->dir[FLOW_OFFLOAD_DIR_ORIGINAL];
+	const struct nss_flow_dir *reply = &e->dir[FLOW_OFFLOAD_DIR_REPLY];
+	int wired = orig->service_tag ? FLOW_OFFLOAD_DIR_ORIGINAL : FLOW_OFFLOAD_DIR_REPLY;
+	const struct nss_flow_dir *air = &e->dir[!wired];
+	struct net_device *ports[FLOW_OFFLOAD_DIR_MAX];
+	struct net_device *lan, *ap, *bridge;
+	u16 vid = 0;
+
+	ASSERT_RTNL();
+	if (air->service_tag || orig->pppoe || reply->pppoe)
+		return false;
+	lan = __dev_get_by_index(&init_net, e->dir[wired].ifindex);
+	ap = __dev_get_by_index(&init_net, air->ifindex);
+	if (!ap || !lan || !nss_dev_is_wifi(ap) ||
+	    !netif_running(ap) || !netif_carrier_ok(ap) ||
+	    !netif_running(lan) || !netif_carrier_ok(lan))
+		return false;
+#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
+	if (ap->ieee80211_ptr->iftype != NL80211_IFTYPE_AP)
+		return false;
+#endif
+	if (!e->bridged) {
+		ports[wired] = lan;
+		ports[!wired] = ap;
+		return nss_flow_dsa_route_valid(e, flow, ports, wired);
+	}
+
+	bridge = netdev_master_upper_dev_get(ap);
+	if (!bridge || !netif_is_bridge_master(bridge) ||
+	    netdev_master_upper_dev_get(lan) != bridge)
+		return false;
+
+	if (br_vlan_enabled(bridge)) {
+		if (e->dir[wired].vtpid ||
+		    !nss_flow_dsa_bridge_vlan(flow, air, wired, bridge, lan, ap, &vid))
+			return false;
+	} else if (orig->vtpid || reply->vtpid ||
+		   flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple.encap_num ||
+		   flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple.encap_num) {
+		return false;
+	}
+
+	return nss_flow_bridge_port_forwarding(ap) &&
+	       nss_flow_bridge_port_forwarding(lan) &&
+	       !(br_port_flag_is_set(ap, BR_ISOLATED) &&
+		 br_port_flag_is_set(lan, BR_ISOLATED)) &&
+	       br_fdb_find_port(bridge, e->dir[wired].mac, vid) == ap &&
+	       br_fdb_find_port(bridge, air->mac, vid) == lan;
+}
+
 static bool nss_flow_is_wireless(int ifindex)
 {
 	struct net_device *dev;
@@ -554,6 +805,7 @@ static int nss_flow_take_dir(struct nss_core *core, struct nss_flow_entry *e,
 	struct flow_action_entry *act;
 	struct net_device *out = NULL;
 	struct ethhdr eth = {};
+	u32 *word;
 	int i;
 
 	/* A refresh offers the same direction again. */
@@ -565,6 +817,9 @@ static int nss_flow_take_dir(struct nss_core *core, struct nss_flow_entry *e,
 	flow_rule_match_meta(rule, &meta);
 	d->ifindex = meta.key->ingress_ifindex;
 	d->ifnum = nss_flow_ifnum(core, meta.key->ingress_ifindex, &d->mtu);
+	if (d->ifnum < 0 && core->fw &&
+	    !strcmp(core->fw->name, "12.5"))
+		d->ifnum = nss_flow_dsa_ifnum(core, d);
 	if (d->ifnum < 0) {
 		nss_flow_last_ifindex = meta.key->ingress_ifindex;
 		return nss_flow_reject_at(NSS_FLOW_REJECT_INTERFACE, d->ifnum, f,
@@ -576,24 +831,24 @@ static int nss_flow_take_dir(struct nss_core *core, struct nss_flow_entry *e,
 		case FLOW_ACTION_MANGLE:
 			if (act->mangle.htype != FLOW_ACT_MANGLE_HDR_TYPE_ETH)
 				break;
-			/* The kernel rewrites the header as two words at
-			 * fixed offsets, so the address is read back out of
-			 * a header rather than out of the action.
+			/* The source and destination edits share the word at
+			 * offset four. Preserve the bits selected by the
+			 * mangle mask so either edit can be applied first.
 			 */
 			if (act->mangle.offset > sizeof(eth) - sizeof(u32))
 				return nss_flow_reject_at(NSS_FLOW_REJECT_ACTION,
 							  -EOPNOTSUPP, f,
 							  act->id);
-			*(u32 *)((u8 *)&eth + act->mangle.offset) =
-				(*(u32 *)((u8 *)&eth + act->mangle.offset) &
-				 ~act->mangle.mask) | act->mangle.val;
+			word = (u32 *)((u8 *)&eth + act->mangle.offset);
+			put_unaligned((get_unaligned(word) & act->mangle.mask) ^
+				      act->mangle.val, word);
 			break;
 		case FLOW_ACTION_PRIORITY:
 			e->priority = min_t(u32, act->priority,
 					    NSS_FLOW_MAX_PRIORITY);
 			break;
 		case FLOW_ACTION_VLAN_PUSH:
-			/* One tag: the rule has one VLAN slot per side. */
+			/* A customer tag can follow a driver-owned service tag. */
 			if (d->vtpid)
 				return nss_flow_reject_at(NSS_FLOW_REJECT_ACTION,
 							  -EOPNOTSUPP, f,
@@ -830,6 +1085,7 @@ static int nss_flow_pppoe_take(struct nss_core *core, struct nss_flow_entry *e)
  */
 struct nss_flow_encap {
 	u32 vlan[FLOW_OFFLOAD_DIR_MAX];
+	u32 inner_vlan[FLOW_OFFLOAD_DIR_MAX];
 	int pppoe[FLOW_OFFLOAD_DIR_MAX];	/* session interface, or -1 */
 };
 
@@ -841,11 +1097,12 @@ static void nss_flow_encap_get(const struct nss_flow_entry *e,
 	for (side = 0; side < FLOW_OFFLOAD_DIR_MAX; side++) {
 		/* A side's encapsulation is what the other direction pushes. */
 		const struct nss_flow_dir *push = &e->dir[!side];
+		u32 tag = NSS_FLOW_VLAN_NONE;
 
 		if (push->vtpid)
-			x->vlan[side] = (u32)push->vtpid << 16 | push->vid;
-		else
-			x->vlan[side] = NSS_FLOW_VLAN_NONE;
+			tag = (u32)push->vtpid << 16 | push->vid;
+		x->vlan[side] = e->dir[side].service_tag ?: tag;
+		x->inner_vlan[side] = e->dir[side].service_tag ? tag : NSS_FLOW_VLAN_NONE;
 		x->pppoe[side] = e->pppoe && e->pppoe_dir == side ?
 				 e->pppoe->if_num : -1;
 	}
@@ -931,6 +1188,17 @@ static int nss_flow_create(struct nss_core *core, struct nss_flow_entry *e,
 static_assert(NSS_IPV4_CR_BUFFER_ALLOC_FAIL_ERROR ==
 	      NSS_IPV6_CR_BUFFER_ALLOC_FAIL_ERROR);
 
+/* The firmware's source MAC fields follow the connection sides: a
+ * packet going back to the flow side uses the flow side's source MAC.
+ */
+static void nss_flow_src_mac(struct nss_src_mac_rule *rule,
+			     const struct nss_flow_entry *e)
+{
+	rule->mac_valid_flags = NSS_SRC_MAC_FLOW_VALID | NSS_SRC_MAC_RETURN_VALID;
+	nss_flow_mac(rule->flow_src_mac, e->dir[FLOW_OFFLOAD_DIR_REPLY].smac);
+	nss_flow_mac(rule->return_src_mac, e->dir[FLOW_OFFLOAD_DIR_ORIGINAL].smac);
+}
+
 static int nss_flow_send_v4(struct nss_core *core, struct nss_flow_entry *e,
 			    struct nf_conn *ct, u32 *fw_err)
 {
@@ -996,11 +1264,17 @@ static int nss_flow_send_v4(struct nss_core *core, struct nss_flow_entry *e,
 	c->valid_flags = NSS_IPV4_RULE_CREATE_CONN_VALID |
 			 NSS_IPV4_RULE_CREATE_QOS_VALID |
 			 NSS_IPV4_RULE_CREATE_NEXTHOP_VALID;
+	if (!e->bridged && (e->dir[0].service_tag || e->dir[1].service_tag)) {
+		nss_flow_src_mac(&c->src_mac_rule, e);
+		c->valid_flags |= NSS_IPV4_RULE_CREATE_SRC_MAC_VALID;
+	}
 
 	nss_flow_encap_get(e, &x);
 	if (x.vlan[0] != NSS_FLOW_VLAN_NONE || x.vlan[1] != NSS_FLOW_VLAN_NONE) {
 		c->vlan_primary_rule.ingress_vlan_tag = x.vlan[0];
 		c->vlan_primary_rule.egress_vlan_tag = x.vlan[1];
+		c->vlan_secondary_rule.ingress_vlan_tag = x.inner_vlan[0];
+		c->vlan_secondary_rule.egress_vlan_tag = x.inner_vlan[1];
 		c->valid_flags |= NSS_IPV4_RULE_CREATE_VLAN_VALID;
 	}
 	if (x.pppoe[0] >= 0) {
@@ -1109,11 +1383,17 @@ static int nss_flow_send_v6(struct nss_core *core, struct nss_flow_entry *e,
 	c->valid_flags = NSS_IPV6_RULE_CREATE_CONN_VALID |
 			 NSS_IPV6_RULE_CREATE_QOS_VALID |
 			 NSS_IPV6_RULE_CREATE_NEXTHOP_VALID;
+	if (!e->bridged && (e->dir[0].service_tag || e->dir[1].service_tag)) {
+		nss_flow_src_mac(&c->src_mac_rule, e);
+		c->valid_flags |= NSS_IPV6_RULE_CREATE_SRC_MAC_VALID;
+	}
 
 	nss_flow_encap_get(e, &x);
 	if (x.vlan[0] != NSS_FLOW_VLAN_NONE || x.vlan[1] != NSS_FLOW_VLAN_NONE) {
 		c->vlan_primary_rule.ingress_vlan_tag = x.vlan[0];
 		c->vlan_primary_rule.egress_vlan_tag = x.vlan[1];
+		c->vlan_secondary_rule.ingress_vlan_tag = x.inner_vlan[0];
+		c->vlan_secondary_rule.egress_vlan_tag = x.inner_vlan[1];
 		c->valid_flags |= NSS_IPV6_RULE_CREATE_VLAN_VALID;
 	}
 	if (x.pppoe[0] >= 0) {
@@ -1337,6 +1617,14 @@ static void nss_flow_retire_work(struct work_struct *work)
 		schedule_delayed_work(&nss_flow_retire_worker, 1);
 }
 
+static void nss_flow_rtnl_unlock(bool locked)
+{
+	if (locked)
+		rtnl_unlock();
+}
+
+DEFINE_FREE(nss_flow_rtnl, bool, nss_flow_rtnl_unlock(_T));
+
 static int nss_flow_replace(struct nss_core *core, struct flow_cls_offload *f)
 {
 	enum flow_offload_tuple_dir dir = nss_flow_dir_of(f->cookie);
@@ -1348,6 +1636,7 @@ static int nss_flow_replace(struct nss_core *core, struct flow_cls_offload *f)
 	struct flow_match_basic basic;
 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
 	struct nss_flow_dir old;
+	bool locked __free(nss_flow_rtnl) = false;
 	u32 fw_err = 0;
 	int ret;
 
@@ -1433,13 +1722,32 @@ static int nss_flow_replace(struct nss_core *core, struct flow_cls_offload *f)
 	    !e->dir[FLOW_OFFLOAD_DIR_REPLY].seen)
 		return 0;
 
+	if (e->dir[0].service_tag || e->dir[1].service_tag) {
+		/* Bridge changes drain the flowtable while holding RTNL. */
+		if (!rtnl_trylock()) {
+			e->dir[dir] = old;
+			return -EAGAIN;
+		}
+		locked = true;
+		if (!nss_flow_dsa_path_valid(e, flow)) {
+			e->dir[dir] = old;
+			ret = nss_flow_reject_at(NSS_FLOW_REJECT_ACTION, -EOPNOTSUPP, f, 0);
+			goto drop;
+		}
+	}
+
 	/* The connection is only complete now. A refresh of one already
 	 * installed asks for nothing new unless the next hop moved, which the
 	 * firmware can only be told by a new rule.
 	 */
 	if (e->installed) {
 		if (ether_addr_equal(old.mac, e->dir[dir].mac) &&
-		    old.ifnum == e->dir[dir].ifnum)
+		    old.ifnum == e->dir[dir].ifnum &&
+		    old.mtu == e->dir[dir].mtu &&
+		    old.vid == e->dir[dir].vid &&
+		    old.vtpid == e->dir[dir].vtpid &&
+		    old.service_tag == e->dir[dir].service_tag &&
+		    (e->bridged || !locked || ether_addr_equal(old.smac, e->dir[dir].smac)))
 			return 0;
 		ret = nss_flow_withdraw(core, e);
 		if (ret) {

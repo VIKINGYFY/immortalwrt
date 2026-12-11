@@ -224,6 +224,7 @@ struct nss_accel_mode_cfg {
 #define NSS_IPV4_RULE_CREATE_PPPOE_VALID	0x004
 #define NSS_IPV4_RULE_CREATE_QOS_VALID		0x008
 #define NSS_IPV4_RULE_CREATE_VLAN_VALID		0x010
+#define NSS_IPV4_RULE_CREATE_SRC_MAC_VALID	0x080
 #define NSS_IPV4_RULE_CREATE_NEXTHOP_VALID	0x100
 
 #define NSS_IPV4_MC_RULE_CREATE_FLAG_MC_UPDATE		0x01
@@ -257,6 +258,7 @@ struct nss_accel_mode_cfg {
 #define NSS_IPV6_RULE_CREATE_PPPOE_VALID	0x004
 #define NSS_IPV6_RULE_CREATE_QOS_VALID		0x008
 #define NSS_IPV6_RULE_CREATE_VLAN_VALID		0x010
+#define NSS_IPV6_RULE_CREATE_SRC_MAC_VALID	0x080
 #define NSS_IPV6_RULE_CREATE_NEXTHOP_VALID	0x100
 
 #define NSS_IPV6_MC_RULE_CREATE_FLAG_MC_UPDATE		0x01
@@ -326,6 +328,15 @@ struct nss_ipv4_nexthop {
 	s32 return_nexthop;
 };
 
+#define NSS_SRC_MAC_FLOW_VALID		BIT(0)
+#define NSS_SRC_MAC_RETURN_VALID	BIT(1)
+
+struct nss_src_mac_rule {
+	u32 mac_valid_flags;
+	u16 flow_src_mac[3];
+	u16 return_src_mac[3];
+};
+
 struct nss_ipv4_rule_create_msg {
 	u16 valid_flags;
 	u16 rule_flags;
@@ -337,7 +348,7 @@ struct nss_ipv4_rule_create_msg {
 	u32 rsvd0;
 	struct nss_ipv4_vlan_rule vlan_primary_rule;
 	struct nss_ipv4_vlan_rule vlan_secondary_rule;
-	u32 rsvd1[4];
+	struct nss_src_mac_rule src_mac_rule;
 	struct nss_ipv4_nexthop nexthop_rule;
 	u32 rsvd2[8];
 };
@@ -489,7 +500,7 @@ struct nss_ipv6_rule_create_msg {
 	u32 rsvd0;
 	struct nss_ipv6_vlan_rule vlan_primary_rule;
 	struct nss_ipv6_vlan_rule vlan_secondary_rule;
-	u32 rsvd1[4];
+	struct nss_src_mac_rule src_mac_rule;
 	struct nss_ipv6_nexthop nexthop_rule;
 	u32 rsvd2[8];
 };
