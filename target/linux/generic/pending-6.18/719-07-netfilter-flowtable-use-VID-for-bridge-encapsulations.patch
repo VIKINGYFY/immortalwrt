@@ -1,0 +1,35 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 10 Dec 2026 19:02:56 +0800
+Subject: [PATCH] netfilter: flowtable: use VID for bridge encapsulations
+
+Bridge path discovery puts the priority and DEI bits into the VLAN
+identifier. The hardware match and software lookup already key on VID.
+This makes VLAN-aware bridge path selection and the generated VLAN push
+differ from the ingress match whenever PCP or DEI are nonzero.
+
+Record the VID for both metadata and in-band 802.1Q tags, as the routed
+path and the ingress flowtable hook do. The per-packet priority stays
+with the packet on a transparent bridge.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -434,7 +434,7 @@
+ 	tuple =  &flow->tuplehash[!dir].tuple;
+ 
+ 	if (skb_vlan_tag_present(pkt->skb)) {
+-		tuple->encap[i].id = skb_vlan_tag_get(pkt->skb);
++		tuple->encap[i].id = skb_vlan_tag_get_id(pkt->skb);
+ 		tuple->encap[i].proto = pkt->skb->vlan_proto;
+ 		i++;
+ 	}
+@@ -443,7 +443,7 @@
+ 	case htons(ETH_P_8021Q): {
+ 		struct vlan_hdr *vhdr = (struct vlan_hdr *)(skb_mac_header(pkt->skb)
+ 					 + sizeof(struct ethhdr));
+-		tuple->encap[i].id = ntohs(vhdr->h_vlan_TCI);
++		tuple->encap[i].id = ntohs(vhdr->h_vlan_TCI) & VLAN_VID_MASK;
+ 		tuple->encap[i].proto = htons(ETH_P_8021Q);
+ 		i++;
+ 		break;
