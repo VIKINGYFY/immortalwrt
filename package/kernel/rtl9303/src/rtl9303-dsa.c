@@ -6,9 +6,12 @@
  *
  * RX service VLANs preserve ingress identity while sharing a bridge FID.
  * Separate, non-learning TX VLANs deliver CPU packets to exactly one port.
- * Multicast and VLAN-aware bridges are forwarded by the Linux bridge.
+ * Local VLAN-aware unicast forwarding uses the switch's VLAN and L2 tables.
+ * Multicast requiring software replication goes to the Linux bridge.
  */
 #include <linux/bitfield.h>
+#include <linux/bitmap.h>
+#include <linux/dsa/rtl9303.h>
 #include <linux/if_bridge.h>
 #include <linux/etherdevice.h>
 #include <linux/unaligned.h>
@@ -25,6 +28,7 @@
 #include <net/dsa.h>
 
 #define RTL9303_PORTS		28
+#define RTL9303_RESET_VID	1
 #define RTL9303_VID_BASE		0xe00
 #define RTL9303_TX_VID_BASE	0xf00
 #define RTL9303_PROFILE		7
@@ -32,9 +36,33 @@
 #define RTL9303_FID_BASE	48
 #define RTL9303_BRIDGES		3
 #define RTL9303_L2_ENTRIES	16384
+#define RTL9303_IVC_CTRL(p)	(0x9768 + (p) * 4)
+#define RTL9303_IVC_ENABLE	BIT(4)
+#define RTL9303_IVC_BLOCKS	0x9764
+#define RTL9303_IVC_BLOCK0	GENMASK(15, 14)
+#define RTL9303_IVC_MODE_C2SC	1
+#define RTL9303_IVC_BLOCK_ROWS	128
+#define RTL9303_IVC_WORDS	6
+#define RTL9303_IVC_VALID	BIT(31)
 #define RTL9303_BR_FLAGS		(BR_LEARNING | BR_FLOOD | BR_BCAST_FLOOD | \
 				 BR_MCAST_FLOOD | BR_ISOLATED)
 #define RTL9303_TPID_SLOT		3
+#define RTL9303_C_TPID_SLOT	0
+#define RTL9303_AD_TPID_SLOT	1
+#define RTL9303_TAG_TPID(slot)	(0xc7ac + (slot) * 4)
+#define RTL9303_C_TPID_MASK(p)	(0x327c + (p) * 64)
+#define RTL9303_EGR_TPID_CTRL(p)	(0xce98 + (p) * 4)
+#define RTL9303_ITPID_IDX	GENMASK(2, 1)
+#define RTL9303_ITPID_KEEP	BIT(0)
+#define RTL9303_VLAN_AFT(p)	(0x8260 + (p) * 4)
+#define RTL9303_VLAN_PVID(p)	(0x82d8 + (p) * 4)
+#define RTL9303_VLAN_FWD(p)	(0x834c + (p) * 4)
+#define RTL9303_TAG_STATUS(p)	(0xce24 + (p) * 4)
+#define RTL9303_TAG_S_MODE	GENMASK(7, 6)
+#define RTL9303_TAG_S_STRIP	1
+#define RTL9303_TAG_S_INSERT	2
+#define RTL9303_TAG_C_KEEP_EGRESS	BIT(2)
+#define RTL9303_TAG_C_KEEP_INGRESS	BIT(0)
 #define RTL9303_MAC_CTRL(p)	(0x3268 + (p) * 64)
 #define RTL9303_MAC_MAX_LEN(p)	(0x326c + (p) * 64)
 #define RTL9303_MAC_FORCE(p)	(0xca1c + (p) * 4)
@@ -105,7 +133,27 @@ struct rtl9303_port {
 	u8 stp;
 	u8 led_set;
 	bool led_valid;
+	bool filtering;
+	u16 vlan_proto;
+	u16 pvid;
+	u16 vlan_uppers;
 	unsigned long flags;
+};
+
+struct rtl9303_vlan {
+	u32 members;
+	u32 untagged;
+	u32 hw_members;
+	u32 hw_untagged;
+};
+
+struct rtl9303_fdb_entry {
+	struct list_head list;
+	u8 addr[ETH_ALEN];
+	u16 vid;
+	u16 key;
+	u8 port;
+	u8 bridge;
 };
 
 struct rtl9303 {
@@ -114,13 +162,21 @@ struct rtl9303 {
 	/* Serializes the shared table command/data registers. */
 	struct mutex table_lock;
 	struct rtl9303_port ports[RTL9303_PORTS];
+	struct rtl9303_vlan *vlans;
+	DECLARE_BITMAP(reserved_vids, VLAN_N_VID);
+	struct rtl9303_tag_data tag_data;
+	struct list_head fdb;
 	struct rtl9303_port_stats stats[RTL9303_PORTS];
 	struct delayed_work stats_work;
 	bool bridge_valid;
+	bool cpu_ivc;
 	u32 enabled;
 	u32 user_mask;
+	u32 vlan_offload;
 	int cpu_port;
 };
+
+static int rtl9303_fdb_sync(struct rtl9303 *priv, u32 vlan_offload);
 
 static int rtl9303_mib_read(struct rtl9303 *priv, int port, int index, u64 *value)
 {
@@ -218,13 +274,6 @@ static void rtl9303_get_stats64(struct dsa_switch *ds, int port,
 	spin_unlock_bh(&stats->lock);
 }
 
-static void rtl9303_teardown(struct dsa_switch *ds)
-{
-	struct rtl9303 *priv = ds->priv;
-
-	cancel_delayed_work_sync(&priv->stats_work);
-}
-
 static u16 rtl9303_vid(struct dsa_switch *ds, int port)
 {
 	return RTL9303_VID_BASE | (ds->index << 5) | port;
@@ -267,6 +316,122 @@ static int rtl9303_table(struct rtl9303 *priv, int engine, int table,
 	return 0;
 }
 
+static int rtl9303_ivc_release(struct rtl9303 *priv)
+{
+	u32 clear[RTL9303_IVC_WORDS] = {};
+	int port, ret, err;
+
+	lockdep_assert_held(&priv->table_lock);
+	WRITE_ONCE(priv->cpu_ivc, false);
+	ret = regmap_clear_bits(priv->map, RTL9303_IVC_CTRL(priv->cpu_port),
+				RTL9303_IVC_ENABLE);
+	err = regmap_clear_bits(priv->map, RTL9303_IVC_BLOCKS, RTL9303_IVC_BLOCK0);
+	ret = ret ?: err;
+	if (ret)
+		return ret;
+	for (port = 0; port < RTL9303_PORTS; port++) {
+		if (!(priv->user_mask & BIT(port)))
+			continue;
+		err = rtl9303_table(priv, 0, 0, port, clear, ARRAY_SIZE(clear), true);
+		ret = ret ?: err;
+	}
+	return ret;
+}
+
+/* The received VID identifies the source port. On CPU ingress only, map
+ * that VID to the existing directed TX VLAN before the FDB lookup. The
+ * original TX VLAN remains accepted, including with customer tags.
+ */
+static int rtl9303_ivc_setup(struct rtl9303 *priv)
+{
+	u32 readback[RTL9303_IVC_WORDS], blocks, ctrl;
+	int port, row, ret;
+
+	lockdep_assert_held(&priv->table_lock);
+	ret = regmap_read(priv->map, RTL9303_IVC_BLOCKS, &blocks);
+	if (!ret)
+		ret = regmap_read(priv->map, RTL9303_IVC_CTRL(priv->cpu_port), &ctrl);
+	if (ret)
+		return ret;
+	/* Enabling lookup searches all active blocks. Take ownership only
+	 * when no other conversion policy would apply to the CPU port.
+	 */
+	if ((blocks & GENMASK(15, 0)) || (ctrl & GENMASK(4, 0)))
+		return 0;
+	for (row = 0; row < RTL9303_IVC_BLOCK_ROWS; row++) {
+		ret = rtl9303_table(priv, 0, 0, row, readback, ARRAY_SIZE(readback), false);
+		if (ret)
+			return ret;
+		if (readback[0] & RTL9303_IVC_VALID)
+			return 0;
+	}
+	for (port = 0; port < RTL9303_PORTS; port++) {
+		u16 rx_vid = rtl9303_vid(&priv->ds, port);
+		u16 tx_vid = RTL9303_TX_VID_BASE | (priv->ds.index << 5) | port;
+		u32 rule[RTL9303_IVC_WORDS] = {
+			[0] = RTL9303_IVC_VALID | (priv->cpu_port << 24) |
+			      BIT(23) | (rx_vid << 8),
+			/* Exact physical port, outer tag present and exact VID. */
+			[2] = GENMASK(23, 16) | GENMASK(12, 1),
+			/* Assign outer VID, split at bit 32. */
+			[4] = BIT(5) | (tx_vid >> 7),
+			[5] = (u32)tx_vid << 25,
+		};
+
+		if (!(priv->user_mask & BIT(port)))
+			continue;
+		ret = rtl9303_table(priv, 0, 0, port, rule, ARRAY_SIZE(rule), true);
+		if (!ret)
+			ret = rtl9303_table(priv, 0, 0, port, readback,
+					    ARRAY_SIZE(readback), false);
+		if (ret || memcmp(rule, readback, sizeof(rule))) {
+			ret = ret ?: -EIO;
+			goto out;
+		}
+	}
+	ret = regmap_update_bits(priv->map, RTL9303_IVC_BLOCKS, RTL9303_IVC_BLOCK0,
+				 FIELD_PREP(RTL9303_IVC_BLOCK0, RTL9303_IVC_MODE_C2SC));
+	if (!ret)
+		ret = regmap_set_bits(priv->map, RTL9303_IVC_CTRL(priv->cpu_port),
+				      RTL9303_IVC_ENABLE);
+	if (ret)
+		goto out;
+	WRITE_ONCE(priv->cpu_ivc, true);
+	return 0;
+
+out:
+	dev_warn(priv->ds.dev, "could not initialize conduit VLAN conversion: %d\n", ret);
+	return rtl9303_ivc_release(priv);
+}
+
+static void rtl9303_teardown(struct dsa_switch *ds)
+{
+	struct rtl9303 *priv = ds->priv;
+	struct rtl9303_fdb_entry *entry, *next;
+
+	cancel_delayed_work_sync(&priv->stats_work);
+	guard(mutex)(&priv->table_lock);
+	WRITE_ONCE(priv->tag_data.fwd_mask, 0);
+	if (priv->cpu_ivc && rtl9303_ivc_release(priv))
+		dev_err(ds->dev, "failed to release conduit VLAN conversion\n");
+	list_for_each_entry_safe(entry, next, &priv->fdb, list) {
+		list_del(&entry->list);
+		kfree(entry);
+	}
+}
+
+static int rtl9303_get_symmetric_vlan(struct dsa_switch *ds, int port,
+				      __be16 *proto, u16 *vid)
+{
+	struct rtl9303 *priv = ds->priv;
+
+	if (!READ_ONCE(priv->cpu_ivc) || !(priv->user_mask & BIT(port)))
+		return -EOPNOTSUPP;
+	*proto = htons(ETH_P_8021AD);
+	*vid = rtl9303_vid(ds, port);
+	return 0;
+}
+
 static int rtl9303_isolate(struct rtl9303 *priv, int port, u32 members)
 {
 	u32 value = members << 3;
@@ -274,23 +439,187 @@ static int rtl9303_isolate(struct rtl9303 *priv, int port, u32 members)
 	return rtl9303_table(priv, false, 6, port, &value, 1, true);
 }
 
-static int rtl9303_vlan(struct rtl9303 *priv, u16 vid, u32 members,
-			int fid, bool shared, int profile)
+static int rtl9303_vlan_write(struct rtl9303 *priv, u16 vid, u32 members,
+			      u32 untagged, int fid, bool shared, int profile)
 {
 	u32 data[2] = {
 		(members << 3) | (fid >> 3),
 		((u32)fid << 29) | (profile << 24) | (shared ? BIT(28) : 0),
 	};
-	u32 untagged = (members & priv->user_mask) << 3;
 	int ret;
 
-	/* Unicast uses the bridge FID; multicast remains private to each RX
-	 * VID and is sent only to Linux by the RX VLAN profile.
-	 */
 	ret = rtl9303_table(priv, 0, 1, vid, data, 2, true);
 	if (ret)
 		return ret;
+	untagged <<= 3;
 	return rtl9303_table(priv, 1, 0, vid, &untagged, 1, true);
+}
+
+/* Customer VLAN IDs share the table with the service VIDs and the L2 key
+ * space with VLAN-unaware bridge FIDs. Leave a conflicting bridge on its
+ * transparent CPU path while the conflicting configuration exists.
+ */
+static u32 rtl9303_vlan_offload_mask(struct rtl9303 *priv)
+{
+	u32 bridges[RTL9303_BRIDGES + 1] = {};
+	u32 aware = 0, supported = 0, candidates = 0, conflicts = 0;
+	int p, br, vid;
+
+	for (p = 0; p < RTL9303_PORTS; p++) {
+		struct rtl9303_port *port = &priv->ports[p];
+
+		if (!port->bridge)
+			continue;
+		bridges[port->bridge] |= BIT(p);
+		if (port->filtering)
+			aware |= BIT(p);
+		if (port->filtering && !port->vlan_uppers &&
+		    (port->vlan_proto == ETH_P_8021Q || port->vlan_proto == ETH_P_8021AD))
+			supported |= BIT(p);
+	}
+	for (br = 1; br <= RTL9303_BRIDGES; br++)
+		if (hweight32(bridges[br]) > 1 && !(bridges[br] & ~supported))
+			candidates |= bridges[br];
+
+	if (!candidates)
+		return 0;
+	for (vid = 1; vid < VLAN_VID_MASK; vid++) {
+		u32 members = priv->vlans[vid].members & candidates;
+		bool reserved;
+
+		if (!members)
+			continue;
+		reserved = test_bit(vid, priv->reserved_vids);
+		if (vid > RTL9303_FID_BASE && vid <= RTL9303_FID_BASE + RTL9303_BRIDGES)
+			reserved |= !!(bridges[vid - RTL9303_FID_BASE] & ~aware);
+		for (br = 1; br <= RTL9303_BRIDGES; br++)
+			if ((members & bridges[br]) && (reserved || (members & ~bridges[br])))
+				conflicts |= bridges[br];
+	}
+	return candidates & ~conflicts;
+}
+
+static int rtl9303_vlan_sync(struct rtl9303 *priv, u32 vlan_offload)
+{
+	int vid, ret;
+
+	for (vid = 1; vid < VLAN_VID_MASK; vid++) {
+		struct rtl9303_vlan *vlan = &priv->vlans[vid];
+		u32 members = vlan->members & vlan_offload;
+		u32 untagged = vlan->untagged & members;
+
+		if (members == vlan->hw_members && untagged == vlan->hw_untagged)
+			continue;
+		/* Retry even if one of the two writes fails before rollback. */
+		vlan->hw_members = U32_MAX;
+		ret = rtl9303_vlan_write(priv, vid,
+					 members ? members | BIT(priv->cpu_port) : 0,
+					 untagged, 0, false, RTL9303_PROFILE);
+		if (ret)
+			return ret;
+		vlan->hw_members = members;
+		vlan->hw_untagged = untagged;
+	}
+	return 0;
+}
+
+/* Remove managed ports from any VLAN rows left by earlier switch users.
+ * Unmanaged VLANs keep their remaining membership and profile.
+ */
+static int rtl9303_vlan_reset(struct rtl9303 *priv)
+{
+	u32 managed = (priv->user_mask | BIT(priv->cpu_port)) << 3;
+	u32 row[2], untagged;
+	int p, vid, ret;
+
+	for (p = 0; p < RTL9303_PORTS; p++) {
+		if (!(priv->user_mask & BIT(p)))
+			continue;
+		__set_bit(rtl9303_vid(&priv->ds, p), priv->reserved_vids);
+		__set_bit(RTL9303_TX_VID_BASE | (priv->ds.index << 5) | p,
+			  priv->reserved_vids);
+	}
+	for (vid = 0; vid < VLAN_N_VID; vid++) {
+		u32 remove = managed;
+
+		ret = rtl9303_table(priv, 0, 1, vid, row, ARRAY_SIZE(row), false);
+		if (ret)
+			return ret;
+		/* After reset, VID 1 contains every port including the unconnected
+		 * internal CPU. Reclaim this default row only if both masks and
+		 * the default shared-L2 profile match the reset state.
+		 */
+		if (vid == RTL9303_RESET_VID && row[1] == (BIT(28) | BIT(27)) &&
+		    (row[0] == GENMASK(31, 3) || row[0] == (GENMASK(31, 3) & ~managed))) {
+			ret = rtl9303_table(priv, 1, 0, vid, &untagged, 1, false);
+			if (ret)
+				return ret;
+			if (untagged == row[0])
+				remove = row[0];
+		}
+		if (row[0] & GENMASK(31, 3) & ~remove)
+			__set_bit(vid, priv->reserved_vids);
+		if (!(row[0] & remove))
+			continue;
+		row[0] &= ~remove;
+		ret = rtl9303_table(priv, 0, 1, vid, row, ARRAY_SIZE(row), true);
+		if (ret)
+			return ret;
+		ret = rtl9303_table(priv, 1, 0, vid, &untagged, 1, false);
+		if (ret)
+			return ret;
+		untagged &= ~remove;
+		ret = rtl9303_table(priv, 1, 0, vid, &untagged, 1, true);
+		if (ret)
+			return ret;
+		cond_resched();
+	}
+	return 0;
+}
+
+static int rtl9303_vlan_port(struct rtl9303 *priv, int p, bool native)
+{
+	struct regmap *map = priv->map;
+	u16 pvid = native ? priv->ports[p].pvid : 0;
+	unsigned int slot = priv->ports[p].vlan_proto == ETH_P_8021AD ?
+			    RTL9303_AD_TPID_SLOT : RTL9303_C_TPID_SLOT;
+	u32 tpid = RTL9303_ITPID_KEEP;
+	u32 tag = RTL9303_TAG_C_KEEP_INGRESS;
+	int ret;
+
+	if (native) {
+		/* A trunk without a PVID still needs to deliver untagged link
+		 * control frames. Its private RX VID reaches only the CPU,
+		 * where the bridge can apply the protocol-specific policy.
+		 */
+		if (!pvid)
+			pvid = rtl9303_vid(&priv->ds, p);
+		tag |= FIELD_PREP(RTL9303_TAG_S_MODE, RTL9303_TAG_S_STRIP);
+		/* Keep the switch's outer parser for the private conduit VLAN.
+		 * In an 802.1ad bridge, match the customer's outer tag in the
+		 * inner parser and leave the customer's remaining tags opaque.
+		 */
+		if (slot == RTL9303_AD_TPID_SLOT)
+			tpid = FIELD_PREP(RTL9303_ITPID_IDX, slot);
+	} else {
+		tag |= RTL9303_TAG_C_KEEP_EGRESS;
+	}
+
+	/* Supply the original customer tag to the CPU. On a VLAN-aware user
+	 * egress, use the VLAN table's tag state instead of keeping the ingress
+	 * state. CPU injection uses its directed service VID as before.
+	 */
+	ret = regmap_update_bits(map, RTL9303_C_TPID_MASK(p), 0xf, native ? BIT(slot) : 0);
+	if (!ret)
+		ret = regmap_update_bits(map, RTL9303_VLAN_PVID(p), GENMASK(13, 0), pvid << 2);
+	if (!ret)
+		ret = regmap_update_bits(map, RTL9303_VLAN_FWD(p), 0xf, native ? 0 : 0xf);
+	if (!ret)
+		ret = regmap_update_bits(map, RTL9303_TAG_STATUS(p), 0xff, tag);
+	if (!ret)
+		ret = regmap_update_bits(map, RTL9303_EGR_TPID_CTRL(p),
+					 RTL9303_ITPID_IDX | RTL9303_ITPID_KEEP, tpid);
+	return ret;
 }
 
 static int rtl9303_stp(struct rtl9303 *priv, int port, int msti, unsigned int state)
@@ -342,6 +671,7 @@ static void rtl9303_stop(struct rtl9303 *priv)
 	int p;
 
 	priv->bridge_valid = false;
+	WRITE_ONCE(priv->tag_data.fwd_mask, 0);
 	for (p = 0; p < RTL9303_PORTS; p++)
 		if (priv->user_mask & BIT(p))
 			regmap_update_bits(priv->map, RTL9303_MAC_CTRL(p),
@@ -354,6 +684,8 @@ static void rtl9303_stop(struct rtl9303 *priv)
  */
 static int rtl9303_apply_bridge(struct rtl9303 *priv)
 {
+	u32 vlan_offload = rtl9303_vlan_offload_mask(priv);
+	u32 forwarding = 0;
 	int p, q, ret;
 
 	lockdep_assert_held(&priv->table_lock);
@@ -368,36 +700,53 @@ static int rtl9303_apply_bridge(struct rtl9303 *priv)
 		if (ret)
 			goto fail;
 	}
+	ret = rtl9303_vlan_sync(priv, vlan_offload);
+	if (ret)
+		goto fail;
+	ret = rtl9303_fdb_sync(priv, vlan_offload);
+	if (ret)
+		goto fail;
+
 	for (p = 0; p < RTL9303_PORTS; p++) {
 		struct rtl9303_port *port = &priv->ports[p];
 		u32 members = BIT(p) | BIT(priv->cpu_port);
 		u32 forward = BIT(priv->cpu_port);
-		bool learning;
+		bool bridged, native, learning;
+		int fid;
 
 		if (!(priv->user_mask & BIT(p)))
 			continue;
+		native = vlan_offload & BIT(p);
+		bridged = port->bridge && (!port->filtering || native);
+		fid = bridged && !native ? RTL9303_FID_BASE + port->bridge : 0;
+		if (bridged)
+			forwarding |= BIT(p);
 		for (q = 0; q < RTL9303_PORTS; q++) {
 			struct rtl9303_port *other = &priv->ports[q];
 
 			if (!(priv->user_mask & BIT(q)) || q == p ||
-			    !port->bridge || port->bridge != other->bridge)
+			    !bridged || port->bridge != other->bridge)
 				continue;
-			members |= BIT(q);
+			if (!native)
+				members |= BIT(q);
 			if (port->stp == BR_STATE_FORWARDING &&
 			    other->stp == BR_STATE_FORWARDING &&
 			    !((port->flags & other->flags) & BR_ISOLATED))
 				forward |= BIT(q);
 		}
-		ret = rtl9303_vlan(priv, rtl9303_vid(&priv->ds, p), members,
-				   port->bridge ? RTL9303_FID_BASE + port->bridge : 0,
-				   !!port->bridge, RTL9303_PROFILE);
+		ret = rtl9303_vlan_port(priv, p, native);
+		if (ret)
+			goto fail;
+		ret = rtl9303_vlan_write(priv, rtl9303_vid(&priv->ds, p), members,
+					 members & priv->user_mask, fid, !!fid, RTL9303_PROFILE);
 		if (ret)
 			goto fail;
 		/* CPU-originated frames must never be looked up in a bridge FID:
 		 * even a broadcast is delivered to this one user port only.
 		 */
-		ret = rtl9303_vlan(priv, RTL9303_TX_VID_BASE | (priv->ds.index << 5) | p,
-				   BIT(p) | BIT(priv->cpu_port), 0, false, RTL9303_TX_PROFILE);
+		ret = rtl9303_vlan_write(priv, RTL9303_TX_VID_BASE | (priv->ds.index << 5) | p,
+					 BIT(p) | BIT(priv->cpu_port), BIT(p),
+					 0, false, RTL9303_TX_PROFILE);
 		if (ret)
 			goto fail;
 		ret = rtl9303_isolate(priv, p, forward);
@@ -406,12 +755,13 @@ static int rtl9303_apply_bridge(struct rtl9303 *priv)
 		ret = rtl9303_flush_port(priv, p);
 		if (ret)
 			goto fail;
-		learning = port->bridge && (port->flags & BR_LEARNING) &&
+		learning = bridged && (port->flags & BR_LEARNING) &&
 			   (port->stp == BR_STATE_LEARNING || port->stp == BR_STATE_FORWARDING);
 		ret = rtl9303_learning(priv, p, learning);
 		if (ret)
 			goto fail;
 	}
+	WRITE_ONCE(priv->tag_data.fwd_mask, forwarding);
 	for (p = 0; p < RTL9303_PORTS; p++) {
 		if (!(priv->enabled & BIT(p)))
 			continue;
@@ -420,6 +770,7 @@ static int rtl9303_apply_bridge(struct rtl9303 *priv)
 		if (ret)
 			goto fail;
 	}
+	priv->vlan_offload = vlan_offload;
 	priv->bridge_valid = true;
 	return 0;
 fail:
@@ -442,13 +793,9 @@ static int rtl9303_bridge_join(struct dsa_switch *ds, int port,
 	struct rtl9303 *priv = ds->priv;
 	struct net_device *dev = dsa_to_port(ds, port)->user;
 	struct rtl9303_port old;
+	u16 proto;
 	int ret;
 
-	/* Returning EOPNOTSUPP here makes DSA retain software bridging. */
-	if (br_vlan_enabled(bridge.dev)) {
-		NL_SET_ERR_MSG_MOD(extack, "RTL9303 VLAN-aware bridges use software forwarding");
-		return -EOPNOTSUPP;
-	}
 	if (!br_port_flag_is_set(dev, BR_FLOOD) ||
 	    !br_port_flag_is_set(dev, BR_BCAST_FLOOD) ||
 	    br_port_flag_is_set(dev, BR_HAIRPIN_MODE | BR_PORT_LOCKED))
@@ -459,6 +806,8 @@ static int rtl9303_bridge_join(struct dsa_switch *ds, int port,
 	mutex_lock(&priv->table_lock);
 	old = priv->ports[port];
 	priv->ports[port].bridge = bridge.num;
+	priv->ports[port].filtering = br_vlan_enabled(bridge.dev);
+	priv->ports[port].vlan_proto = br_vlan_get_proto(bridge.dev, &proto) ? 0 : proto;
 	priv->ports[port].stp = br_port_get_stp_state(dev);
 	priv->ports[port].flags = BR_FLOOD | BR_BCAST_FLOOD | BR_MCAST_FLOOD;
 	if (br_port_flag_is_set(dev, BR_LEARNING))
@@ -478,15 +827,36 @@ static int rtl9303_bridge_join(struct dsa_switch *ds, int port,
 static void rtl9303_bridge_leave(struct dsa_switch *ds, int port, struct dsa_bridge bridge)
 {
 	struct rtl9303 *priv = ds->priv;
-	int ret;
+	struct rtl9303_fdb_entry *entry, *next;
+	bool last = true;
+	int vid, p, ret;
 
 	mutex_lock(&priv->table_lock);
 	priv->ports[port].bridge = 0;
+	priv->ports[port].filtering = false;
+	priv->ports[port].vlan_proto = 0;
+	priv->ports[port].pvid = 0;
 	priv->ports[port].stp = BR_STATE_FORWARDING;
 	priv->ports[port].flags = BR_FLOOD | BR_BCAST_FLOOD | BR_MCAST_FLOOD;
+	for (vid = 1; vid < VLAN_VID_MASK; vid++) {
+		priv->vlans[vid].members &= ~BIT(port);
+		priv->vlans[vid].untagged &= ~BIT(port);
+	}
 	ret = rtl9303_apply_bridge(priv);
-	if (ret)
+	if (ret) {
 		dev_err(ds->dev, "bridge leave failed: %d; LAN MAC stop requested\n", ret);
+		goto out;
+	}
+	for (p = 0; p < RTL9303_PORTS; p++)
+		if (priv->ports[p].bridge == bridge.num)
+			last = false;
+	list_for_each_entry_safe(entry, next, &priv->fdb, list) {
+		if (entry->bridge != bridge.num || (!last && entry->port != port))
+			continue;
+		list_del(&entry->list);
+		kfree(entry);
+	}
+out:
 	mutex_unlock(&priv->table_lock);
 }
 
@@ -510,8 +880,13 @@ static int rtl9303_pre_bridge_flags(struct dsa_switch *ds, int port,
 				    struct switchdev_brport_flags flags,
 				    struct netlink_ext_ack *extack)
 {
-	if (flags.mask & ~RTL9303_BR_FLAGS)
-		return -EOPNOTSUPP;
+	/* The bridge silently accepts EOPNOTSUPP as software capability.
+	 * Reject policy changes the forwarding chip cannot enforce.
+	 */
+	if (flags.val & flags.mask & ~RTL9303_BR_FLAGS) {
+		NL_SET_ERR_MSG_MOD(extack, "RTL9303 cannot enforce this bridge port flag");
+		return -EINVAL;
+	}
 	if (flags.mask & ~flags.val & (BR_FLOOD | BR_BCAST_FLOOD)) {
 		NL_SET_ERR_MSG_MOD(extack, "RTL9303 hardware bridges require unicast and broadcast flooding");
 		return -EINVAL;
@@ -545,14 +920,137 @@ static int rtl9303_bridge_flags(struct dsa_switch *ds, int port,
 static int rtl9303_vlan_filtering(struct dsa_switch *ds, int port, bool filtering,
 				  struct netlink_ext_ack *extack)
 {
-	if (!filtering)
+	struct rtl9303 *priv = ds->priv;
+	u8 bridge = priv->ports[port].bridge;
+	u32 changed = 0;
+	int p, ret;
+
+	if (!bridge)
 		return 0;
-	/* Do not silently keep hardware forwarding after bridge VLAN filtering
-	 * is enabled. A bridge created with filtering enabled falls back at join.
-	 */
-	NL_SET_ERR_MSG_MOD(extack,
-			   "Recreate the RTL9303 bridge with VLAN filtering enabled for software forwarding");
-	return -EBUSY;
+	mutex_lock(&priv->table_lock);
+	for (p = 0; p < RTL9303_PORTS; p++) {
+		if (priv->ports[p].bridge != bridge || priv->ports[p].filtering == filtering)
+			continue;
+		priv->ports[p].filtering = filtering;
+		changed |= BIT(p);
+	}
+	ret = changed ? rtl9303_apply_bridge(priv) : 0;
+	if (ret) {
+		for (p = 0; p < RTL9303_PORTS; p++)
+			if (changed & BIT(p))
+				priv->ports[p].filtering = !filtering;
+		rtl9303_rollback(priv);
+	}
+	mutex_unlock(&priv->table_lock);
+	return ret;
+}
+
+static int rtl9303_vlan_protocol(struct dsa_switch *ds, int port, u16 proto,
+				 struct netlink_ext_ack *extack)
+{
+	struct rtl9303 *priv = ds->priv;
+	u8 bridge = priv->ports[port].bridge;
+	u32 changed = 0;
+	u16 old_proto;
+	int p, ret;
+
+	if (!bridge)
+		return 0;
+	mutex_lock(&priv->table_lock);
+	old_proto = priv->ports[port].vlan_proto;
+	for (p = 0; p < RTL9303_PORTS; p++) {
+		if (priv->ports[p].bridge != bridge || priv->ports[p].vlan_proto == proto)
+			continue;
+		priv->ports[p].vlan_proto = proto;
+		changed |= BIT(p);
+	}
+	ret = changed ? rtl9303_apply_bridge(priv) : 0;
+	if (ret) {
+		for (p = 0; p < RTL9303_PORTS; p++)
+			if (changed & BIT(p))
+				priv->ports[p].vlan_proto = old_proto;
+		rtl9303_rollback(priv);
+	}
+	mutex_unlock(&priv->table_lock);
+	return ret;
+}
+
+static int rtl9303_vlan_update(struct dsa_switch *ds, int port,
+			       const struct switchdev_obj_port_vlan *vlan, bool add)
+{
+	struct dsa_port *dp = dsa_to_port(ds, port);
+	struct rtl9303 *priv = ds->priv;
+	struct rtl9303_port *state = &priv->ports[port];
+	struct rtl9303_vlan *cfg;
+	u32 old_members, old_untagged;
+	u16 old_pvid;
+	int ret;
+
+	/* The CPU link transports bridge VLANs inside its service tag. */
+	if (!dp->user || !vlan->vid || vlan->vid >= VLAN_VID_MASK)
+		return 0;
+	mutex_lock(&priv->table_lock);
+	if (!vlan->obj.orig_dev) {
+		u16 old_uppers = state->vlan_uppers;
+
+		if (add)
+			state->vlan_uppers++;
+		else if (state->vlan_uppers)
+			state->vlan_uppers--;
+		ret = 0;
+		if (state->filtering && (!!old_uppers != !!state->vlan_uppers))
+			ret = rtl9303_apply_bridge(priv);
+		if (ret) {
+			state->vlan_uppers = old_uppers;
+			rtl9303_rollback(priv);
+		}
+		goto out;
+	}
+	ret = 0;
+	if (vlan->obj.orig_dev != dp->user || !state->bridge)
+		goto out;
+	cfg = &priv->vlans[vlan->vid];
+	old_members = cfg->members;
+	old_untagged = cfg->untagged;
+	old_pvid = state->pvid;
+	if (add)
+		cfg->members |= BIT(port);
+	else
+		cfg->members &= ~BIT(port);
+	if (add && (vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED))
+		cfg->untagged |= BIT(port);
+	else
+		cfg->untagged &= ~BIT(port);
+	if (add && (vlan->flags & BRIDGE_VLAN_INFO_PVID))
+		state->pvid = vlan->vid;
+	else if (state->pvid == vlan->vid)
+		state->pvid = 0;
+	if (state->filtering && (cfg->members != old_members ||
+				 cfg->untagged != old_untagged || state->pvid != old_pvid) &&
+	    (priv->vlan_offload || rtl9303_vlan_offload_mask(priv)))
+		ret = rtl9303_apply_bridge(priv);
+	if (ret) {
+		cfg->members = old_members;
+		cfg->untagged = old_untagged;
+		state->pvid = old_pvid;
+		rtl9303_rollback(priv);
+	}
+out:
+	mutex_unlock(&priv->table_lock);
+	return ret;
+}
+
+static int rtl9303_vlan_add(struct dsa_switch *ds, int port,
+			    const struct switchdev_obj_port_vlan *vlan,
+			    struct netlink_ext_ack *extack)
+{
+	return rtl9303_vlan_update(ds, port, vlan, true);
+}
+
+static int rtl9303_vlan_del(struct dsa_switch *ds, int port,
+			    const struct switchdev_obj_port_vlan *vlan)
+{
+	return rtl9303_vlan_update(ds, port, vlan, false);
 }
 
 static void rtl9303_fast_age(struct dsa_switch *ds, int port)
@@ -643,14 +1141,91 @@ static int rtl9303_fdb_find(struct rtl9303 *priv, const unsigned char *addr,
 	return empty;
 }
 
+static int rtl9303_fdb_write(struct rtl9303 *priv, int port, const u8 *addr,
+			     u16 key, u16 vid, bool add)
+{
+	u32 entry[3];
+	int index;
+
+	index = rtl9303_fdb_find(priv, addr, key, add, entry);
+	if (index < 0)
+		return !add && index == -ENOENT ? 0 : index;
+	if (!add && ((entry[2] >> 20) & 0x3ff) != (u32)port)
+		return 0;
+	entry[0] = add ? get_unaligned_be32(addr) : 0;
+	entry[1] = add ? ((u32)get_unaligned_be16(addr + 4) << 16) | key : 0;
+	entry[2] = add ? BIT(31) | (port << 20) | (3 << 17) | BIT(14) | vid : 0;
+	return rtl9303_table(priv, 2, index / RTL9303_L2_ENTRIES,
+			     index % RTL9303_L2_ENTRIES, entry, 3, true);
+}
+
+static u16 rtl9303_fdb_key(struct rtl9303 *priv, const struct rtl9303_fdb_entry *entry,
+			   u32 vlan_offload, u16 *hw_vid)
+{
+	u32 bridge = 0, members;
+	int p;
+
+	*hw_vid = 0;
+	for (p = 0; p < RTL9303_PORTS; p++)
+		if (priv->ports[p].bridge == entry->bridge)
+			bridge |= BIT(p);
+	if (!bridge || (entry->port != priv->cpu_port && !(bridge & BIT(entry->port))))
+		return 0;
+
+	if (!priv->ports[__ffs(bridge)].filtering)
+		return RTL9303_FID_BASE + entry->bridge;
+	if (!entry->vid || entry->vid >= VLAN_VID_MASK)
+		return 0;
+	members = priv->vlans[entry->vid].members & bridge & vlan_offload;
+	if (!members || (entry->port != priv->cpu_port && !(members & BIT(entry->port))))
+		return 0;
+	*hw_vid = entry->vid;
+	return entry->vid;
+}
+
+/* Hold bridge/host entries across fallback and restore them as soon as
+ * their domain can use the hardware again. Remove old keys before adding
+ * new ones, since a customer's IVL key can otherwise alias a shared FID.
+ */
+static int rtl9303_fdb_sync(struct rtl9303 *priv, u32 vlan_offload)
+{
+	struct rtl9303_fdb_entry *entry;
+	u16 key, vid;
+	int ret;
+
+	list_for_each_entry(entry, &priv->fdb, list) {
+		key = rtl9303_fdb_key(priv, entry, vlan_offload, &vid);
+		if (!entry->key || entry->key == key)
+			continue;
+		ret = rtl9303_fdb_write(priv, entry->port, entry->addr, entry->key, 0, false);
+		if (ret)
+			return ret;
+		entry->key = 0;
+	}
+	list_for_each_entry(entry, &priv->fdb, list) {
+		key = rtl9303_fdb_key(priv, entry, vlan_offload, &vid);
+		if (!key || entry->key)
+			continue;
+		ret = rtl9303_fdb_write(priv, entry->port, entry->addr, key, vid, true);
+		if (ret)
+			return ret;
+		entry->key = key;
+	}
+	return 0;
+}
+
 static int rtl9303_fdb_update(struct dsa_switch *ds, int port,
 			      const unsigned char *addr, u16 vid,
 			      struct dsa_db db, bool add)
 {
 	struct rtl9303 *priv = ds->priv;
-	u32 entry[3];
-	u16 fid;
-	int index, ret;
+	struct rtl9303_fdb_entry *entry, *located = NULL;
+	struct rtl9303_fdb_entry desired = {
+		.port = port,
+		.vid = vid,
+	};
+	u16 key, hw_vid;
+	int ret = 0;
 
 	/* Standalone traffic is deliberately flooded to the external CPU.
 	 * There is no hardware bridge FID for DSA_DB_PORT host entries, so
@@ -659,34 +1234,54 @@ static int rtl9303_fdb_update(struct dsa_switch *ds, int port,
 	 */
 	if (db.type == DSA_DB_PORT)
 		return 0;
-	if (db.type != DSA_DB_BRIDGE)
+	if (db.type != DSA_DB_BRIDGE || !db.bridge.num || db.bridge.num > RTL9303_BRIDGES)
 		return -EOPNOTSUPP;
-	/* A VLAN-unaware bridge still reports its software PVID (normally 1).
-	 * The ASIC uses the private service VID and the bridge FID instead.
-	 */
-	if (br_vlan_enabled(db.bridge.dev) || !db.bridge.num ||
-	    db.bridge.num > RTL9303_BRIDGES)
-		return -EOPNOTSUPP;
-	fid = RTL9303_FID_BASE + db.bridge.num;
-	mutex_lock(&priv->table_lock);
-	index = rtl9303_fdb_find(priv, addr, fid, add, entry);
-	if (index < 0) {
-		ret = !add && index == -ENOENT ? 0 : index;
-		goto out;
+	desired.bridge = db.bridge.num;
+	guard(mutex)(&priv->table_lock);
+	list_for_each_entry(entry, &priv->fdb, list) {
+		if (entry->bridge == desired.bridge && entry->vid == vid &&
+		    ether_addr_equal(entry->addr, addr)) {
+			located = entry;
+			break;
+		}
 	}
-	/* A delayed delete for the old port must not delete a moved entry. */
-	if (!add && ((entry[2] >> 20) & 0x3ff) != (u32)port) {
-		ret = 0;
-		goto out;
+	if (!add) {
+		if (!located || located->port != port)
+			return 0;
+		if (located->key)
+			ret = rtl9303_fdb_write(priv, port, addr, located->key, 0, false);
+		if (!ret) {
+			list_del(&located->list);
+			kfree(located);
+		}
+		return ret;
 	}
-	entry[0] = add ? get_unaligned_be32(addr) : 0;
-	entry[1] = add ? ((u32)get_unaligned_be16(addr + 4) << 16) | fid : 0;
-	entry[2] = add ? BIT(31) | (port << 20) | (3 << 17) | BIT(14) : 0;
-	ret = rtl9303_table(priv, 2, index / RTL9303_L2_ENTRIES,
-			    index % RTL9303_L2_ENTRIES, entry, 3, true);
-out:
-	mutex_unlock(&priv->table_lock);
-	return ret;
+
+	key = rtl9303_fdb_key(priv, &desired, priv->vlan_offload, &hw_vid);
+	if (located && located->key && located->key != key) {
+		ret = rtl9303_fdb_write(priv, located->port, addr, located->key, 0, false);
+		if (ret)
+			return ret;
+		located->key = 0;
+	}
+	entry = located ?: kzalloc_obj(*entry);
+	if (!entry)
+		return -ENOMEM;
+	if (key)
+		ret = rtl9303_fdb_write(priv, port, addr, key, hw_vid, true);
+	if (ret) {
+		if (!located)
+			kfree(entry);
+		return ret;
+	}
+	ether_addr_copy(entry->addr, addr);
+	entry->key = key;
+	entry->port = port;
+	entry->vid = vid;
+	entry->bridge = desired.bridge;
+	if (!located)
+		list_add_tail(&entry->list, &priv->fdb);
+	return 0;
 }
 
 static int rtl9303_fdb_add(struct dsa_switch *ds, int port, const unsigned char *addr,
@@ -709,23 +1304,32 @@ static int rtl9303_fdb_dump(struct dsa_switch *ds, int port,
 	u32 entry[3];
 	int i, ret = 0;
 	u16 fid;
+	bool native;
 
 	mutex_lock(&priv->table_lock);
-	if (!priv->ports[port].bridge)
+	if (!priv->bridge_valid || !priv->ports[port].bridge)
+		goto out;
+	native = priv->vlan_offload & BIT(port);
+	if (priv->ports[port].filtering && !native)
 		goto out;
 	fid = RTL9303_FID_BASE + priv->ports[port].bridge;
 	for (i = 0; i < RTL9303_L2_ENTRIES + 64; i++) {
+		u16 key;
+
 		ret = rtl9303_table(priv, 2, i / RTL9303_L2_ENTRIES,
 				    i % RTL9303_L2_ENTRIES, entry, 3, false);
 		if (ret)
 			break;
 		if (!(entry[2] & BIT(31)) || (entry[0] & BIT(24)) ||
 		    (entry[2] & (BIT(30) | BIT(12))) ||
-		    ((entry[2] >> 20) & 0x3ff) != (u32)port || (entry[1] & 0xfff) != fid)
+		    ((entry[2] >> 20) & 0x3ff) != (u32)port)
+			continue;
+		key = entry[1] & VLAN_VID_MASK;
+		if (native ? !(priv->vlans[key].hw_members & BIT(port)) : key != fid)
 			continue;
 		put_unaligned_be32(entry[0], addr);
 		put_unaligned_be16(entry[1] >> 16, addr + 4);
-		ret = cb(addr, 0, !!(entry[2] & BIT(14)), data);
+		ret = cb(addr, native ? key : 0, !!(entry[2] & BIT(14)), data);
 		if (ret)
 			break;
 		cond_resched();
@@ -735,14 +1339,11 @@ out:
 	return ret;
 }
 
-/* Clean only our reserved forwarding domains, including stale static/MC
- * entries after a driver reload. Leave unrelated switch domains untouched.
- * The normal SRAM table and the enabled overflow CAM are both supported.
- */
+/* Clear entries for managed ports and stale service-domain keys. */
 static int rtl9303_fdb_reset(struct rtl9303 *priv)
 {
-	u32 entry[3];
-	int engine, i, p, ret;
+	u32 entry[3], mask = priv->user_mask | BIT(priv->cpu_port);
+	int engine, i, port, ret;
 	u16 fid;
 	bool owned;
 
@@ -755,10 +1356,13 @@ static int rtl9303_fdb_reset(struct rtl9303 *priv)
 				continue;
 			fid = entry[1] & 0xfff;
 			owned = fid > RTL9303_FID_BASE && fid <= RTL9303_FID_BASE + RTL9303_BRIDGES;
-			for (p = 0; p < RTL9303_PORTS && !owned; p++)
-				if (priv->user_mask & BIT(p))
-					owned = fid == rtl9303_vid(&priv->ds, p) ||
-						fid == (RTL9303_TX_VID_BASE | (priv->ds.index << 5) | p);
+			if (!owned && (fid & 0xf00) >= RTL9303_VID_BASE)
+				owned = ((fid >> 5) & 7) == priv->ds.index &&
+					(priv->user_mask & BIT(fid & 31));
+			port = (entry[2] >> 20) & 0x3ff;
+			if (!owned && !(entry[0] & BIT(24)) &&
+			    !(entry[2] & (BIT(30) | BIT(12))) && port < RTL9303_PORTS)
+				owned = mask & BIT(port);
 			if (!owned)
 				continue;
 			memset(entry, 0, sizeof(entry));
@@ -776,6 +1380,11 @@ static int rtl9303_port_mtu(struct dsa_switch *ds, int port, int mtu)
 	struct rtl9303 *priv = ds->priv;
 	u32 len = mtu + ETH_HLEN + 2 * VLAN_HLEN + ETH_FCS_LEN;
 
+	/* The external CPU path needs room for its private tag as well as
+	 * two customer tags.
+	 */
+	if (port == priv->cpu_port)
+		len += VLAN_HLEN;
 	if (len > RTL9303_MAX_FRAME)
 		return -EINVAL;
 	return regmap_update_bits(priv->map, RTL9303_MAC_MAX_LEN(port),
@@ -784,7 +1393,7 @@ static int rtl9303_port_mtu(struct dsa_switch *ds, int port, int mtu)
 
 static int rtl9303_port_max_mtu(struct dsa_switch *ds, int port)
 {
-	return RTL9303_MAX_FRAME - ETH_HLEN - 2 * VLAN_HLEN - ETH_FCS_LEN;
+	return RTL9303_MAX_FRAME - ETH_HLEN - 3 * VLAN_HLEN - ETH_FCS_LEN;
 }
 
 static int rtl9303_config_port(struct rtl9303 *priv, int port)
@@ -810,7 +1419,7 @@ static int rtl9303_config_port(struct rtl9303 *priv, int port)
 	/* Accept only service-tagged traffic from the CPU; user packets have
 	 * no recognized outer tag and receive their own service PVID.
 	 */
-	ret = regmap_update_bits(map, 0x8260 + port * 4, 0xf, cpu ? 7 : 0xb);
+	ret = regmap_update_bits(map, RTL9303_VLAN_AFT(port), 0xf, cpu ? 7 : 0xb);
 	if (ret)
 		return ret;
 	ret = regmap_update_bits(map, 0x82d8 + port * 4, GENMASK(27, 14),
@@ -829,11 +1438,13 @@ static int rtl9303_config_port(struct rtl9303 *priv, int port)
 	/* Keep customer data unchanged; outer tag insertion/removal follows
 	 * the VLAN membership/untag table. Force our chosen outer TPID.
 	 */
-	ret = regmap_update_bits(map, 0xce24 + port * 4, 0xff, BIT(2) | BIT(0));
+	ret = regmap_update_bits(map, RTL9303_TAG_STATUS(port), 0xff,
+				 RTL9303_TAG_C_KEEP_EGRESS | RTL9303_TAG_C_KEEP_INGRESS |
+				 (cpu ? FIELD_PREP(RTL9303_TAG_S_MODE, RTL9303_TAG_S_INSERT) : 0));
 	if (ret)
 		return ret;
-	ret = regmap_update_bits(map, 0xce98 + port * 4, 0x3f,
-				 (RTL9303_TPID_SLOT << 4) | BIT(0));
+	ret = regmap_update_bits(map, RTL9303_EGR_TPID_CTRL(port), 0x3f,
+				 (RTL9303_TPID_SLOT << 4) | RTL9303_ITPID_KEEP);
 	if (ret)
 		return ret;
 	ret = regmap_update_bits(map, 0x83c0 + (port / 16) * 4,
@@ -1025,6 +1636,7 @@ static int rtl9303_setup(struct dsa_switch *ds)
 	mask = priv->user_mask | BIT(priv->cpu_port);
 	ds->fdb_isolation = true;
 	ds->assisted_learning_on_cpu_port = true;
+	ds->configure_vlan_while_not_filtering = true;
 	ds->max_num_bridges = RTL9303_BRIDGES;
 	mutex_lock(&priv->table_lock);
 	for (i = 0; i < RTL9303_PORTS; i++) {
@@ -1034,8 +1646,16 @@ static int rtl9303_setup(struct dsa_switch *ds)
 		if (ret)
 			goto out;
 	}
-	ret = regmap_update_bits(priv->map, 0xc7ac + RTL9303_TPID_SLOT * 4,
+	ret = regmap_update_bits(priv->map, RTL9303_TAG_TPID(RTL9303_TPID_SLOT),
 				 GENMASK(31, 16), (u32)ETH_P_8021AD << 16);
+	if (ret)
+		goto out;
+	ret = regmap_update_bits(priv->map, RTL9303_TAG_TPID(RTL9303_C_TPID_SLOT),
+				 GENMASK(15, 0), ETH_P_8021Q);
+	if (ret)
+		goto out;
+	ret = regmap_update_bits(priv->map, RTL9303_TAG_TPID(RTL9303_AD_TPID_SLOT),
+				 GENMASK(15, 0), ETH_P_8021AD);
 	if (ret)
 		goto out;
 	ret = regmap_update_bits(priv->map, 0x9064, mask, mask);
@@ -1091,6 +1711,9 @@ static int rtl9303_setup(struct dsa_switch *ds)
 		if (ret)
 			goto out;
 	}
+	ret = rtl9303_vlan_reset(priv);
+	if (ret)
+		goto out;
 	ret = rtl9303_fdb_reset(priv);
 	if (ret)
 		goto out;
@@ -1100,9 +1723,14 @@ static int rtl9303_setup(struct dsa_switch *ds)
 	ret = rtl9303_apply_bridge(priv);
 	if (ret)
 		goto out;
+	ret = rtl9303_ivc_setup(priv);
+	if (ret)
+		goto out;
 	ret = regmap_update_bits(priv->map, RTL9303_MAC_CTRL(priv->cpu_port),
 				 RTL9303_MAC_RX_TX, RTL9303_MAC_RX_TX);
 out:
+	if (ret && priv->cpu_ivc && rtl9303_ivc_release(priv))
+		dev_err(ds->dev, "failed to release conduit VLAN conversion\n");
 	if (ret)
 		for (i = 0; i < RTL9303_PORTS; i++)
 			if (mask & BIT(i))
@@ -1293,6 +1921,7 @@ static const struct phylink_mac_ops rtl9303_mac_ops = {
 
 static const struct dsa_switch_ops rtl9303_switch_ops = {
 	.get_tag_protocol = rtl9303_tag_protocol,
+	.port_get_symmetric_vlan = rtl9303_get_symmetric_vlan,
 	.setup = rtl9303_setup,
 	.teardown = rtl9303_teardown,
 	.get_stats64 = rtl9303_get_stats64,
@@ -1302,6 +1931,9 @@ static const struct dsa_switch_ops rtl9303_switch_ops = {
 	.port_pre_bridge_flags = rtl9303_pre_bridge_flags,
 	.port_bridge_flags = rtl9303_bridge_flags,
 	.port_vlan_filtering = rtl9303_vlan_filtering,
+	.port_vlan_protocol = rtl9303_vlan_protocol,
+	.port_vlan_add = rtl9303_vlan_add,
+	.port_vlan_del = rtl9303_vlan_del,
 	.port_fast_age = rtl9303_fast_age,
 	.set_ageing_time = rtl9303_ageing_time,
 	.port_fdb_add = rtl9303_fdb_add,
@@ -1313,6 +1945,11 @@ static const struct dsa_switch_ops rtl9303_switch_ops = {
 	.port_change_mtu = rtl9303_port_mtu,
 	.port_max_mtu = rtl9303_port_max_mtu,
 };
+
+static void rtl9303_free_vlans(void *data)
+{
+	kvfree(data);
+}
 
 static int rtl9303_dsa_probe(struct platform_device *pdev)
 {
@@ -1351,12 +1988,20 @@ static int rtl9303_dsa_probe(struct platform_device *pdev)
 	priv->map = dev_get_regmap(dev->parent, NULL);
 	if (!priv->map)
 		return -ENODEV;
+	priv->vlans = kvcalloc(VLAN_N_VID, sizeof(*priv->vlans), GFP_KERNEL);
+	if (!priv->vlans)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(dev, rtl9303_free_vlans, priv->vlans);
+	if (ret)
+		return ret;
+	INIT_LIST_HEAD(&priv->fdb);
 	mutex_init(&priv->table_lock);
 	for (int port = 0; port < RTL9303_PORTS; port++)
 		spin_lock_init(&priv->stats[port].lock);
 	INIT_DELAYED_WORK(&priv->stats_work, rtl9303_stats_poll);
 	priv->ds.dev = dev;
 	priv->ds.priv = priv;
+	priv->ds.tagger_data = &priv->tag_data;
 	priv->ds.num_ports = RTL9303_PORTS;
 	priv->ds.ops = &rtl9303_switch_ops;
 	priv->ds.phylink_mac_ops = &rtl9303_mac_ops;

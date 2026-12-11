@@ -1,0 +1,62 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 10 Dec 2026 19:58:00 +0800
+Subject: [PATCH] net: dsa: mark RTL9303 frames only when the port offloads forwarding
+
+Allow the switch to keep a DSA bridge attachment while using host
+forwarding for a VLAN domain it cannot represent on the chip. Mark frames
+according to the forwarding state published by the switch driver.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+---
+--- /dev/null
++++ b/include/linux/dsa/rtl9303.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_DSA_RTL9303_H
++#define _LINUX_DSA_RTL9303_H
++
++#include <linux/types.h>
++
++struct rtl9303_tag_data {
++	u32 fwd_mask;
++};
++
++#endif
+--- a/net/dsa/tag_rtl9303_8021ad.c
++++ b/net/dsa/tag_rtl9303_8021ad.c
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-only
++#include <linux/dsa/rtl9303.h>
+ #include <linux/if_vlan.h>
+ 
+ #include "tag.h"
+@@ -28,6 +29,8 @@
+ 
+ static struct sk_buff *rtl9303_rcv(struct sk_buff *skb, struct net_device *dev)
+ {
++	const struct rtl9303_tag_data *data;
++	struct dsa_port *dp;
+ 	bool hw_vlan = skb_vlan_tag_present(skb);
+ 	__be16 proto = hw_vlan ? skb->vlan_proto : eth_hdr(skb)->h_proto;
+ 	u16 tci, vid;
+@@ -54,13 +57,12 @@
+ 	if (!skb->dev)
+ 		return NULL;
+ 	skb->priority = (tci & VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT;
+-	/* Multicast is delivered only to Linux for bridge snooping. Unicast
+-	 * and broadcast have already been forwarded to eligible bridge peers.
+-	 * DSA leaves dp->bridge unset when bridge_join requests fallback.
+-	 */
+-	if (!is_multicast_ether_addr(eth_hdr(skb)->h_dest) ||
+-	    is_broadcast_ether_addr(eth_hdr(skb)->h_dest))
+-		dsa_default_offload_fwd_mark(skb);
++	dp = dsa_user_to_port(skb->dev);
++	data = dp->ds->tagger_data;
++	/* Software-only domains must still be replicated by the bridge. */
++	skb->offload_fwd_mark = data && (READ_ONCE(data->fwd_mask) & BIT(dp->index)) &&
++			       (!is_multicast_ether_addr(eth_hdr(skb)->h_dest) ||
++				is_broadcast_ether_addr(eth_hdr(skb)->h_dest));
+ 	return skb;
+ }
+ 
