@@ -385,7 +385,8 @@ static void ppe_acl_key_arp(struct ppe_acl_slice *s, u32 key, u32 mask)
  */
 static int ppe_acl_parse_key(struct flow_rule *rule,
 			     struct netlink_ext_ack *extack,
-			     struct ppe_acl_slice *slice, __be16 *family)
+			     struct ppe_acl_slice *slice, __be16 *family,
+			     u64 extra_keys)
 {
 	struct ppe_acl_slice *s;
 	u8 sip_type, dip_type;
@@ -393,7 +394,7 @@ static int ppe_acl_parse_key(struct flow_rule *rule,
 	__be16 proto = 0;
 	int n = 0;
 
-	if (rule->match.dissector->used_keys & ~PPE_ACL_MATCH_KEYS) {
+	if (rule->match.dissector->used_keys & ~(PPE_ACL_MATCH_KEYS | extra_keys)) {
 		NL_SET_ERR_MSG_MOD(extack, "match key the classifier has no field for");
 		return -EOPNOTSUPP;
 	}
@@ -1249,6 +1250,153 @@ static int ppe_acl_udf_get(struct qca_ppe_priv *priv,
 	return 0;
 }
 
+struct ppe_acl_group *ppe_acl_bridge_add(struct qca_ppe_priv *priv,
+					 struct flow_rule *rule, int in, int out,
+					 u16 rx_vid, u16 tx_vid, u16 rx_cvid, u16 tx_cvid,
+					 int access_vsi, u32 mtu, const struct ethhdr *eth)
+{
+	struct ppe_acl_slice slice[PPE_ACL_MAX_SLICES] = {};
+	u32 action[PPE_ACL_ACTION_WORDS] = {};
+	struct ppe_acl_group *group;
+	struct flow_match_basic basic;
+	struct ppe_acl_slice *s;
+	__be16 family;
+	int n, i, ret;
+
+	n = ppe_acl_parse_key(rule, NULL, slice, &family,
+			      BIT_ULL(FLOW_DISSECTOR_KEY_META));
+	if (n < 0)
+		return ERR_PTR(n);
+	if (family != htons(ETH_P_IP) && family != htons(ETH_P_IPV6))
+		return ERR_PTR(-EOPNOTSUPP);
+
+	/* Match the ingress frame's customer tag independently of the private
+	 * DSA tag. The bridge may add or strip the customer tag on egress.
+	 */
+	s = ppe_acl_slice_get(slice, &n, PPE_ACL_TYPE_VLAN);
+	if (access_vsi >= 0) {
+		/* On a native access port, ingress translation assigns the
+		 * PVID before ACL lookup. Match that classified VLAN and VSI.
+		 */
+		if (access_vsi > FIELD_MAX(PPE_ACL_HPPE_VSI))
+			return ERR_PTR(-EOPNOTSUPP);
+		s->key[0] |= FIELD_PREP(PPE_ACL_CVID, tx_cvid);
+		s->mask[0] |= PPE_ACL_CVID;
+		s->key[1] |= FIELD_PREP(PPE_ACL_HPPE_VSI, access_vsi) | PPE_ACL_HPPE_VSI_VALID;
+		s->mask[1] |= PPE_ACL_HPPE_VSI | PPE_ACL_HPPE_VSI_VALID;
+	} else if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
+		s->key[1] |= FIELD_PREP(PPE_ACL_CTAG_FMT, PPE_ACL_TAG_UNTAGGED);
+		s->mask[1] |= PPE_ACL_CTAG_FMT;
+	}
+	if (rx_vid) {
+		/* The generic customer VLAN parser assumes a non-DSA port. */
+		s->key[1] &= ~PPE_ACL_STAG_FMT;
+		s->mask[1] &= ~PPE_ACL_STAG_FMT;
+		s->key[0] |= FIELD_PREP(PPE_ACL_HPPE_SVID, rx_vid);
+		s->mask[0] |= PPE_ACL_HPPE_SVID;
+	} else {
+		s->key[1] |= FIELD_PREP(PPE_ACL_STAG_FMT, PPE_ACL_TAG_UNTAGGED);
+		s->mask[1] |= PPE_ACL_STAG_FMT;
+	}
+
+	/* IPv4 leaves room to strengthen the flowtable match with both
+	 * Ethernet addresses. IPv6 uses all eight slices for the tuple,
+	 * ingress VLAN and IP controls.
+	 */
+	if (family == htons(ETH_P_IP)) {
+		s = ppe_acl_slice_get(slice, &n, PPE_ACL_TYPE_MAC_DA);
+		ppe_acl_mac_words(s->key, eth->h_dest);
+		s->mask[0] = U32_MAX;
+		s->mask[1] = PPE_ACL_MAC_HI;
+		s = ppe_acl_slice_get(slice, &n, PPE_ACL_TYPE_MAC_SA);
+		ppe_acl_mac_words(s->key, eth->h_source);
+		s->mask[0] = U32_MAX;
+		s->mask[1] = PPE_ACL_MAC_HI;
+	}
+
+	/* Keep fragmented traffic, TCP control traffic and oversized packets
+	 * on the bridge's normal ingress path.
+	 */
+	s = ppe_acl_slice_get(slice, &n, PPE_ACL_TYPE_IPMISC);
+	s->mask[1] |= PPE_ACL_L3_FRAG;
+	s->mask[1] |= family == htons(ETH_P_IP) ? PPE_ACL_IP4_OPTIONS :
+						 PPE_ACL_IP6_EXTENSIONS;
+	s->mask[0] |= FIELD_PREP(PPE_ACL_L3_LEN, mtu);
+	s->range = true;
+	flow_rule_match_basic(rule, &basic);
+	if (basic.key->ip_proto == IPPROTO_TCP)
+		s->mask[1] |= FIELD_PREP(PPE_ACL_TCP_FLAGS, TCPHDR_SYN | TCPHDR_FIN |
+							 TCPHDR_RST);
+
+	if (n > PPE_ACL_LIST_ENTRIES)
+		return ERR_PTR(-EOPNOTSUPP);
+
+	/* The bridge/FDB has selected the egress. The DSA conduit and the
+	 * native port still belong to separate PPE VSIs.
+	 */
+	action[0] = PPE_ACL_DEST_CHANGE_EN | PPE_ACL_ACT_BYPASS_EG_VSI |
+		    FIELD_PREP(PPE_ACL_DEST_TYPE, PPE_ACL_DEST_PORT_BMP) |
+		    FIELD_PREP(PPE_ACL_DEST_VALUE, BIT(out));
+	ppe_entry_set(action, PPE_ACL_ACT_SVID_EN_OFF, PPE_ACL_ACT_EN_LEN, 1);
+	if (tx_vid) {
+		ppe_entry_set(action, PPE_ACL_ACT_STAG_FMT_OFF,
+			      PPE_ACL_ACT_EN_LEN, PPE_ACL_ACT_TAG_KEEP);
+		ppe_entry_set(action, PPE_ACL_ACT_SVID_OFF, PPE_ACL_ACT_VID_LEN, tx_vid);
+	}
+	if (rx_cvid != tx_cvid) {
+		ppe_entry_set(action, PPE_ACL_ACT_CVID_EN_OFF, PPE_ACL_ACT_EN_LEN, 1);
+		if (tx_cvid) {
+			ppe_entry_set(action, PPE_ACL_ACT_CTAG_FMT_OFF,
+				      PPE_ACL_ACT_EN_LEN, PPE_ACL_ACT_TAG_KEEP);
+			ppe_entry_set(action, PPE_ACL_ACT_CVID_OFF, PPE_ACL_ACT_VID_LEN, tx_cvid);
+			if (access_vsi < 0)
+				ppe_entry_set(action, PPE_ACL_ACT_CPCP_EN_OFF,
+					      PPE_ACL_ACT_EN_LEN, 1);
+		}
+	}
+	group = kzalloc(sizeof(*group), GFP_KERNEL);
+	if (!group)
+		return ERR_PTR(-ENOMEM);
+
+	guard(mutex)(&priv->acl_lock);
+	ret = ppe_acl_alloc(priv, slice, n, group);
+	if (ret) {
+		kfree(group);
+		return ERR_PTR(ret);
+	}
+	for (i = 0; i < n; i++)
+		ppe_acl_slice_write(priv, group->index[i], &slice[i], action, BIT(in), 0);
+
+	return group;
+}
+
+void ppe_acl_bridge_del(struct qca_ppe_priv *priv, struct ppe_acl_group *group)
+{
+	guard(mutex)(&priv->acl_lock);
+	ppe_acl_free(priv, group);
+	kfree(group);
+}
+
+int ppe_acl_bridge_counters(struct qca_ppe_priv *priv,
+			    const struct ppe_acl_group *group,
+			    u64 *packets, u64 *bytes)
+{
+	u32 w[PPE_ACL_CNT_WORDS];
+	int i, ret;
+
+	*packets = 0;
+	*bytes = 0;
+	for (i = 0; i < group->nslices; i++) {
+		ret = regmap_bulk_read(priv->regmap, PPE_ACL_CNT(group->index[i]),
+				       w, ARRAY_SIZE(w));
+		if (ret)
+			return ret;
+		*packets += w[0];
+		*bytes += w[1] | (u64)(w[2] & 0xff) << 32;
+	}
+	return 0;
+}
+
 /* Place one parsed rule in the engine. Both uAPIs land here: the preference
  * is tc's for a filter and the location for an ethtool entry, and in each the
  * lower number is the stronger rule, which the engine expresses as the higher
@@ -1266,7 +1414,7 @@ static int ppe_acl_rule_add(struct qca_ppe_priv *priv, int port,
 	__be16 family;
 	u16 pri;
 
-	nslices = ppe_acl_parse_key(rule, extack, slice, &family);
+	nslices = ppe_acl_parse_key(rule, extack, slice, &family, 0);
 	if (nslices < 0)
 		return nslices;
 	udf = ppe_acl_parse_udf(fs, family, &u);

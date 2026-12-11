@@ -487,8 +487,11 @@
 #define   PPE_ACL_CVID			GENMASK(11, 0)	/* w0; range min */
 #define   PPE_ACL_CPCP			GENMASK(18, 16)	/* w0 */
 #define   PPE_ACL_CDEI			BIT(19)		/* w0 */
+#define   PPE_ACL_HPPE_SVID		GENMASK(31, 20)	/* w0 */
 #define   PPE_ACL_CTAG_FMT		GENMASK(6, 4)	/* w1 */
 #define   PPE_ACL_STAG_FMT		GENMASK(9, 7)	/* w1 */
+#define   PPE_ACL_HPPE_VSI		GENMASK(14, 10)	/* w1 */
+#define   PPE_ACL_HPPE_VSI_VALID	BIT(15)		/* w1 */
 /* The tag-format fields hold one frame format, not a bitmap of the formats a
  * key accepts: a key naming both the tagged and the priority-tagged encoding
  * matches neither.
@@ -513,6 +516,8 @@
 #define   PPE_ACL_L3_DSCP		GENMASK(31, 24)	/* w0 */
 #define   PPE_ACL_FIRST_FRAG		BIT(0)		/* w1 */
 #define   PPE_ACL_TCP_FLAGS		GENMASK(6, 1)	/* w1 */
+#define   PPE_ACL_IP4_OPTIONS		BIT(7)		/* w1 */
+#define   PPE_ACL_IP6_EXTENSIONS	GENMASK(14, 10)	/* w1 */
 #define   PPE_ACL_L3_TTL		GENMASK(9, 8)	/* w1: 0, 1, 255, other */
 #define     PPE_ACL_TTL_255		2
 #define   PPE_ACL_L3_FRAG		BIT(16)		/* w1 */
@@ -579,7 +584,11 @@
 /* The tag edit spans the action words and the C-tag priority straddles a word
  * boundary, so these are written by bit offset.
  */
+#define   PPE_ACL_ACT_BYPASS_EG_VSI	BIT(26)		/* word 0 */
 #define   PPE_ACL_ACT_CVID_EN_OFF	64
+#define   PPE_ACL_ACT_SVID_EN_OFF	50
+#define   PPE_ACL_ACT_STAG_FMT_OFF	51
+#define   PPE_ACL_ACT_SVID_OFF		52
 #define   PPE_ACL_ACT_CTAG_FMT_OFF	65
 #define   PPE_ACL_ACT_CVID_OFF		66
 #define   PPE_ACL_ACT_VID_LEN		12
@@ -1846,6 +1855,8 @@ struct qca_ppe_priv {
 	u32 vlan_filtering;
 	struct notifier_block netdev_nb;
 	struct notifier_block flow_switchdev_nb;
+	struct notifier_block bridge_acl_fdb_nb;
+	struct delayed_work bridge_acl_fdb_work;
 	u16 port_pvid[QCA_PPE_MAX_PORTS];
 	struct clk *ppe_clk;
 	struct clk *port_rx_clk[QCA_PPE_MAX_PORTS];
@@ -2053,6 +2064,16 @@ void ppe_debugfs_exit(struct qca_ppe_priv *priv);
 
 void ppe_acl_init(struct qca_ppe_priv *priv);
 void ppe_acl_exit(struct qca_ppe_priv *priv);
+struct flow_rule;
+struct ppe_acl_group;
+struct ppe_acl_group *ppe_acl_bridge_add(struct qca_ppe_priv *priv,
+					 struct flow_rule *rule, int in, int out,
+					 u16 rx_vid, u16 tx_vid, u16 rx_cvid, u16 tx_cvid,
+					 int access_vsi, u32 mtu, const struct ethhdr *eth);
+void ppe_acl_bridge_del(struct qca_ppe_priv *priv, struct ppe_acl_group *group);
+int ppe_acl_bridge_counters(struct qca_ppe_priv *priv,
+			    const struct ppe_acl_group *group,
+			    u64 *packets, u64 *bytes);
 int qca_ppe_cls_flower_add(struct dsa_switch *ds, int port,
 			   struct flow_cls_offload *cls, bool ingress);
 int qca_ppe_cls_flower_del(struct dsa_switch *ds, int port,
