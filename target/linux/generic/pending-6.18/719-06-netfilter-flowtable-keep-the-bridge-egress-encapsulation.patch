@@ -1,0 +1,63 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 10 Dec 2026 16:53:49 +0800
+Subject: [PATCH] netfilter: flowtable: keep the bridge egress encapsulation
+
+The bridge flowtable can offer tagged flows to hardware. When a flow
+falls back to software, the direct transmit path removes the ingress
+encapsulation and only rebuilds the Ethernet header. A tagged bridge
+port then receives untagged packets and can no longer forward the
+connection to the peer VLAN.
+
+Keep packet handling in the normal bridge path when the selected upper
+cannot supply all of the egress encapsulation. Continue refreshing the
+flowtable entry so hardware can still forward eligible flows. Preserve
+the software fast path when VLAN uppers already supply the encapsulation.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -442,6 +442,19 @@
+ 	return true;
+ }
+ 
++/* Direct transmit only adds the Ethernet header. The selected VLAN upper
++ * can add its own tags, but the normal bridge path is needed for any
++ * remaining encapsulation. Keep the flow available to hardware.
++ */
++static bool nf_flow_bridge_needs_stack(const struct nf_flowtable *flow_table,
++				       const struct flow_offload *flow,
++				       enum flow_offload_tuple_dir dir)
++{
++	return flow_table->type && flow_table->type->family == NFPROTO_BRIDGE &&
++	       flow->tuplehash[!dir].tuple.encap_num >
++	       flow->tuplehash[dir].tuple.port_vlans;
++}
++
+ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
+ 				   struct nf_flowtable *flow_table,
+ 				   struct flow_offload_tuple_rhash *tuplehash,
+@@ -472,6 +485,11 @@
+ 		return 0;
+ 	}
+ 
++	if (nf_flow_bridge_needs_stack(flow_table, flow, dir)) {
++		flow_offload_refresh(flow_table, flow, false);
++		return 0;
++	}
++
+ 	if (skb_try_make_writable(skb, thoff + ctx->hdrsize))
+ 		return -1;
+ 
+@@ -781,6 +799,11 @@
+ 		return 0;
+ 	}
+ 
++	if (nf_flow_bridge_needs_stack(flow_table, flow, dir)) {
++		flow_offload_refresh(flow_table, flow, false);
++		return 0;
++	}
++
+ 	if (skb_try_make_writable(skb, thoff + ctx->hdrsize))
+ 		return -1;
+ 
