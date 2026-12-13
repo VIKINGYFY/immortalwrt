@@ -29,6 +29,9 @@
 #define RTETH_838X_QM_PKT2CPU_INTPRI_CNT	3
 #define RTETH_838X_RMA_CTRL_0			(0x4300)
 #define RTETH_838X_RMA_CTRL_0_SLOW_TRAP		(2 << 2)
+/* two bits per address class: 0 forward, 1 drop, 2 trap, 3 flood */
+#define RTETH_838X_RMA_CTRL_0_LINK_LOCAL_TRAP	0x000200aa	/* OAM, 02, 03, 0E, 0X */
+#define RTETH_838X_RMA_CTRL_0_GROUP_FLOOD	0x003cff00	/* 10, 20, 21, 22, 1X, 2X */
 #define RTETH_838X_RMA_CTRL_1			(0x4304)
 #define RTETH_838X_RX_CHK_CRC_EN		BIT(3)
 #define RTETH_838X_TAG1_PROTO_MASK		GENMASK(15, 8)
@@ -133,21 +136,9 @@
 #define RTETH_930X_DMA_IF_TX_CUR_DESC_ADDR_CTRL	(0xE008)
 
 /* L2 features */
-#define RTETH_839X_TBL_ACCESS_L2_CTRL		(0x1180)
-#define RTETH_839X_TBL_ACCESS_L2_DATA(idx)	(0x1184 + ((idx) << 2))
-#define RTETH_838X_TBL_ACCESS_CTRL_0		(0x6914)
-#define RTETH_838X_TBL_ACCESS_DATA_0(idx)	(0x6918 + ((idx) << 2))
 
 #define RTETH_838X_EEE_TX_TIMER_GIGA_CTRL	(0xaa04)
 #define RTETH_838X_EEE_TX_TIMER_GELITE_CTRL	(0xaa08)
-
-#define RTETH_930X_L2_UNKN_UC_FLD_PMSK		(0x9064)
-#define RTETH_931X_L2_UNKN_UC_FLD_PMSK		(0xC8F4)
-
-#define RTETH_838X_L2_TBL_FLUSH_CTRL		(0x3370)
-#define RTETH_839X_L2_TBL_FLUSH_CTRL		(0x3ba0)
-#define RTETH_930X_L2_TBL_FLUSH_CTRL		(0x9404)
-#define RTETH_931X_L2_TBL_FLUSH_CTRL		(0xCD9C)
 
 /* MAC link state bits */
 #define RTETH_FORCE_EN				BIT(0)
@@ -162,7 +153,6 @@
 #define RTETH_931X_L2_NTFY_RING_CUR_ADDR	(0x09E0)
 #define RTETH_931X_L2_NTFY_CTRL			(0xCDC8)
 #define RTETH_838X_L2_CTRL_0			(0x3200)
-#define RTETH_838X_L2_CTRL_1			(0x3204)
 #define RTETH_839X_L2_CTRL_0			(0x3800)
 #define RTETH_930X_L2_CTRL			(0x8FD8)
 #define RTETH_931X_L2_CTRL			(0xC800)
@@ -202,6 +192,7 @@
 #define RTETH_RING_OWN_HW			BIT(0)
 #define RTETH_RING_WRAP				BIT(1)
 
+#define RTETH_RX_ALIGN_LEN			96
 #define RTETH_RX_RING_SIZE			128
 #define RTETH_RX_RINGS				2
 #define RTETH_TX_RING_SIZE			16
@@ -221,8 +212,8 @@
 #define RTETH_931X_MAX_FRAME			12288
 #define RTETH_SKB_FRAG_SIZE			1568
 #define RTETH_SKB_PAD				MAX(32, L1_CACHE_BYTES)
-#define RTETH_SKB_HEADROOM_FAST			(RTETH_SKB_PAD + NET_IP_ALIGN)
-#define RTETH_SKB_HEADROOM_SLOW			RTETH_SKB_PAD
+#define RTETH_SKB_HEADROOM_ALIGNED		(RTETH_SKB_PAD + NET_IP_ALIGN)
+#define RTETH_SKB_HEADROOM_UNALIGNED		RTETH_SKB_PAD
 
 /* Define page pool that holds 2KB fragments in 4KB pages and has 8 safety pages */
 #define RTETH_PPOOL_FRAG_SIZE			2048
@@ -268,6 +259,7 @@ struct rteth_rx_info {
 	struct napi_struct	napi;
 	struct page_pool	*pool;
 	struct sk_buff		*skb; /* unprocessed SKB from last receive loop */
+	bool			more; /* last RX descriptor indicated a continuation */
 	struct page		*page[RTETH_RX_RING_SIZE];
 	unsigned int		offset[RTETH_RX_RING_SIZE];
 };
@@ -294,6 +286,9 @@ struct rteth_ctrl {
 	spinlock_t		rx_lock;
 	struct rteth_rx_info	rx_info[RTETH_RX_RINGS];
 	struct rteth_rx_data	*rx_data;
+	unsigned int		rx_headroom;
+	struct sk_buff		*(*create_skb)(struct rteth_rx_info *rx, struct page *page,
+					       unsigned int offset, unsigned int frag_len);
 	bool			napi_enabled;
 	/* transmit handling */
 	dma_addr_t		tx_dma;
@@ -324,10 +319,9 @@ struct rteth_cfg {
 	int dma_rx_base;
 	int dma_tx_base;
 	int rst_glb_ctrl;
-	int skb_headroom;
+	bool align_jumbo_frags;	/* split frames need aligned RX buffers */
 	bool tx_queue_from_priority;
 	u32 mac_reg[RTETH_MAX_MAC_REGS];
-	int l2_tbl_flush_ctrl;
 	void (*confirm_disable_irqs)(struct rteth_ctrl *ctrl, unsigned long *rings);
 	void (*enable_rx_irq)(struct rteth_ctrl *ctrl, int ring);
 	void (*create_tx_header)(struct rteth_frag *frag, unsigned int dest_port, int prio);
