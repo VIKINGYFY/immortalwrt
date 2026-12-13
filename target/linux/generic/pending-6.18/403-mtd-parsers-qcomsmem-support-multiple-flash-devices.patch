@@ -1,4 +1,5 @@
 From: ViKing <viking.yfy@qq.com>
+Date: Sun, 13 Dec 2026 22:37:48 +0800
 Subject: [PATCH] mtd: parsers: qcomsmem: support multiple flash devices
 
 Qualcomm SMEM partition entries contain a which_flash selector in the last
@@ -14,6 +15,9 @@ compatibility with existing boards.
 This allows a single Qualcomm SMEM/MIBIB partition table to describe
 layouts such as SPI NOR plus QPIC NAND without relying on bootloader DT
 fixups.
+
+Refresh against Linux 6.18.66 and retain the 64-bit partition offset
+and size calculations.
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 ---
@@ -42,7 +46,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  select: false
  
-@@ -21,6 +22,15 @@ properties:
+@@ -21,6 +22,15 @@
    compatible:
      const: qcom,smem-part
  
@@ -58,7 +62,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  patternProperties:
    "^partition-[0-9a-z]+$":
      $ref: nvmem-cells.yaml
-@@ -35,6 +45,7 @@ examples:
+@@ -35,6 +45,7 @@
      flash {
          partitions {
              compatible = "qcom,smem-part";
@@ -98,7 +102,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  } __packed __aligned(4);
  
  /**
-@@ -63,6 +70,9 @@ static int parse_qcomsmem_part(struct mt
+@@ -63,6 +70,9 @@
  	struct smem_flash_pentry *pentry;
  	struct smem_flash_ptable *ptable;
  	struct mtd_partition *parts;
@@ -108,7 +112,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	char *name, *c;
  
  	if (IS_ENABLED(CONFIG_MTD_SPI_NOR_USE_4K_SECTORS)
-@@ -72,7 +82,26 @@ static int parse_qcomsmem_part(struct mt
+@@ -72,7 +82,26 @@
  		return -EINVAL;
  	}
  
@@ -136,7 +140,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	ptable = qcom_smem_get(SMEM_APPS, SMEM_AARM_PARTITION_TABLE, &len);
  	if (IS_ERR(ptable)) {
  		if (PTR_ERR(ptable) != -EPROBE_DEFER)
-@@ -119,8 +148,17 @@ static int parse_qcomsmem_part(struct mt
+@@ -119,8 +148,17 @@
  
  	for (i = 0; i < tmpparts; i++) {
  		pentry = &ptable->pentry[i];
@@ -156,7 +160,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	}
  
  	parts = kcalloc(numparts, sizeof(*parts), GFP_KERNEL);
-@@ -129,7 +167,8 @@ static int parse_qcomsmem_part(struct mt
+@@ -129,7 +167,8 @@
  
  	for (i = 0, j = 0; i < tmpparts; i++) {
  		pentry = &ptable->pentry[i];
@@ -166,13 +170,13 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			continue;
  
  		name = kstrdup(pentry->name, GFP_KERNEL);
-@@ -144,11 +183,12 @@ static int parse_qcomsmem_part(struct mt
+@@ -144,11 +183,12 @@
  
  		parts[j].name = name;
- 		parts[j].offset = le32_to_cpu(pentry->offset) * mtd->erasesize;
+ 		parts[j].offset = (u64)le32_to_cpu(pentry->offset) * mtd->erasesize;
 -		parts[j].mask_flags = pentry->attr;
 +		parts[j].mask_flags = pentry->attr1;
- 		parts[j].size = le32_to_cpu(pentry->length) * mtd->erasesize;
+ 		parts[j].size = (u64)le32_to_cpu(pentry->length) * mtd->erasesize;
 -		pr_debug("%d: %s offs=0x%08x size=0x%08x attr:0x%08x\n",
 +		pr_debug("%d: %s offs=0x%08x size=0x%08x attr:0x%02x flash:%u\n",
  			 i, pentry->name, le32_to_cpu(pentry->offset),

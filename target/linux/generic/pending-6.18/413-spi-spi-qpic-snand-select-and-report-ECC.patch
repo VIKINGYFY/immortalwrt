@@ -1,5 +1,5 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Mon, 30 Nov 2026 20:50:54 +0800
+Date: Sun, 13 Dec 2026 22:37:48 +0800
 Subject: [PATCH] spi: spi-qpic-snand: select and report ECC
 
 The SPI NAND minimum ECC requirement does not identify the QPIC layout
@@ -26,6 +26,8 @@ Link: https://github.com/openwrt/openwrt/pull/26453
 Link: https://git.kernel.org/linus/2a252105e03411e9a5fed78ad4a99e3b6dc98afd
 Link: https://github.com/VIKINGYFY/u-boot-2016/blob/54a2eb299d190abfabca58fe061bd7dcaa2e6c19/drivers/mtd/nand/qpic_nand.c
 
+Refresh against Linux 6.18.66 after the SPI NAND ECC backports.
+
 Merged from:
   413-spi-spi-qpic-snand-select-ECC-from-boot-layout.patch (5116da5d4bb)
   414-spi-spi-qpic-snand-describe-ecc-estimates.patch (06a4b09cc15)
@@ -34,7 +36,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/spi/spi-qpic-snand.c
 +++ b/drivers/spi/spi-qpic-snand.c
-@@ -245,63 +245,145 @@
+@@ -246,63 +246,145 @@
  	.free = qcom_spi_ooblayout_free,
  };
  
@@ -150,8 +152,9 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 -		ret = -EOPNOTSUPP;
 -		goto err_free_ecc_cfg;
 +		return -EOPNOTSUPP;
-+	}
-+
+ 	}
+ 
+-	switch (ecc_cfg->strength) {
 +	cwperpage = mtd->writesize / NANDC_STEP_SIZE;
 +	if (!cwperpage || mtd->writesize % NANDC_STEP_SIZE)
 +		return -EINVAL;
@@ -176,9 +179,8 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +			strength = bch8_fits ? 8 : 4;
 +			source = "OOB geometry";
 +		}
- 	}
- 
--	switch (ecc_cfg->strength) {
++	}
++
 +	switch (strength) {
  	case 4:
 -		ecc_cfg->ecc_mode = ECC_MODE_4BIT;
@@ -216,7 +218,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	snandc->qspi->oob_buf = kmalloc(mtd->writesize + mtd->oobsize,
  					GFP_KERNEL);
  	if (!snandc->qspi->oob_buf) {
-@@ -311,20 +393,20 @@
+@@ -312,20 +394,20 @@
  
  	memset(snandc->qspi->oob_buf, 0xff, mtd->writesize + mtd->oobsize);
  
@@ -244,7 +246,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	/*
  	 * Free the temporary BAM transaction allocated initially by
  	 * qcom_nandc_alloc(), and allocate a new one based on the
-@@ -338,7 +420,7 @@
+@@ -339,7 +421,7 @@
  	if (!snandc->bam_txn) {
  		dev_err(snandc->dev, "failed to allocate BAM transaction\n");
  		ret = -ENOMEM;
@@ -253,7 +255,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	}
  
  	ecc_cfg->cfg0 = FIELD_PREP(CW_PER_PAGE_MASK, (cwperpage - 1)) |
-@@ -388,13 +470,20 @@
+@@ -389,13 +471,20 @@
  	snandc->regs->erased_cw_detect_cfg_clr = cpu_to_le32(CLR_ERASED_PAGE_DET);
  	snandc->regs->erased_cw_detect_cfg_set = cpu_to_le32(SET_ERASED_PAGE_DET);
  
@@ -275,18 +277,18 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	kfree(snandc->qspi->oob_buf);
 +	snandc->qspi->oob_buf = NULL;
  err_free_ecc_cfg:
- 	kfree(ecc_cfg);
- 	return ret;
-@@ -406,6 +495,8 @@
- 	struct qpic_ecc *ecc_cfg = nand_to_ecc_ctx(nand);
- 
+ 	kfree(snandc->qspi->oob_buf);
+ 	snandc->qspi->oob_buf = NULL;
+@@ -411,6 +500,8 @@
+ 	kfree(snandc->qspi->oob_buf);
+ 	snandc->qspi->oob_buf = NULL;
  	snandc->qspi->ecc = NULL;
 +	kfree(snandc->qspi->oob_buf);
 +	snandc->qspi->oob_buf = NULL;
  	kfree(ecc_cfg);
  }
  
-@@ -689,8 +780,8 @@
+@@ -704,8 +795,8 @@
  			 * despite that it is inaccurate in most cases.
  			 */
  			if (stat && stat != ecc_cfg->strength)
