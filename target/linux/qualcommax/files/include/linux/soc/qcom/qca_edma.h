@@ -9,6 +9,8 @@
 #if IS_REACHABLE(CONFIG_QCOM_EDMA)
 int qca_edma_cpu_queues_to_host(struct net_device *conduit);
 int qca_edma_cpu_queues_to_ring(struct net_device *conduit, unsigned int ring);
+int qca_edma_fw_release(struct net_device *conduit);
+int qca_edma_fw_claim(struct net_device *conduit);
 #else
 static inline int qca_edma_cpu_queues_to_host(struct net_device *conduit)
 {
@@ -17,6 +19,16 @@ static inline int qca_edma_cpu_queues_to_host(struct net_device *conduit)
 
 static inline int qca_edma_cpu_queues_to_ring(struct net_device *conduit,
 					      unsigned int ring)
+{
+	return -ENODEV;
+}
+
+static inline int qca_edma_fw_release(struct net_device *conduit)
+{
+	return -ENODEV;
+}
+
+static inline int qca_edma_fw_claim(struct net_device *conduit)
 {
 	return -ENODEV;
 }

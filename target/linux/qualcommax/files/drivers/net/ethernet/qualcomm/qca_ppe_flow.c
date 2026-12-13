@@ -799,6 +799,17 @@ void ppe_flow_excep_init(struct qca_ppe_priv *priv)
 	}
 }
 
+void ppe_flow_tx_service_init(struct qca_ppe_priv *priv)
+{
+	/* EDMA names an egress port for frames the host has already routed.
+	 * Bypass flow lookup so an IPv6 frame cannot match the same rule twice.
+	 */
+	regmap_write(priv->regmap, PPE_SERVICE_TBL(QCA_EDMA_SC_PORT_TX),
+		     PPE_SC_BYP_FLOW_LOOKUP | PPE_SC_BYP_FLOW_ACTION |
+		     PPE_SC_BYP_FLOW_SERVICE_CODE);
+	regmap_write(priv->regmap, PPE_SERVICE_TBL(QCA_EDMA_SC_PORT_TX) + 4, 0);
+}
+
 void ppe_flow_init(struct qca_ppe_priv *priv)
 {
 	int type, dir;
@@ -829,6 +840,7 @@ void ppe_flow_init(struct qca_ppe_priv *priv)
 	}
 
 	ppe_flow_excep_init(priv);
+	ppe_flow_tx_service_init(priv);
 
 	/* The flow encoder stores the packet destination in the flow entry and the
 	 * packet source in the host entry. Keep the default source-key orientation

@@ -457,7 +457,7 @@ static int nss_flow_reject_at(enum nss_flow_reject why, int ret,
 void nss_flow_bind(struct nss_core *core)
 {
 	guard(mutex)(&nss_flow_lock);
-	nss_flow_core = core;
+	WRITE_ONCE(nss_flow_core, core);
 }
 
 /* The connection an offer belongs to.
@@ -787,9 +787,32 @@ static bool nss_flow_is_wireless(int ifindex)
 /* A connection this firmware may carry has a station or a redirected device
  * at one end; between two switch ports the switch carries it.
  */
-bool nss_flow_is_ours(int ifindex)
+static bool nss_flow_is_ours(int ifindex)
 {
 	return nss_flow_is_wireless(ifindex) || nss_redir_bound(ifindex);
+}
+
+/* PPE queries this under RCU. A flowtable offers the directions separately
+ * and engines can see the same offer in either order. Keep candidates on
+ * the normal host/NSS path until both directions have a firmware ACK.
+ */
+enum qca_ppe_fw_flow nss_flow_takes(struct flow_cls_offload *f)
+{
+	struct flow_offload *flow = nss_flow_of(f->cookie);
+	unsigned long key = (unsigned long)flow;
+	struct nss_core *core = READ_ONCE(nss_flow_core);
+	struct nss_flow_entry *entry;
+
+	entry = rhashtable_lookup(&nss_flow_table, &key, nss_flow_ht_params);
+	if (entry || nss_flow_is_ours(flow->tuplehash[0].tuple.iifidx) ||
+	    nss_flow_is_ours(flow->tuplehash[1].tuple.iifidx)) {
+		if (core && READ_ONCE(core->running) && entry &&
+		    READ_ONCE(entry->installed))
+			return QCA_PPE_FW_FLOW_INSTALLED;
+		return QCA_PPE_FW_FLOW_CANDIDATE;
+	}
+
+	return QCA_PPE_FW_FLOW_NONE;
 }
 
 /* Everything the firmware is told about one direction, out of that

@@ -184,10 +184,9 @@ static void ppe_port_cnt_enable(struct qca_ppe_priv *priv, int port)
  * alone leaves the write staged. Word 1 holds the counter enables and the
  * source profile and goes back unchanged.
  */
-static void ppe_port_mtu_write(struct qca_ppe_priv *priv, int port)
+static void ppe_port_mtu_write(struct qca_ppe_priv *priv, int port, u32 frame_size)
 {
 	u32 reg = PPE_MRU_MTU_CTRL(port, priv->data->mru_mtu_ctrl_stride);
-	u32 frame_size = priv->port_frame_size[port];
 	u32 w1;
 
 	lockdep_assert_held(&priv->mtu_lock);
@@ -214,7 +213,7 @@ static void ppe_ports_mtu_write(struct qca_ppe_priv *priv)
 
 	guard(mutex)(&priv->mtu_lock);
 	for (port = 0; port < priv->data->num_ports; port++)
-		ppe_port_mtu_write(priv, port);
+		ppe_port_mtu_write(priv, port, priv->port_frame_size[port]);
 }
 
 static void ppe_port_mtu_set(struct qca_ppe_priv *priv, int port,
@@ -222,7 +221,13 @@ static void ppe_port_mtu_set(struct qca_ppe_priv *priv, int port,
 {
 	guard(mutex)(&priv->mtu_lock);
 	priv->port_frame_size[port] = frame_size;
-	ppe_port_mtu_write(priv, port);
+	ppe_port_mtu_write(priv, port, frame_size);
+}
+
+void ppe_port_mru_mtu_set(struct qca_ppe_priv *priv, int port, u32 frame_size)
+{
+	guard(mutex)(&priv->mtu_lock);
+	ppe_port_mtu_write(priv, port, frame_size);
 }
 
 static int ppe_fdb_flush_vsi(struct qca_ppe_priv *priv, u32 vsi);
@@ -409,7 +414,7 @@ static void ppe_port_isolation_update(struct qca_ppe_priv *priv)
 /* The entry latches on the write to its last word: rewriting word 1 alone is
  * staged and never takes effect, so the whole entry is read and written back.
  */
-static void ppe_port_vsi_set(struct qca_ppe_priv *priv, int port, u32 vsi)
+void ppe_port_vsi_set(struct qca_ppe_priv *priv, int port, u32 vsi)
 {
 	u32 val[3];
 	int i;
@@ -1173,7 +1178,7 @@ static void qca_ppe_port_disable(struct dsa_switch *ds, int port)
 	ppe_port_queues_enable(priv, port, false);
 }
 
-static struct qca_ppe_bridge_vsi *
+struct qca_ppe_bridge_vsi *
 bridge_vsi_find(struct qca_ppe_priv *priv, struct net_device *br_dev)
 {
 	int i;
@@ -1214,6 +1219,7 @@ static void bridge_vsi_put(struct qca_ppe_priv *priv,
 	if (bvsi->refcount > 0)
 		return;
 
+	ppe_vp_bridge_down(priv, bvsi->br_dev);
 	ppe_flow_purge_vsi(priv, bvsi->vsi);
 	ppe_vsi_free(priv, bvsi->vsi);
 	bvsi->br_dev = NULL;
@@ -1263,6 +1269,7 @@ static int qca_ppe_port_bridge_join(struct dsa_switch *ds, int port,
 
 	ppe_port_vsi_set(priv, port, bvsi->vsi);
 	bridge_vsi_members_update(priv, bvsi);
+	ppe_vp_bridge_up(priv, bridge.dev);
 
 	return 0;
 }
@@ -3043,6 +3050,7 @@ void qca_ppe_port_mirror_del(struct dsa_switch *ds, int port,
 
 static const struct qca_edma_switch_ops qca_ppe_edma_ops = {
 	.flow_xmit = ppe_flow_xmit,
+	.vp_rx = ppe_vp_rx,
 };
 
 /* The QCA tag is what DSA and the conduit pass a port by; a frame the switch
@@ -3154,8 +3162,10 @@ int qca_ppe_fw_booted(struct net_device *conduit)
 
 	priv = ds_to_priv(conduit->dsa_ptr->ds);
 	ppe_qm_pri_map_init(priv);
+	ppe_qm_host_flow_init(priv);
 	ppe_flow_qos_init(priv);
 	ppe_flow_excep_init(priv);
+	ppe_flow_tx_service_init(priv);
 	ppe_ports_mtu_write(priv);
 
 	return 0;
@@ -3182,10 +3192,10 @@ int qca_ppe_fw_ports_set(struct net_device *conduit)
 EXPORT_SYMBOL_GPL(qca_ppe_fw_ports_set);
 
 /*
- * qca_ppe_fw_carrier_set - name the devices the NSS firmware forwards to
+ * qca_ppe_fw_carrier_set - query ownership of individual NSS flows
  * @conduit: the conduit of a qca-ppe switch
- * @carries: whether the firmware forwards to the device of an ifindex, or NULL
- *	     once it stops
+ * @takes: query for an installed rule or a candidate under RCU, or NULL
+ *	  once the firmware stops
  *
  * A routed flow from a switch port to such a device is the firmware's to
  * forward, but its frames still cross the switch's L3 stage, where a miss
@@ -3194,7 +3204,7 @@ EXPORT_SYMBOL_GPL(qca_ppe_fw_ports_set);
  * unchanged.
  */
 int qca_ppe_fw_carrier_set(struct net_device *conduit,
-			   bool (*carries)(int ifindex))
+			   enum qca_ppe_fw_flow (*takes)(struct flow_cls_offload *f))
 {
 	struct qca_ppe_priv *priv;
 
@@ -3203,9 +3213,8 @@ int qca_ppe_fw_carrier_set(struct net_device *conduit,
 		return -ENODEV;
 
 	priv = ds_to_priv(conduit->dsa_ptr->ds);
-	rcu_assign_pointer(priv->fw_carries, carries);
-	if (!carries)
-		synchronize_rcu();
+	rcu_assign_pointer(priv->fw_takes, takes);
+	synchronize_rcu();
 	ppe_flow_fw_purge(priv);
 
 	return 0;
@@ -3542,6 +3551,12 @@ static int qca_ppe_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_acl;
 
+	ret = ppe_vp_init(priv);
+	if (ret) {
+		ppe_flow_offload_exit(priv);
+		goto err_acl;
+	}
+
 	if (data->type == PPE_TYPE_IPQ6018)
 		ppe_ipq6018_mux_setup(priv);
 
@@ -3556,13 +3571,16 @@ static int qca_ppe_probe(struct platform_device *pdev)
 	}
 	ppe_debugfs_init(priv);
 	ppe_flow_debugfs_init(priv);
+	ppe_vp_debugfs_init(priv);
 
 	platform_set_drvdata(pdev, priv);
 
 	return 0;
 
 err_flow:
+	ppe_vp_stop(priv);
 	ppe_flow_offload_exit(priv);
+	ppe_vp_exit(priv);
 err_acl:
 	ppe_acl_exit(priv);
 	ppe_scheduler_exit(priv);
@@ -3575,11 +3593,13 @@ static void qca_ppe_remove(struct platform_device *pdev)
 
 	ppe_debugfs_exit(priv);
 	ppe_scheduler_unready(priv);
+	ppe_vp_stop(priv);
 	dsa_unregister_switch(&priv->ds);
 	/* After the switch is gone: unregistering its ports unbinds the
 	 * flowtable blocks, and the block release walks the flow table.
 	 */
 	ppe_flow_offload_exit(priv);
+	ppe_vp_exit(priv);
 	ppe_acl_exit(priv);
 	ppe_scheduler_exit(priv);
 }
@@ -3611,6 +3631,7 @@ static const struct ppe_data ipq8074_ppe_data = {
 	.num_ports		= 8,
 	.num_gmacs		= 6,
 	.mru_mtu_ctrl_stride	= 0x8,
+	.first_vport		= 64,
 	.loopback_port		= 7,
 	.bm_phy_end		= 13,
 	.bm_internal_start	= 14,

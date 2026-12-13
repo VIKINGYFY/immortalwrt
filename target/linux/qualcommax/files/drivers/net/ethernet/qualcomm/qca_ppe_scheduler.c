@@ -627,6 +627,18 @@ void ppe_qm_pri_map_init(struct qca_ppe_priv *priv)
 		regmap_write(priv->regmap, PPE_QM_UCAST_PRI_MAP(i), 0);
 }
 
+void ppe_qm_host_flow_init(struct qca_ppe_priv *priv)
+{
+	/* Naming the CPU port in the L2 entry enables its flow queue map. */
+	regmap_write(priv->regmap, PPE_IN_L2_SERVICE_TBL(PPE_SC_HOST_FLOW),
+		     PPE_IN_L2_SERVICE_DST_VALID |
+		     FIELD_PREP(PPE_IN_L2_SERVICE_DST_PORT, QCA_PPE_CPU_PORT));
+	ppe_qm_map_set(priv, QM_SERVICE_CODE_OFFSET + PPE_SC_HOST_FLOW,
+		       QCA_EDMA_FLOW_QUEUE, 0);
+	ppe_qm_map_set(priv, QM_SERVICE_CODE_OFFSET + BIT(8) + PPE_SC_HOST_FLOW,
+		       QCA_EDMA_FLOW_QUEUE, 0);
+}
+
 static void ppe_qm_init(struct qca_ppe_priv *priv)
 {
 	const struct ppe_data *d = priv->data;
@@ -675,6 +687,7 @@ static void ppe_qm_init(struct qca_ppe_priv *priv)
 		else
 			ppe_qm_map_set(priv, idx, 0, 0);
 	}
+	ppe_qm_host_flow_init(priv);
 
 	for (i = 0; i < PPE_MAX_CPU_CODES; i++)
 		ppe_qm_map_set(priv, QM_CPU_CODE_OFFSET + (1 << 8) + i, 0, 0);
@@ -1207,8 +1220,15 @@ static void ppe_l0_scheduler_init(struct qca_ppe_priv *priv)
 {
 	int i, j;
 
-	for (i = 0; i < ARRAY_SIZE(l0_port0); i++)
-		ppe_l0_entry_write(priv, &l0_port0[i]);
+	for (i = 0; i < ARRAY_SIZE(l0_port0); i++) {
+		struct l0_cfg c = l0_port0[i];
+
+		ppe_l0_entry_write(priv, &c);
+		if (c.queue < QCA_EDMA_FLOW_QUEUES) {
+			c.queue += QCA_EDMA_FLOW_QUEUE;
+			ppe_l0_entry_write(priv, &c);
+		}
+	}
 
 	for (i = 0; i < ARRAY_SIZE(port_l0); i++) {
 		const struct port_l0_params *p = &port_l0[i];
@@ -1881,6 +1901,16 @@ static u32 ppe_port_frame_len(struct qca_ppe_priv *priv, int port)
  */
 #define PPE_CPU_PORT_DL_QUEUE	(2 * PPE_FLOW_SPREAD_QUEUES)
 #define PPE_CPU_PORT_DL_NODE	1
+#define PPE_CPU_PORT_DL_QUEUES	(2 * PPE_FLOW_SPREAD_QUEUES)
+
+static bool ppe_cpu_port_dl_queue(u32 queue)
+{
+	if (queue >= QCA_EDMA_FLOW_QUEUE)
+		queue -= QCA_EDMA_FLOW_QUEUE;
+
+	return queue >= PPE_CPU_PORT_DL_QUEUE &&
+	       queue < PPE_CPU_PORT_DL_QUEUE + PPE_FLOW_SPREAD_QUEUES;
+}
 
 static u32 ppe_ac_bufs(struct qca_ppe_priv *priv, int port, u64 rate_bps,
 		       u32 limit, u32 ceiling)
@@ -2027,20 +2057,20 @@ static void __ppe_port_queue_limit_set_txn(struct qca_ppe_priv *priv, int port,
 	if (port == QCA_PPE_CPU_PORT) {
 		u32 def = ppe_ac_uni_default(priv);
 
-		/* Each band queue takes a quarter of the depth, as on a user
-		 * port.
+		/* The normal and flow queues share one L1 shaper and its
+		 * admission budget. Update that budget in the QoS transaction.
 		 */
 		if (sh->rate_bps)
-			w0 = ppe_ac_uni_static(priv, port, sh->rate_bps,
-					       sh->limit /
-					       PPE_FLOW_SPREAD_QUEUES,
-					       priv->data->qm_ceiling);
+			port_bufs = ppe_ac_bufs(priv, port, sh->rate_bps,
+						sh->limit, PPE_FLOW_SPREAD_QUEUES *
+						priv->data->qm_ceiling);
+		port_grp = ppe_ac_grp_get(priv, port, PPE_AC_GRP_PORT, port_bufs, tx);
+		if (port_bufs)
+			w0 = port_grp ? ppe_ac_uni_shared(priv, port_grp, port_bufs) :
+			     ppe_ac_uni_bufs(DIV_ROUND_UP(port_bufs, PPE_CPU_PORT_DL_QUEUES));
 
 		for (i = 0; i < port_l0[0].ucast_base; i++)
-			ppe_ac_uni_set_txn(priv, i,
-				       i >= PPE_CPU_PORT_DL_QUEUE &&
-				       i < PPE_CPU_PORT_DL_QUEUE +
-				       PPE_FLOW_SPREAD_QUEUES ? w0 : def, tx);
+			ppe_ac_uni_set_txn(priv, i, ppe_cpu_port_dl_queue(i) ? w0 : def, tx);
 		ppe_pause_update_txn(priv, tx);
 		return;
 	}
@@ -2256,11 +2286,11 @@ static void ppe_aqm_rebuild(struct qca_ppe_priv *priv)
 	a->ngroups = 0;
 
 	if (priv->shaper[QCA_PPE_CPU_PORT].rate_bps)
-		for (i = 0; i < PPE_FLOW_SPREAD_QUEUES; i++)
-			g = ppe_aqm_add(a, PPE_CPU_PORT_DL_QUEUE + i, g,
-					priv->shaper[QCA_PPE_CPU_PORT].rate_bps,
-					ppe_port_frame_len(priv,
-							   QCA_PPE_CPU_PORT));
+		for (j = 0; j <= QCA_EDMA_FLOW_QUEUE; j += QCA_EDMA_FLOW_QUEUE)
+			for (i = 0; i < PPE_FLOW_SPREAD_QUEUES; i++)
+				g = ppe_aqm_add(a, j + PPE_CPU_PORT_DL_QUEUE + i, g,
+						priv->shaper[QCA_PPE_CPU_PORT].rate_bps,
+						ppe_port_frame_len(priv, QCA_PPE_CPU_PORT));
 
 	/* Before the switch registers and after it goes, there is no tree. */
 	if (!priv->ds.dst)

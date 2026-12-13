@@ -475,7 +475,6 @@ static void nss_core_halt(struct nss_core *core)
 	if (!core->loaded)
 		return;
 
-	qca_ppe_fw_carrier_set(core->conduit, NULL);
 	writel(1, core->nphys + NSS_CORE_RESET_CTRL);
 
 	val = readl(core->misc_reset);
@@ -488,6 +487,9 @@ static void nss_core_halt(struct nss_core *core)
 
 	val |= NSS_MISC_RESET_FIRST << NSS_MISC_RESET_SHIFT(core->id);
 	writel(val, core->misc_reset);
+	readl(core->misc_reset);
+	qca_edma_fw_release(core->conduit);
+	qca_ppe_fw_carrier_set(core->conduit, NULL);
 
 	/* Wait out any message or frame already past its running check: the
 	 * rings and the lent table go below.
@@ -1054,6 +1056,17 @@ static int nss_core_boot(struct nss_core *core)
 	if (ret)
 		goto free;
 
+	ret = qca_edma_fw_claim(core->conduit);
+	if (ret)
+		goto rings;
+
+	/* Withdraw host virtual-port flows before the firmware takes the
+	 * receive queues that carry their exceptions.
+	 */
+	ret = qca_ppe_fw_carrier_set(core->conduit, nss_flow_takes);
+	if (ret)
+		goto edma_release;
+
 	nss_iface_bind(core);
 
 	core->loaded = true;
@@ -1114,12 +1127,6 @@ static int nss_core_boot(struct nss_core *core)
 	if (ret)
 		goto halt;
 
-	ret = qca_ppe_fw_carrier_set(core->conduit, nss_flow_is_ours);
-	if (ret) {
-		dev_err(core->dev, "flows not steered to the firmware: %d\n", ret);
-		goto halt;
-	}
-
 	nss_bridge_start(core);
 	if (core->pool_adaptive)
 		schedule_delayed_work(&core->pool_work, HZ);
@@ -1130,6 +1137,10 @@ halt:
 	nss_core_halt(core);
 	return ret;
 
+edma_release:
+	qca_edma_fw_release(core->conduit);
+rings:
+	nss_rings_stop(core);
 free:
 	nss_mem_free_all(core);
 clk:

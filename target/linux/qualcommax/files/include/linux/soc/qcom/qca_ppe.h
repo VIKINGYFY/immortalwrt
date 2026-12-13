@@ -8,9 +8,17 @@
 
 #include <linux/netdevice.h>
 
+struct flow_cls_offload;
+
+enum qca_ppe_fw_flow {
+	QCA_PPE_FW_FLOW_NONE,
+	QCA_PPE_FW_FLOW_CANDIDATE,
+	QCA_PPE_FW_FLOW_INSTALLED,
+};
+
 int qca_ppe_fw_booted(struct net_device *conduit);
 int qca_ppe_fw_ports_set(struct net_device *conduit);
 int qca_ppe_fw_carrier_set(struct net_device *conduit,
-			   bool (*carries)(int ifindex));
+			   enum qca_ppe_fw_flow (*takes)(struct flow_cls_offload *f));
 
 #endif /* __LINUX_SOC_QCOM_QCA_PPE_H__ */
