@@ -1,5 +1,5 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Wed, 09 Dec 2026 17:45:02 +0800
+Date: Sun, 13 Dec 2026 23:08:00 +0800
 Subject: [PATCH] net: ethernet: mtk: offload untagged RTL837x bridge flows
 
 Resolve the ingress conduit once for PPE selection and bridge
@@ -12,11 +12,14 @@ and preserve TTL on the L2 path. Offload untagged IPv4/IPv6
 between different RTL837x conduits in the same VLAN-unaware bridge
 on NETSYS v3.
 
+Refresh the classifier context for Linux 6.18.66. Keep the service VID
+and MAC checks before the IP flow can claim the hardware entry.
+
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/ethernet/mediatek/mtk_ppe.c
 +++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
-@@ -425,6 +425,20 @@
+@@ -427,6 +427,20 @@
  	}
  }
  
@@ -37,7 +40,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  int mtk_foe_entry_set_pppoe(struct mtk_eth *eth, struct mtk_foe_entry *entry,
  			    int sid)
  {
-@@ -991,6 +1005,7 @@
+@@ -1015,6 +1029,7 @@
  	flow_info->hash = hash;
  	flow_info->wed_index = entry->wed_index;
  	flow_info->wcid = entry->wcid;
@@ -45,7 +48,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	/* all subflows of a bridge entry come from one station */
  	entry->rx_wed_index = rx_wed_index;
-@@ -1025,6 +1040,18 @@
+@@ -1049,6 +1064,18 @@
  	__mtk_foe_entry_commit(ppe, &flow_info->data, hash);
  }
  
@@ -64,7 +67,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash,
  			 int rx_wed_index, u16 rx_wcid)
  {
-@@ -1041,7 +1068,28 @@
+@@ -1065,7 +1092,28 @@
  	int dscp;
  	u8 *tag;
  
@@ -93,7 +96,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	/* An untagged access frame does not expose its bridge PVID to PPE.
  	 * Do not bind it using a MAC-only key shared by distinct VLANs.
  	 */
-@@ -1066,6 +1114,12 @@
+@@ -1090,6 +1138,12 @@
  	dscp = mtk_ppe_skb_dscp(skb);
  
  	hlist_for_each_entry_safe(entry, n, head, list) {
@@ -105,8 +108,8 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +
  		if (found ||
  		    !mtk_flow_entry_match(ppe->eth, entry, &foe, entry_len)) {
- 			if (entry->hash != 0xffff)
-@@ -1088,11 +1142,9 @@
+ 			if (entry->hash == hash)
+@@ -1112,11 +1166,9 @@
  	if (found)
  		goto out;
  
@@ -118,7 +121,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	switch (skb->protocol) {
  #if IS_ENABLED(CONFIG_NET_DSA)
  	case htons(ETH_P_XDSA):
-@@ -1100,6 +1152,8 @@
+@@ -1124,6 +1176,8 @@
  			goto out;
  
  		switch (skb->dev->dsa_ptr->tag_ops->proto) {
@@ -129,7 +132,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  				tag += 4;
 --- a/drivers/net/ethernet/mediatek/mtk_ppe.h
 +++ b/drivers/net/ethernet/mediatek/mtk_ppe.h
-@@ -146,6 +146,7 @@
+@@ -147,6 +147,7 @@
  	u8 dest_mac[ETH_ALEN];
  	u8 src_mac[ETH_ALEN];
  	u16 vlan;
@@ -137,7 +140,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	struct {} key_end;
  
-@@ -319,6 +320,7 @@
+@@ -320,6 +321,7 @@
  	u16 hash;
  	u16 wcid;
  	u16 rx_wcid;
@@ -145,7 +148,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	struct mtk_foe_entry data;
  	struct rhash_head node;
  	unsigned long cookie;
-@@ -412,6 +414,8 @@
+@@ -413,6 +415,8 @@
  			  int port);
  int mtk_foe_entry_set_vlan(struct mtk_eth *eth, struct mtk_foe_entry *entry,
  			   int vid);
