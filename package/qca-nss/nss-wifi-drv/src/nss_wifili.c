@@ -357,7 +357,7 @@ int nss_wifi_pdev_register(int id, const struct nss_wifi_pdev *pdev)
 	/* Complete the ring handover before mac80211 restores interfaces.
 	 * The restart worker takes the WiFiLi mutex, so wait outside it.
 	 */
-	if (core)
+	if (core && READ_ONCE(core->wifi_on))
 		nss_core_resume(core);
 
 	return 0;
@@ -2878,6 +2878,11 @@ static void nss_wifili_soc_stop(struct nss_core *core,
 	ret = nss_wifili_soc_msg(core, soc, NSS_WIFILI_SOC_RESET_MSG, NULL, 0);
 	dev_info(core->dev, "wifili %u: stopped, reset rc %d\n",
 		 nss_wifili_soc_ifnum(soc), ret);
+	/* The descriptor pages cannot be released to a running image that
+	 * has not confirmed relinquishing its rings.
+	 */
+	if (ret)
+		nss_core_fault(core);
 
 	soc->started = false;
 	core->wifili_started = nss_wifili_any_started();
@@ -3067,8 +3072,6 @@ static int nss_wifili_soc_start(struct nss_core *core,
 		if (ret)
 			goto out;
 	}
-	core->wifili_probed = true;
-
 	for (i = 0; i < soc->pdevs; i++) {
 		int if_num;
 
@@ -3143,13 +3146,13 @@ static int nss_wifili_soc_start(struct nss_core *core,
 		if (ifnum == NSS_INTERFACE_WIFILI)
 			core->mesh_capable = core->fw->mesh &&
 					     nss_mesh_probe(core);
-		core->wifi_on = true;
 
 		if (first) {
 			ret = nss_wifili_vdev_next_hop(core);
 			seq_printf(s, "%-14s rc %d\n", "next hop:", ret);
 			if (ret)
 				goto out;
+			core->wifili_probed = true;
 		}
 
 		/* Ask for the statistics push. The firmware raises no wifili
@@ -3235,28 +3238,34 @@ void nss_wifili_halted(struct nss_core *core)
 static int nss_wifili_start_locked(struct nss_core *core, struct seq_file *s)
 {
 	struct nss_wifili_soc *soc;
-	int i, ret, error = 0, instances = 0;
+	int i, ret, error = 0;
 
 	guard(mutex)(&core->lock);
-	if (!core->running)
+	if (!core->online)
 		return -ENODEV;
 
+	/* A bus can arrive after the other one is already forwarding. Only
+	 * take complete ring sets. Registration invokes this same path.
+	 */
+	WRITE_ONCE(core->wifi_on, true);
 	for (i = 0; i < ARRAY_SIZE(nss_wifili_socs); i++) {
 		soc = &nss_wifili_socs[i];
-		if (!soc->used)
+		if (!nss_wifili_described(soc) || soc->started)
 			continue;
-		instances++;
-		if (soc->started)
-			continue;
-		ret = nss_wifili_described(soc) ?
-			nss_wifili_soc_start(core, soc, s) : -EAGAIN;
+		ret = nss_wifili_soc_start(core, soc, s);
+		/* Only retry transient local resource failures after teardown.
+		 * A lost command has already stopped the core.
+		 */
+		if ((ret == -ENOMEM || ret == -EBUSY || ret == -EAGAIN) &&
+		    READ_ONCE(core->online))
+			ret = nss_wifili_soc_start(core, soc, s);
 		soc->last_error = ret;
 		if (ret && !error)
 			error = ret;
 		seq_printf(s, "instance: %u rc %d\n",
 			   nss_wifili_soc_ifnum(soc), ret);
 	}
-	return error ?: (instances == nss_wifili_expected() ? 0 : -EAGAIN);
+	return error;
 }
 
 int nss_wifili_start(struct seq_file *s)
@@ -3276,7 +3285,8 @@ void nss_wifili_resume(struct nss_core *core)
 	if (!core->wifi_on)
 		return;
 	ret = nss_wifili_start_locked(core, &s);
-	dev_info(core->dev, "Wi-Fi data plane resume: %d\n", ret);
+	if (ret)
+		dev_err(core->dev, "Wi-Fi data plane start failed: %d\n", ret);
 }
 
 /* Count enabled physical targets on the selected buses, including a PCI
@@ -3328,10 +3338,10 @@ ssize_t nss_wifili_state(struct nss_core *core, char *buf)
 	for (i = 0; i < ARRAY_SIZE(nss_wifili_peer_tbl); i++)
 		peers += !!nss_wifili_peer_tbl[i].mem;
 	rings_ready = registered == expected && described == expected;
-	ready = core->running && rings_ready && started == expected;
+	ready = core->online && rings_ready && started == expected;
 	len = sysfs_emit(buf,
 		"running=%u expected=%u registered=%u described=%u started=%u rings_ready=%u ready=%u vdevs=%u peers=%u wlan=%u vdev_errors=%u\n",
-		core->running, expected, registered, described, started,
+		core->online, expected, registered, described, started,
 		rings_ready, ready, vdevs, peers, nss_wlan, vdev_errors);
 	for (i = 0; i < ARRAY_SIZE(nss_wifili_socs); i++) {
 		soc = &nss_wifili_socs[i];

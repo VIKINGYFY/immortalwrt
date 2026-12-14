@@ -313,8 +313,6 @@ struct nss_msg {
 	dma_addr_t dma;
 	struct mutex lock;
 	struct completion done;
-	/* A timed-out request still owns the buffer. */
-	bool lost;
 };
 
 struct nss_core;
@@ -401,14 +399,15 @@ struct nss_core {
 	/* Only the first SOS from a released image can finish its boot. */
 	spinlock_t state_lock;
 	bool booting;
-	bool running;
+	bool running;		/* The command ring can accept messages. */
+	bool online;		/* Both connection tables are usable. */
 	bool wifili_probed;
 	bool wifili_started;
 	bool mesh_capable;
 	bool clocks_on;
 	/* Asked to run: set and cleared through debugfs, cleared by faults. */
 	bool up;
-	/* Wi-Fi was started on this core, so a restart starts it again. */
+	/* WiFiLi is requested, including for radios that register late. */
 	bool wifi_on;
 	bool faulted;
 	u32 faults;
