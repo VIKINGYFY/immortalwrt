@@ -4,37 +4,6 @@
 START=19
 USE_PROCD=1
 
-PENDING=/etc/nss-wifi.pending
-LOCK=/var/run/nss-wifi-start.lock
-
-wifi_set_vlan_host() {
-	local ap_vlan="$1" wlan="$2" params=/sys/module/ath11k/parameters
-
-	[ "$ap_vlan" -ne 0 ] || return 0
-	if [ -e "$params/ap_vlan_host" ]; then
-		printf '%s\n' "$ap_vlan" > "$params/ap_vlan_host" && return 0
-	elif [ "$wlan" -eq 0 ]; then
-		# A host-only driver without NSS uses the original radio parameters.
-		echo 0 > "$params/frame_mode" && echo 1 > "$params/crypto_mode" && return 0
-	fi
-	logger -t nss-wifi "cannot select host WLAN mode for AP VLAN"
-	return 1
-}
-
-wifi_load_host() {
-	local ap_vlan="$1"
-
-	if nss_module_present ath11k; then
-		modprobe ath11k 2>/dev/null
-		if ! wifi_ath11k_probed; then
-			wifi_set_vlan_host "$ap_vlan" 0 || return 1
-		fi
-	fi
-	nss_module_present ath11k_ahb && modprobe ath11k_ahb 2>/dev/null
-	nss_module_present ath11k_pci && modprobe ath11k_pci 2>/dev/null
-	return 0
-}
-
 nss_module_present() {
 	local file
 
@@ -59,8 +28,6 @@ wifi_ath11k_probed() {
 	return 1
 }
 
-# A multi-profile build can include ath11k but omit it from this image.
-# Check both the installed integration and the physical, enabled targets.
 # Keep crash dumps available without holding AHB recovery until userspace
 # releases an inline dump (up to five minutes on an unattended router).
 wifi_prepare_recovery() {
@@ -80,10 +47,11 @@ wifi_prepare_recovery() {
 	return 0
 }
 
+# Select only installed, enabled targets within the firmware address range.
 nss_wlan_buses() {
 	local node status vendor device start end flags wlan=0
 
-	if [ "$(cat /usr/share/nss-wifi/wlan 2>/dev/null)" != 1 ] ||
+	if [ "$integrated" != 1 ] ||
 	   ! nss_module_present ath11k; then
 		echo 0
 		return
@@ -101,10 +69,11 @@ nss_wlan_buses() {
 	fi
 	if nss_module_present ath11k_pci; then
 		for node in /sys/bus/pci/devices/*; do
-			read -r vendor < "$node/vendor" 2>/dev/null || continue
-			read -r device < "$node/device" 2>/dev/null || continue
+			[ -r "$node/vendor" ] || continue
+			read -r vendor 2>/dev/null < "$node/vendor" || continue
+			read -r device 2>/dev/null < "$node/device" || continue
 			[ "$vendor:$device" = 0x17cb:0x1104 ] || continue
-			read -r start end flags < "$node/resource" || continue
+			read -r start end flags 2>/dev/null < "$node/resource" || continue
 			[ "$((start))" -le 4294967295 ] || continue
 			wlan=$((wlan | 2))
 		done
@@ -159,161 +128,125 @@ nss_state_has() {
 	return 1
 }
 
-nss_start() {
-	local dir fw i token wlan ap_vlan=0
+# rc.common serializes service actions with procd's per-service lock.
+# Only the module loader needs a temporary directory, never a boot record.
+nss_load() {
+	local modules ret=0
 
+	[ ! -e "$dir/state" ] || return 0
+	modules=$(mktemp -d /tmp/nss-wifi.XXXXXX) || return 1
+	# OpenWrt modprobe ignores arguments after the module name.
+	printf 'nss-wifi-drv wlan=%s\n' "$1" > "$modules/nss-wifi" &&
+		kmodloader "$modules/" || ret=$?
+	rm -f "$modules/nss-wifi"
+	rmdir "$modules"
+	[ "$ret" = 0 ] && [ -e "$dir/state" ]
+}
+
+nss_boot() {
+	local wlan="$1" fw params=/sys/module/nss_wifi_drv/parameters
+
+	fw=$(uci -q get nss-wifi.general.firmware) || return 1
+	case "$fw" in
+		11.4|12.5) ;;
+		*) logger -t nss-wifi "unsupported firmware line $fw"; return 1 ;;
+	esac
+	nss_load "$wlan" || return 1
+	[ "$(cat "$params/wlan")" = "$wlan" ] || return 1
+	if nss_state_has running=1; then
+		[ "$(cat "$params/firmware")" = "$fw" ]
+		return $?
+	fi
+	printf %s "$fw" > "$params/firmware" || return 1
+	/usr/share/nss-wifi/flowtable.sh || return 1
+	# A successful boot includes both connection tables. Keep ath11k on
+	# host rings until firmware has passed this point.
+	echo 1 > "$dir/boot" && nss_state_has running=1
+}
+
+wifi_load_buses() {
+	local bus module ret=0
+
+	for bus in ahb pci; do
+		module=ath11k_$bus
+		nss_module_present "$module" || continue
+		modprobe "$module" || ret=1
+	done
+	return "$ret"
+}
+
+# Explicit host mode and builds without WLAN integration have no WiFiLi
+# handover. A dynamic AP VLAN needs raw frames and software crypto.
+wifi_host() {
+	nss_module_present ath11k || return 0
+	modprobe ath11k || return 1
+	if ! wifi_ath11k_probed; then
+		if [ "$integrated" = 1 ]; then
+			echo 0 > "$params/nss_offload" || return 1
+			echo "$ap_vlan" > "$params/ap_vlan_host" || return 1
+		elif [ "$ap_vlan" -ne 0 ]; then
+			echo 0 > "$params/frame_mode" || return 1
+			echo 1 > "$params/crypto_mode" || return 1
+		fi
+	fi
+	wifi_load_buses
+}
+
+nss_start() {
+	local wlan
+
+	wlan=$(nss_wlan_buses)
+	wlan=$((wlan & ~ap_vlan))
+	if [ "$wlan" -ne 0 ] && wifi_ath11k_probed; then
+		# Never transfer a live radio between ring owners.
+		nss_state_has running=1 && [ "$(cat "$params/nss_offload")" = Y ] ||
+			return 1
+	fi
+	if [ "$((wlan & 1))" -ne 0 ]; then
+		wifi_prepare_recovery || return 1
+	fi
+	nss_boot "$wlan" || return 1
+	if [ "$wlan" -eq 0 ]; then
+		wifi_host
+		return $?
+	fi
+
+	modprobe ath11k || return 1
+	if ! wifi_ath11k_probed; then
+		echo "$ap_vlan" > "$params/ap_vlan_host" || return 1
+		echo 2 > "$params/frame_mode" || return 1
+		echo 1 > "$params/nss_offload" || return 1
+	fi
+
+	# Arm WiFiLi before probe. Each bus completes its handover when the
+	# last radio registers, including a PCI device that appears late.
+	echo 1 > "$dir/wifi_start" && wifi_load_buses
+}
+
+start_service() {
+	local dir=/sys/bus/platform/devices/39000000.nss
+	local params=/sys/module/ath11k/parameters
+	local integrated enabled ap_vlan=0
+
+	enabled=$(uci -q get nss-wifi.general.offload) || return 1
+	if nss_state_has ready=1; then
+		[ "$enabled" = 1 ] ||
+			logger -t nss-wifi "offload is running, reboot to apply the changed setting"
+		return 0
+	fi
+	read -r integrated < /usr/share/nss-wifi/wlan || return 1
 	if nss_module_present ath11k && config_load wireless; then
 		config_foreach wifi_ap_vlan wifi-iface
 	fi
 
-	dir=/sys/bus/platform/devices/39000000.nss
-	# Check before touching pending or boot: repeated service actions must
-	# leave an already healthy data plane and its boot guard intact.
-	if nss_state_has ready=1; then
-		[ "$(uci -q get nss-wifi.general.offload)" = 1 ] ||
-			logger -t nss-wifi "offload is running; reboot to apply the changed setting"
-		return 0
-	fi
-	if nss_state_has running=1; then
-		logger -t nss-wifi "core is running with incomplete WLAN state; reboot to recover"
-		return 1
-	fi
-	[ "$(uci -q get nss-wifi.general.offload)" = 1 ] || {
-		wifi_load_host "$ap_vlan"
+	if [ "$enabled" != 1 ]; then
+		wifi_host
 		return $?
+	fi
+	nss_start || {
+		logger -t nss-wifi "NSS startup failed, check core and WLAN state"
+		return 1
 	}
-	[ -e "$PENDING" ] && {
-		logger -t nss-wifi "offload skipped: $(cat "$PENDING"); remove $PENDING to retry after reboot"
-		wifi_load_host "$ap_vlan"
-		return $?
-	}
-	wlan=$(nss_wlan_buses)
-	if [ "$((wlan & ap_vlan))" -ne 0 ]; then
-		wlan=$((wlan & ~ap_vlan))
-		logger -t nss-wifi "dynamic AP VLAN host WLAN buses=$ap_vlan, NSS WLAN buses=$wlan"
-	fi
-	if [ "$wlan" -ne 0 ] && wifi_ath11k_probed; then
-		logger -t nss-wifi "WLAN already probed; reboot to select offload"
-		return 1
-	fi
-	token="$(cat /proc/sys/kernel/random/boot_id):$$"
-	echo "$token" > "$PENDING"
-	sync
-	# OpenWrt modprobe ignores arguments after the module name. The
-	# directory loader applies parameters while resolving dependencies.
-	mkdir "$LOCK/modules" || return 1
-	# The driver sizes its descriptor and payload pools from physical RAM.
-	printf 'nss-wifi-drv wlan=%s\n' "$wlan" > "$LOCK/modules/nss-wifi"
-	kmodloader "$LOCK/modules/" 2>/dev/null
-	rm -f "$LOCK/modules/nss-wifi"
-	rmdir "$LOCK/modules"
-	[ -e "$dir/state" ] || {
-		logger -t nss-wifi "no NSS core; using the host path"
-		rm -f "$PENDING"
-		wifi_load_host "$ap_vlan"
-		return $?
-	}
-	if [ "$(cat /sys/module/nss_wifi_drv/parameters/wlan)" != "$wlan" ]; then
-		logger -t nss-wifi "WLAN bus selection already fixed; reboot to apply it"
-		return 1
-	fi
-	fw=$(uci -q get nss-wifi.general.firmware) &&
-		printf %s "$fw" > /sys/module/nss_wifi_drv/parameters/firmware
-	/usr/share/nss-wifi/flowtable.sh || return 1
-	if [ "$wlan" -ne 0 ]; then
-		modprobe ath11k 2>/dev/null
-		wifi_set_vlan_host "$ap_vlan" "$wlan" || return 1
-		if ! echo 1 > /sys/module/ath11k/parameters/nss_offload 2>/dev/null; then
-			logger -t nss-wifi "ath11k offload unavailable; using the host path"
-			rm -f "$PENDING"
-			wifi_load_host "$ap_vlan"
-			return $?
-		fi
-		if ! echo 2 > /sys/module/ath11k/parameters/frame_mode 2>/dev/null; then
-			echo 0 > /sys/module/ath11k/parameters/nss_offload 2>/dev/null
-			rm -f "$PENDING"
-			wifi_load_host "$ap_vlan"
-			return $?
-		fi
-		if [ "$((wlan & 1))" -ne 0 ]; then
-			wifi_prepare_recovery || return 1
-			modprobe ath11k_ahb 2>/dev/null
-		fi
-		[ "$((wlan & 2))" -eq 0 ] || modprobe ath11k_pci 2>/dev/null
-	else
-		# Other ath11k hardware can still use its host path. A NO WIFI
-		# image has none of these modules, so this loads nothing there.
-		if nss_module_present ath11k; then
-			modprobe ath11k 2>/dev/null
-			[ ! -e /sys/module/ath11k/parameters/nss_offload ] ||
-				echo 0 > /sys/module/ath11k/parameters/nss_offload
-		fi
-	fi
-	i=0
-	while [ "$i" -lt 60 ]; do
-		nss_state_has rings_ready=1 && break
-		sleep 1
-		i=$((i + 1))
-	done
-	if ! nss_state_has rings_ready=1; then
-		echo "WLAN ring descriptions incomplete" > "$PENDING"
-		logger -t nss-wifi "WLAN ring descriptions incomplete; NSS remains stopped"
-		return 1
-	fi
-	if ! echo 1 > "$dir/boot"; then
-		echo "NSS core boot failed" > "$PENDING"
-		logger -t nss-wifi "NSS core boot failed"
-		return 1
-	fi
-	if [ "$wlan" -ne 0 ] && ! echo 1 > "$dir/wifi_start"; then
-		echo "WiFiLi initialization incomplete" > "$PENDING"
-		logger -t nss-wifi "WiFiLi initialization incomplete; reboot to recover"
-		return 1
-	fi
-	if ! nss_state_has ready=1; then
-		echo "NSS data plane incomplete" > "$PENDING"
-		logger -t nss-wifi "NSS data plane incomplete; reboot to recover"
-		return 1
-	fi
-	[ "$wlan" -ne 0 ] || logger -t nss-wifi "non-WLAN offload ready; no ath11k bus required"
-	# Probe any remaining host-only bus after NSS has finished its handover.
-	wifi_load_host "$ap_vlan" || return 1
-	# An older checker cannot clear a newer boot's failure marker.
-	(
-	 # The delayed checker must not retain rc.common/procd's flock.
-	 # BusyBox ash supports the same fd 1000 used by procd.sh.
-	 # shellcheck disable=SC3023
-	 exec 1000>&-
-	 sleep 120
-	 [ "$(cat "$PENDING" 2>/dev/null)" = "$token" ] &&
-	 nss_state_has ready=1 || exit 0
-	 rm -f "$PENDING"
-	 sync
-	 logger -t nss-wifi "bring-up survived; NSS data plane ready"
-	) </dev/null >/dev/null 2>&1 &
-}
-
-start_service() {
-	local owner ret
-	if ! mkdir "$LOCK" 2>/dev/null; then
-		owner=$(cat "$LOCK/pid" 2>/dev/null)
-		if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
-			rm -f "$LOCK/modules/nss-wifi"
-			rmdir "$LOCK/modules" 2>/dev/null
-			rm -f "$LOCK/pid"
-			rmdir "$LOCK" 2>/dev/null
-			mkdir "$LOCK" 2>/dev/null || return 1
-		else
-			logger -t nss-wifi "another bring-up is in progress"
-			return 1
-		fi
-	fi
-	echo $$ > "$LOCK/pid"
-	nss_start
-	ret=$?
-	rm -f "$LOCK/pid"
-	rmdir "$LOCK" 2>/dev/null
-	return "$ret"
 }
 
 reload_service() {

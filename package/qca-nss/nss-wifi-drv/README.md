@@ -3,8 +3,12 @@
 The service chooses WLAN ring ownership before ath11k probes. Change
 `nss-wifi.general.offload` or `nss-wifi.general.firmware` and reboot to apply them.
 Keep the service enabled even when selecting the host path with `offload=0`.
-An interrupted bring-up leaves `/etc/nss-wifi.pending`; the following boot
-uses host rings. Remove that file before rebooting to retry NSS.
+The one-time platform migration removes the old pending file and obsolete
+tuning option. It fills a missing firmware selection on preserved installs.
+The service starts the selected firmware and confirms both connection
+tables before selecting NSS rings. A startup error is reported without
+changing the requested path. A later service start can retry before the
+radios probe. Use `offload=0` and reboot to select host rings explicitly.
 
 The early-probe guard checks each PHY's bound driver and blocks only
 ath11k/ath11k_pci. A separately autoloaded ath10k AIoT PHY, such as the
@@ -16,9 +20,9 @@ debugfs (normally `/sys/bus/platform/devices/39000000.nss`):
 | Attribute | Access | Contents |
 | --- | --- | --- |
 | `boot` | read/write | Core running flag; write a boolean to boot or stop it. Manual stop returns `-EBUSY` while WLAN targets are configured. |
-| `wifi_start` | write | Write `1` to initialize all fully described WLAN instances. Errors are returned to the writer. |
+| `wifi_start` | write | Write `1` to request WiFiLi. Fully described instances start immediately. Later instances start when their last radio registers. |
 | `state` | read | Current physical target count, registered/described/started instances, readiness, VDEV/peer counts and per-instance errors. |
-| `flow_stats` | read | IPv4, IPv6, total installed bidirectional rules, total firmware capacity. |
+| `flow_stats` | read | IPv4, IPv6, total installed bidirectional rules, confirmed firmware capacity. All four fields are zero while offline. |
 
 `ready=1` requires a running core and every expected on-chip/eligible PCI
 instance on the selected buses. Disabled device-tree WLAN nodes and absent
@@ -52,17 +56,20 @@ only after the boot address and fetch window have been programmed. The shared
 clamp resets alone do not reliably restart this processor. IPQ8074 retains
 its existing reset bits.
 
-Core boot allows five seconds for the firmware response. If an attempt times
-out, the driver waits for the shared EDMA reset and retries once before
-returning the failure to WiFiLi.
+Core boot allows five seconds for the initial firmware response and two
+seconds for each control message. A timeout stops the processor before
+the command buffer can be reused. Startup waits for the shared EDMA reset
+and retries once. Runtime failures enter coordinated recovery, limited
+to three restarts in ten minutes. A fourth fault leaves the core stopped.
 
 For the selected IPQ6018/IPQ8074 AHB remoteproc, the service changes an
 `inline` crash dump to `enabled` before probing WLAN. The kernel retains
 the dump in `/sys/class/devcoredump/` without waiting up to five minutes
 for userspace to release it before restarting the firmware. This uses a
 copy of the dump while it is retained; non-WLAN targets are unaffected.
-The persistent guard is cleared only after 120 seconds and a fresh healthy
-state check. Repeated service actions preserve a healthy running instance.
+Repeated service actions preserve a healthy running instance. The service
+uses procd serialization and does not poll for radios or write boot state
+to flash. A missing bus leaves `ready=0` while other instances can forward.
 
 The package is selected independently of ath11k on IPQ60xx and IPQ807x.
 RE-CS-07 and NO WIFI images can run the NSS core without loading ath11k,
@@ -163,11 +170,12 @@ the offload setting or firmware line. Coordinated fault recovery and driver
 removal keep their existing paths.
 
 A failed or timed-out table handover stops the core before its DMA memory
-is freed. The persistent bring-up guard described above still applies.
+is freed.
 
 Read `flow_stats` for the installed IPv4, IPv6 and total counts followed by
-the configured combined capacity. Its final value is 2048 or 8192;
-each family is limited to 1024 or 4096. Passive `flows` diagnostics also
+the configured combined capacity. While online the limit is 2048 or 8192,
+with 1024 or 4096 per family. A rule awaiting confirmed withdrawal still
+consumes a slot. Passive `flows` diagnostics also
 show per-family limits, resource retries and firmware buffer availability.
 Statistics scan budgets grow with the configured table size so active
 connections are refreshed before the kernel flow timeout. Concurrent
