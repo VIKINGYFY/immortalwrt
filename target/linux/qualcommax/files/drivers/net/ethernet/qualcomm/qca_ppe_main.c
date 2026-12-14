@@ -1586,7 +1586,7 @@ static void qca_ppe_phylink_get_caps(struct dsa_switch *ds, int port,
 		config->lpi_capabilities = MAC_100FD | MAC_1000FD;
 		if (port >= 5)
 			config->lpi_capabilities |= MAC_2500FD;
-		config->lpi_timer_default = 256;
+		config->lpi_timer_default = 2048;
 		config->eee_enabled_default = true;
 	}
 }
