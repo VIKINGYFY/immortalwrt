@@ -1,0 +1,328 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Tue, 15 Dec 2026 01:24:40 +0800
+Subject: [PATCH] wifi: ath11k: complete reset for the radios actually restarted
+
+NSS defers mac80211 restart until the shared rings are available.
+An idle radio or an entire idle PCI instance has no restart callback.
+Waiting for every physical radio leaves reset pending and delays
+the next fault by the full reset timeout.
+
+Track each queued restart once, including a radio stopped during
+reconfiguration. Hold one bit while submitting the batch so early
+callbacks cannot finish it. Arm the completion before starting the
+reset and release the redundant reference even on a timeout.
+
+Avoid sending BSS commands while the firmware is down. Discard
+late management frames on a detached radio and consume replayed
+default rules without changing the current regulatory domain.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -2650,9 +2650,25 @@
+ 	reinit_completion(&ab->driver_recovery);
+ }
+ 
++void ath11k_core_reset_done(struct ath11k_base *ab, unsigned int idx)
++{
++	int bit = BIT(idx);
++
++	if (!READ_ONCE(ab->is_reset) ||
++	    atomic_fetch_andnot(bit, &ab->recovery_pending) != bit)
++		return;
++
++	atomic_set(&ab->fail_cont_count, 0);
++	WRITE_ONCE(ab->is_reset, false);
++	complete(&ab->reset_complete);
++	atomic_dec(&ab->reset_count);
++	ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset complete\n");
++}
++
+ static void ath11k_core_post_reconfigure_recovery(struct ath11k_base *ab,
+ 						  bool restart)
+ {
++	bool deferred = restart && ab->nss_offload && READ_ONCE(ab->is_reset);
+ 	struct ath11k *ar;
+ 	struct ath11k_pdev *pdev;
+ 	int i;
+@@ -2669,17 +2685,15 @@
+ 		case ATH11K_STATE_ON:
+ 			ar->state = ATH11K_STATE_RESTARTING;
+ 			ath11k_core_halt(ar);
+-			if (restart)
++			fallthrough;
++		case ATH11K_STATE_RESTARTING:
++			if (restart) {
++				if (deferred)
++					atomic_or(BIT(i), &ab->recovery_pending);
+ 				ieee80211_restart_hw(ar->hw);
++			}
+ 			break;
+ 		case ATH11K_STATE_OFF:
+-			ath11k_warn(ab,
+-				    "cannot restart radio %d that hasn't been started\n",
+-				    i);
+-			break;
+-		case ATH11K_STATE_RESTARTING:
+-			if (restart)
+-				ieee80211_restart_hw(ar->hw);
+ 			break;
+ 		case ATH11K_STATE_RESTARTED:
+ 			ar->state = ATH11K_STATE_WEDGED;
+@@ -2696,6 +2710,8 @@
+ 
+ 		mutex_unlock(&ar->conf_mutex);
+ 	}
++	if (deferred)
++		ath11k_core_reset_done(ab, MAX_RADIOS);
+ 	complete(&ab->driver_recovery);
+ }
+ 
+@@ -2713,10 +2729,9 @@
+ 		return;
+ 	}
+ 
+-	if (ab->is_reset)
++	if (READ_ONCE(ab->is_reset) && !ab->nss_offload)
+ 		complete_all(&ab->reconfigure_complete);
+-
+-	if (!ab->is_reset || ab->nss_offload)
++	else
+ 		ath11k_core_post_reconfigure_recovery(ab, true);
+ 
+ 	complete(&ab->restart_completed);
+@@ -2764,13 +2779,12 @@
+ 		 */
+ 		ath11k_warn(ab, "already resetting count %d\n", reset_count);
+ 
+-		reinit_completion(&ab->reset_complete);
+ 		time_left = wait_for_completion_timeout(&ab->reset_complete,
+ 							ATH11K_RESET_TIMEOUT_HZ);
+ 
++		atomic_dec(&ab->reset_count);
+ 		if (time_left) {
+ 			ath11k_dbg(ab, ATH11K_DBG_BOOT, "to skip reset\n");
+-			atomic_dec(&ab->reset_count);
+ 			return;
+ 		}
+ 
+@@ -2781,8 +2795,14 @@
+ 
+ 	ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset starting\n");
+ 
+-	ab->is_reset = true;
+-	atomic_set(&ab->recovery_count, 0);
++	reinit_completion(&ab->reset_complete);
++	/* NSS schedules mac80211 only after firmware is ready. Hold one
++	 * extra bit until all active radios have been queued, even when
++	 * this instance has no open interfaces.
++	 */
++	atomic_set(&ab->recovery_pending, ab->nss_offload ?
++		   BIT(MAX_RADIOS) : GENMASK(ab->num_radios - 1, 0));
++	WRITE_ONCE(ab->is_reset, true);
+ 	reinit_completion(&ab->recovery_start);
+ 	atomic_set(&ab->recovery_start_count, 0);
+ 
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -1084,7 +1084,7 @@
+ 	struct workqueue_struct *workqueue_aux;
+ 	struct work_struct reset_work;
+ 	atomic_t reset_count;
+-	atomic_t recovery_count;
++	atomic_t recovery_pending;
+ 	atomic_t recovery_start_count;
+ 	bool is_reset;
+ 	struct completion reset_complete;
+@@ -1353,6 +1353,7 @@
+ void ath11k_core_pre_reconfigure_recovery(struct ath11k_base *ab);
+ bool ath11k_core_coldboot_cal_support(struct ath11k_base *ab);
+ void ath11k_core_queue_reset(struct ath11k_base *ab);
++void ath11k_core_reset_done(struct ath11k_base *ab, unsigned int idx);
+ 
+ const struct firmware *ath11k_core_firmware_request(struct ath11k_base *ab,
+ 						    const char *filename);
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -3582,6 +3582,11 @@
+ 
+ 	mutex_lock(&ar->conf_mutex);
+ 
++	/* mac80211 replays the BSS configuration after restart. */
++	if (ar->state == ATH11K_STATE_RESTARTING ||
++	    test_bit(ATH11K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags))
++		goto out;
++
+ 	if (changed & BSS_CHANGED_BEACON_INT) {
+ 		arvif->beacon_interval = info->beacon_int;
+ 
+@@ -3922,6 +3927,7 @@
+ 	if (changed & BSS_CHANGED_AP_ISOLATE)
+ 		ath11k_nss_vdev_isolate(arvif, vif);
+ 
++out:
+ 	mutex_unlock(&ar->conf_mutex);
+ }
+ 
+@@ -6898,7 +6904,7 @@
+ {
+ 	int recovery_start_count;
+ 
+-	if (!ab->is_reset)
++	if (ab->nss_offload || !READ_ONCE(ab->is_reset))
+ 		return;
+ 
+ 	recovery_start_count = atomic_inc_return(&ab->recovery_start_count);
+@@ -7043,6 +7049,8 @@
+ 	return 0;
+ 
+ err:
++	if (ar->ab->nss_offload)
++		ath11k_core_reset_done(ar->ab, ar->pdev_idx);
+ 	ar->state = ATH11K_STATE_OFF;
+ 	mutex_unlock(&ar->conf_mutex);
+ 
+@@ -7065,6 +7073,8 @@
+ 			   ret);
+ 
+ 	clear_bit(ATH11K_CAC_RUNNING, &ar->dev_flags);
++	if (ar->ab->nss_offload)
++		ath11k_core_reset_done(ar->ab, ar->pdev_idx);
+ 	ar->state = ATH11K_STATE_OFF;
+ 	mutex_unlock(&ar->conf_mutex);
+ 
+@@ -9763,7 +9773,6 @@
+ {
+ 	struct ath11k *ar = hw->priv;
+ 	struct ath11k_base *ab = ar->ab;
+-	int recovery_count;
+ 	struct ath11k_vif *arvif;
+ 
+ 	if (reconfig_type != IEEE80211_RECONFIG_TYPE_RESTART)
+@@ -9781,21 +9790,8 @@
+ 		    ar->alpha2[0] != 0 && ar->alpha2[1] != 0)
+ 			ath11k_reg_set_cc(ar);
+ 
+-		if (ab->is_reset) {
+-			recovery_count = atomic_inc_return(&ab->recovery_count);
+-			ath11k_dbg(ab, ATH11K_DBG_BOOT,
+-				   "recovery count %d\n", recovery_count);
+-			/* When there are multiple radios in an SOC,
+-			 * the recovery has to be done for each radio
+-			 */
+-			if (recovery_count == ab->num_radios) {
+-				atomic_dec(&ab->reset_count);
+-				complete(&ab->reset_complete);
+-				ab->is_reset = false;
+-				atomic_set(&ab->fail_cont_count, 0);
+-				ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset success\n");
+-			}
+-		}
++		ath11k_core_reset_done(ab, ar->pdev_idx);
++
+ 		/* NSS owns data sequence numbers and packet numbers. A reset
+ 		 * loses that state, so stations must negotiate fresh keys.
+ 		 */
+@@ -9820,7 +9816,9 @@
+ 
+ 	lockdep_assert_held(&ar->conf_mutex);
+ 
+-	if (!test_bit(WMI_TLV_SERVICE_BSS_CHANNEL_INFO_64, ar->ab->wmi_ab.svc_map) ||
++	if (ar->state != ATH11K_STATE_ON ||
++	    test_bit(ATH11K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags) ||
++	    !test_bit(WMI_TLV_SERVICE_BSS_CHANNEL_INFO_64, ar->ab->wmi_ab.svc_map) ||
+ 	    ar->rx_channel != channel)
+ 		return;
+ 
+--- a/drivers/net/wireless/ath/ath11k/qmi.c
++++ b/drivers/net/wireless/ath/ath11k/qmi.c
+@@ -3462,7 +3462,7 @@
+ 			set_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+ 			set_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
+ 
+-			if (!ab->is_reset)
++			if (!READ_ONCE(ab->is_reset))
+ 				ath11k_core_pre_reconfigure_recovery(ab);
+ 			break;
+ 		case ATH11K_QMI_EVENT_REQUEST_MEM:
+@@ -3488,7 +3488,7 @@
+ 		case ATH11K_QMI_EVENT_FW_INIT_DONE:
+ 			clear_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
+ 			if (test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags)) {
+-				if (ab->is_reset)
++				if (READ_ONCE(ab->is_reset))
+ 					ath11k_hal_dump_srng_stats(ab);
+ 				queue_work(ab->workqueue, &ab->restart_work);
+ 				break;
+--- a/drivers/net/wireless/ath/ath11k/reg.c
++++ b/drivers/net/wireless/ath/ath11k/reg.c
+@@ -749,17 +749,6 @@
+ 
+ 	pdev_idx = reg_info->phy_id;
+ 
+-	/* Avoid default reg rule updates sent during FW recovery if
+-	 * it is already available
+-	 */
+-	spin_lock_bh(&ab->base_lock);
+-	if (test_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags) &&
+-	    ab->default_regd[pdev_idx]) {
+-		spin_unlock_bh(&ab->base_lock);
+-		goto retfail;
+-	}
+-	spin_unlock_bh(&ab->base_lock);
+-
+ 	if (pdev_idx >= ab->num_radios) {
+ 		/* Process the event for phy0 only if single_pdev_only
+ 		 * is true. If pdev_idx is valid but not 0, discard the
+@@ -775,16 +764,19 @@
+ 		goto fallback;
+ 	}
+ 
+-	/* Avoid multiple overwrites to default regd, during core
+-	 * stop-start after mac registration.
++	/* Firmware replays its default rules during recovery. Keep the
++	 * current country and release the duplicate event as consumed.
+ 	 */
+-	if (ab->default_regd[pdev_idx] && !ab->new_regd[pdev_idx] &&
+-	    !memcmp((char *)ab->default_regd[pdev_idx]->alpha2,
+-		    (char *)reg_info->alpha2, 2) &&
+-	    power_type == IEEE80211_REG_UNSET_AP) {
++	spin_lock_bh(&ab->base_lock);
++	if (power_type == IEEE80211_REG_UNSET_AP && ab->default_regd[pdev_idx] &&
++	    (test_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags) ||
++	     (!ab->new_regd[pdev_idx] &&
++	      !memcmp(ab->default_regd[pdev_idx]->alpha2, reg_info->alpha2, 2)))) {
++		spin_unlock_bh(&ab->base_lock);
+ 		ath11k_reg_reset_info(reg_info);
+ 		return 0;
+ 	}
++	spin_unlock_bh(&ab->base_lock);
+ 
+ 	ar = ab->pdevs[pdev_idx].ar;
+ 	vdev_type = ath11k_reg_get_ar_vdev_type(ar);
+@@ -839,8 +831,6 @@
+ 	/* TODO: This is rare, but still should also be handled */
+ 	WARN_ON(1);
+ 
+-retfail:
+-
+ 	return -EINVAL;
+ }
+ 
+--- a/drivers/net/wireless/ath/ath11k/wmi.c
++++ b/drivers/net/wireless/ath/ath11k/wmi.c
+@@ -7766,6 +7766,13 @@
+ 	rcu_read_lock();
+ 	ar = ath11k_mac_get_ar_by_pdev_id(ab, rx_ev.pdev_id);
+ 
++	/* Halt unpublishes the pdev before the last CE event. */
++	if (!ar && (READ_ONCE(ab->is_reset) ||
++		    test_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags))) {
++		dev_kfree_skb(skb);
++		goto exit;
++	}
++
+ 	if (!ar) {
+ 		ath11k_warn(ab, "invalid pdev_id %d in mgmt_rx_event\n",
+ 			    rx_ev.pdev_id);
