@@ -1,0 +1,95 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Tue, 15 Dec 2026 02:28:21 +0800
+Subject: [PATCH] ubus: subscribe when network.device appears
+
+The daemon starts before netifd. Polling for network.device once a
+second misses the first bridge configuration on fast boots. The STP
+helper then finds no configuration and the bridge starts in kernel STP.
+
+Use libubus object discovery for startup and reconnects. Register the
+subscriber before advertising the service. Request the initial sync
+asynchronously after subscribing, since netifd waits for our callback
+while handling stp_init. Cancel pending work on shutdown.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/ubus.c
++++ b/ubus.c
+@@ -188,44 +188,49 @@
+ }
+ 
+ static struct ubus_auto_conn conn;
+-static struct ubus_subscriber netifd_sub;
++static struct ubus_request stp_init_req = {
++	.list = LIST_HEAD_INIT(stp_init_req.list),
++};
+ 
+-static void netifd_sub_cb(struct uloop_timeout *t)
++static void netifd_stp_init(struct uloop_timeout *t)
+ {
+ 	uint32_t id;
+ 
+-	if (ubus_lookup_id(&conn.ctx, "network.device", &id) != 0 ||
+-	    ubus_subscribe(&conn.ctx, &netifd_sub, id) != 0) {
+-		uloop_timeout_set(t, 1000);
++	if (ubus_lookup_id(&conn.ctx, "network.device", &id))
+ 		return;
+-	}
+ 
+-	blob_buf_init(&b, 0);
+-	ubus_invoke(&conn.ctx, id, "stp_init", b.head, NULL, NULL, 1000);
++	/* netifd sends the bridge configuration back and waits for our
++	 * reply inside stp_init. Keep the subscriber available to answer.
++	 */
++	ubus_abort_request(&conn.ctx, &stp_init_req);
++	if (!ubus_invoke_async(&conn.ctx, id, "stp_init", NULL, &stp_init_req))
++		ubus_complete_request_async(&conn.ctx, &stp_init_req);
+ }
+ 
+-static struct uloop_timeout netifd_sub_timer = {
+-	.cb = netifd_sub_cb,
++static struct uloop_timeout stp_init_timer = {
++	.cb = netifd_stp_init,
+ };
+ 
+-static void
+-netifd_device_remove_cb(struct ubus_context *ctx,
+-			struct ubus_subscriber *obj, uint32_t id)
++static bool netifd_new_object(struct ubus_context *ctx,
++			      struct ubus_subscriber *sub, const char *path)
+ {
+-	uloop_timeout_set(&netifd_sub_timer, 1000);
++	if (!path || strcmp(path, "network.device"))
++		return false;
++
++	/* Run the initial sync once libubus has installed the subscription. */
++	uloop_timeout_set(&stp_init_timer, 0);
++	return true;
+ }
+ 
+ static struct ubus_subscriber netifd_sub = {
+ 	.cb = netifd_device_cb,
+-	.remove_cb = netifd_device_remove_cb,
++	.new_obj_cb = netifd_new_object,
+ };
+ 
+-static void
+-ubus_connect_handler(struct ubus_context *ctx)
++static void ubus_connect_handler(struct ubus_context *ctx)
+ {
+-	ubus_add_object(ctx, &ustp_object);
+ 	ubus_register_subscriber(ctx, &netifd_sub);
+-	uloop_timeout_set(&netifd_sub_timer, 1);
++	ubus_add_object(ctx, &ustp_object);
+ }
+ 
+ void ustp_ubus_init(void)
+@@ -238,6 +243,8 @@
+ {
+ 	uint32_t id;
+ 
++	uloop_timeout_cancel(&stp_init_timer);
++	ubus_abort_request(&conn.ctx, &stp_init_req);
+ 	ubus_remove_object(&conn.ctx, &ustp_object);
+ 	ubus_unregister_subscriber(&conn.ctx, &netifd_sub);
+ 	blob_buf_init(&b, 0);

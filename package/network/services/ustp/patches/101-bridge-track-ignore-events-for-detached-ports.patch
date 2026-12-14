@@ -1,0 +1,196 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Tue, 15 Dec 2026 02:54:29 +0800
+Subject: [PATCH] bridge_track: ignore events for detached ports
+
+An AP or a bridge can disappear while the worker drains link events.
+Handle removal before querying live flags and verify membership before
+acting on a queued link update. Flush through the original bridge's
+port directory so a moved port cannot flush its new bridge.
+
+Preserve BPDU filter state on a failed sysfs read. Stop a failed bridge
+scan before using the negative directory count as an allocation size.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/bridge_track.c
++++ b/bridge_track.c
+@@ -27,6 +27,7 @@
+ #include <string.h>
+ #include <unistd.h>
+ #include <fcntl.h>
++#include <errno.h>
+ #include <linux/param.h>
+ #include <netinet/in.h>
+ #include <linux/if_bridge.h>
+@@ -217,7 +218,7 @@
+     int speed = -1;
+     int duplex = -1;
+     bool changed = false;
+-    bool bpdu_filter;
++    int bpdu_filter;
+ 
+     if(check_mac_address(prt->sysdeps.name, prt->sysdeps.macaddr))
+     {
+@@ -264,7 +265,7 @@
+         }
+ 
+ 	bpdu_filter = get_bpdu_filter(prt->sysdeps.name);
+-	if (bpdu_filter != prt->bpduFilterPort) {
++	if (bpdu_filter >= 0 && !!bpdu_filter != prt->bpduFilterPort) {
+ 	    CIST_PortConfig cfg = {
+ 		    .bpdu_filter_port = bpdu_filter,
+ 		    .set_bpdu_filter_port = true
+@@ -278,6 +279,20 @@
+                                 prt->sysdeps.duplex);
+ }
+ 
++/* Netlink events remain queued while a port is removed or reparented. */
++static bool bridge_has_port(bridge_t *br, int if_index)
++{
++    char name[IFNAMSIZ], path[128];
++
++    if (if_index <= 0 || !if_indextoname(if_index, name) ||
++        if_nametoindex(br->sysdeps.name) != (unsigned int)br->sysdeps.if_index)
++        return false;
++
++    snprintf(path, sizeof(path), SYSFS_CLASS_NET "/%s/brif/%s",
++             br->sysdeps.name, name);
++    return access(path, F_OK) == 0;
++}
++
+ /* br_index == if_index means: interface is bridge master */
+ int bridge_notify(int br_index, int if_index, bool newlink, unsigned flags)
+ {
+@@ -293,6 +308,14 @@
+     {
+         if(!(br = find_br(br_index)))
+             return -2; /* bridge not in list */
++        if (!newlink)
++        {
++            delete_if_byindex(br, if_index);
++            return 0;
++        }
++        if (!bridge_has_port(br, if_index))
++            return 0;
++
+         int br_flags = get_flags(br->sysdeps.name);
+         if(br_flags >= 0)
+             set_br_up(br, !!(br_flags & IFF_UP));
+@@ -302,12 +325,6 @@
+     {
+         if(!(prt = find_if(br, if_index)))
+         {
+-            if(!newlink)
+-            {
+-                INFO("Got DELLINK for unknown port %d on "
+-                     "bridge %d", if_index, br_index);
+-                return -1;
+-            }
+             /* Check if this interface is slave of another bridge */
+             list_for_each_entry(other_br, &bridges, list)
+             {
+@@ -328,11 +345,6 @@
+                   if_index, br_index);
+             return -1;
+         }
+-        if(!newlink)
+-        {
+-            delete_if(prt);
+-            return 0;
+-        }
+         set_if_up(prt, running); /* And speed and duplex */
+     }
+     else
+@@ -355,7 +367,8 @@
+             {
+                 if(!(br = find_br(br_index)))
+                     return -2; /* bridge not in list */
+-                set_br_up(br, up);
++                if (if_nametoindex(br->sysdeps.name) == (unsigned int)br_index)
++                    set_br_up(br, up);
+             }
+         }
+     }
+@@ -447,11 +460,19 @@
+     return rtnl_talk(rth, &req.n, 0, 0, NULL, NULL, NULL);
+ }
+ 
+-static int br_flush_port(char *ifname)
++static int br_flush_port(port_t *prt)
+ {
+     char fname[128];
+-    snprintf(fname, sizeof(fname), SYSFS_CLASS_NET "/%s/brport/flush", ifname);
++
++    if (prt->deleted || !bridge_has_port(prt->bridge, prt->sysdeps.if_index))
++        return 0;
++
++    /* A device may already have joined a different bridge. */
++    snprintf(fname, sizeof(fname), SYSFS_CLASS_NET "/%s/brif/%s/flush",
++             prt->bridge->sysdeps.name, prt->sysdeps.name);
+     int fd = open(fname, O_WRONLY);
++    if (fd < 0 && (errno == ENOENT || errno == ENODEV))
++        return 0;
+     TSTM(0 <= fd, -1, "Couldn't open flush file %s for write: %m", fname);
+     int write_result = write(fd, "1", 1);
+     close(fd);
+@@ -509,7 +530,8 @@
+     INFO_MSTINAME(br, prt, ptp, "entering %s state", state_name);
+ 
+     /* Translate new CIST state to the kernel bridge code */
+-    if(0 == ptp->MSTID)
++    if (ptp->MSTID == 0 && !prt->deleted &&
++        bridge_has_port(br, prt->sysdeps.if_index))
+     { /* CIST */
+         if(0 > br_set_state(&rth_state, prt->sysdeps.if_index, ptp->state))
+             INFO_PRTNAME(br, prt, "Couldn't set kernel bridge state %s",
+@@ -531,7 +553,7 @@
+     /* Translate CIST flushing to the kernel bridge code */
+     if(0 == ptp->MSTID)
+     { /* CIST */
+-        if(0 > br_flush_port(prt->sysdeps.name))
++        if(0 > br_flush_port(prt))
+             ERROR_PRTNAME(br, prt,
+                           "Couldn't flush kernel bridge forwarding database");
+     }
+@@ -666,6 +688,9 @@
+ 		set_br_up(br, !!(flags & IFF_UP));
+ 
+ 	n_ports = get_port_list(br->sysdeps.name, &namelist);
++	if (n_ports < 0)
++		return -1;
++
+ 	port_list = alloca(n_ports * sizeof(*port_list));
+ 
+ 	for (i = 0; i < n_ports; i++) {
+@@ -690,6 +715,9 @@
+ 	}
+ 
+ 	for (i = 0; i < n_ports; i++) {
++		if (!bridge_has_port(br, port_list[i]))
++			continue;
++
+ 		port = find_if(br, port_list[i]);
+ 		if (port)
+ 			continue;
+--- a/netif_utils.c
++++ b/netif_utils.c
+@@ -29,6 +29,7 @@
+ #include <unistd.h>
+ #include <stdbool.h>
+ #include <fcntl.h>
++#include <errno.h>
+ #include <limits.h>
+ #include <sys/ioctl.h>
+ #include <sys/types.h>
+@@ -145,7 +146,10 @@
+     char buf[128];
+     int fd;
+     long res = -1;
+-    TSTM((fd = open(path, O_RDONLY)) >= 0, -1, "%m");
++    fd = open(path, O_RDONLY);
++    if (fd < 0 && (errno == ENOENT || errno == ENODEV))
++        return -1;
++    TSTM(fd >= 0, -1, "%m");
+     int l;
+     if((l = read(fd, buf, sizeof(buf) - 1)) < 0) {
+         ERROR("Failed to read file %s: error %m", file);
