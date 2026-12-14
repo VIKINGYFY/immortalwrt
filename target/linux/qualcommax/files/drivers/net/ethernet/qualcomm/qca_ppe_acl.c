@@ -102,7 +102,7 @@ struct ppe_acl_group {
 	u8 ext1;
 	u8 ext2;
 	u8 ext4;
-	u8 index[PPE_ACL_LIST_ENTRIES];
+	u16 index[PPE_ACL_LIST_ENTRIES];
 	u8 nslices;
 };
 
