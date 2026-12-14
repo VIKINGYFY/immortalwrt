@@ -1,0 +1,35 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Mon, 14 Dec 2026 19:26:45 +0800
+Subject: [PATCH] net: phylink: wait for matching polled USXGMII rates
+
+The in-band code word can still carry the idle 10G rate when the
+external PHY already reports 1G. On IPQ807x this briefly programs the
+wrong port clocks and raises carrier before the next PCS poll.
+
+Keep carrier down while the current PHY rate and the polled in-band
+rate disagree. The PHY lock is held here. Rely on the regular PCS
+poll so an unresolved link cannot spin the workqueue. Leave fixed
+links, ports without a PHY and rate matching unchanged.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/phy/phylink.c
++++ b/drivers/net/phy/phylink.c
+@@ -1769,6 +1769,17 @@
+ 
+ 			link_state.interface = pl->phy_state.interface;
+ 
++			/* A PHY can report copper link before the USXGMII
++			 * code word leaves the idle rate. Let the next PCS
++			 * poll resolve the link before programming the MAC.
++			 */
++			if (link_state.interface == PHY_INTERFACE_MODE_USXGMII &&
++			    pl->pcs && pl->pcs->poll &&
++			    pl->pcs_neg_mode == PHYLINK_PCS_NEG_INBAND_ENABLED &&
++			    pl->phy_state.rate_matching == RATE_MATCH_NONE &&
++			    phy->speed > 0 && link_state.speed != phy->speed)
++				link_state.link = false;
++
+ 			/* If we are doing rate matching, then the link
+ 			 * speed/duplex comes from the PHY
+ 			 */
