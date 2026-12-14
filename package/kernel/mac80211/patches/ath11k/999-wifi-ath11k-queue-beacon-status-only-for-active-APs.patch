@@ -1,0 +1,101 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Mon, 14 Dec 2026 23:29:40 +0800
+Subject: [PATCH] wifi: ath11k: queue beacon status work only for active APs
+
+A beacon completion may arrive after mac80211 clears the running
+flag and before the firmware deletes the vdev. Matching such a
+completion through the normal vdev lookup produces two warnings.
+
+Match and queue in the active interface iterator while mac80211
+protects the interface. Only the BSS color change countdown and
+the final beacon template need this work. Recheck the vdev state
+under the configuration mutex before updating the template.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -1697,12 +1697,12 @@
+ 
+ 	if (vif->bss_conf.color_change_active &&
+ 	    ieee80211_beacon_cntdwn_is_complete(vif, 0)) {
+-		arvif->bcca_zero_sent = true;
++		WRITE_ONCE(arvif->bcca_zero_sent, true);
+ 		ieee80211_color_change_finish(vif, 0);
+ 		return;
+ 	}
+ 
+-	arvif->bcca_zero_sent = false;
++	WRITE_ONCE(arvif->bcca_zero_sent, false);
+ 
+ 	if (vif->bss_conf.color_change_active)
+ 		ieee80211_beacon_update_cntdwn(vif, 0);
+@@ -7184,7 +7184,8 @@
+ 						bcn_tx_work);
+ 
+ 	mutex_lock(&arvif->ar->conf_mutex);
+-	ath11k_mac_bcn_tx_event(arvif);
++	if (arvif->is_up)
++		ath11k_mac_bcn_tx_event(arvif);
+ 	mutex_unlock(&arvif->ar->conf_mutex);
+ }
+ 
+--- a/drivers/net/wireless/ath/ath11k/wmi.c
++++ b/drivers/net/wireless/ath/ath11k/wmi.c
+@@ -7479,9 +7479,24 @@
+ 		   vdev_start_resp.vdev_id);
+ }
+ 
++static void ath11k_bcn_tx_status_iter(void *data, u8 *mac,
++				      struct ieee80211_vif *vif)
++{
++	struct ath11k_vif *arvif = ath11k_vif_to_arvif(vif);
++	u32 vdev_id = *(u32 *)data;
++
++	if (arvif->vdev_id != vdev_id || !READ_ONCE(vif->bss_conf.enable_beacon))
++		return;
++
++	/* Only a BSS color countdown and its final template need work. */
++	if (READ_ONCE(vif->bss_conf.color_change_active) ||
++	    READ_ONCE(arvif->bcca_zero_sent))
++		queue_work(arvif->ar->ab->workqueue, &arvif->bcn_tx_work);
++}
++
+ static void ath11k_bcn_tx_status_event(struct ath11k_base *ab, struct sk_buff *skb)
+ {
+-	struct ath11k_vif *arvif;
++	struct ath11k *ar;
+ 	u32 vdev_id, tx_status;
+ 
+ 	if (ath11k_pull_bcn_tx_status_ev(ab, skb, &vdev_id, &tx_status) != 0) {
+@@ -7491,17 +7506,22 @@
+ 
+ 	ath11k_dbg(ab, ATH11K_DBG_WMI, "event offload bcn tx status");
+ 
+-	rcu_read_lock();
+-	arvif = ath11k_mac_get_arvif_by_vdev_id(ab, vdev_id);
+-	if (!arvif) {
+-		ath11k_warn(ab, "invalid vdev id %d in bcn_tx_status",
+-			    vdev_id);
+-		rcu_read_unlock();
++	if (vdev_id >= 64) {
++		ath11k_warn(ab, "invalid beacon status vdev id %u\n", vdev_id);
+ 		return;
+ 	}
+ 
+-	queue_work(ab->workqueue, &arvif->bcn_tx_work);
+-
++	/* Firmware can report the last beacon after mac80211 stopped the
++	 * AP. Queue inside the active iterator so the stop path drains the
++	 * RCU reader before cancelling the work in remove_interface.
++	 */
++	rcu_read_lock();
++	ar = ath11k_mac_get_ar_by_vdev_id(ab, vdev_id);
++	if (ar)
++		ieee80211_iterate_active_interfaces_atomic(ar->hw,
++							   IEEE80211_IFACE_ITER_NORMAL,
++							   ath11k_bcn_tx_status_iter,
++							   &vdev_id);
+ 	rcu_read_unlock();
+ }
+ 
