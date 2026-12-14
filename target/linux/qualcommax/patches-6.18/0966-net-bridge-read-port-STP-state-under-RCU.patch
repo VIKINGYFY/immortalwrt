@@ -1,0 +1,44 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Mon, 14 Dec 2026 23:29:40 +0800
+Subject: [PATCH] net: bridge: read port STP state under RCU
+
+The Qualcomm AX virtual port receive hook checks forwarding state
+from NAPI. The flow admission path can also run without RTNL.
+
+Use the bridge receive handler check under RCU to validate the port
+and pin its lifetime for the state load. Pair the snapshot with the
+STP state store and keep returning disabled for a detached port.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/net/bridge/br_stp.c
++++ b/net/bridge/br_stp.c
+@@ -42,7 +42,7 @@
+ 	if (test_bit(BR_MRP_AWARE_BIT, &p->flags))
+ 		return;
+ 
+-	p->state = state;
++	WRITE_ONCE(p->state, state);
+ 	if (br_opt_get(p->br, BROPT_MST_ENABLED)) {
+ 		err = br_mst_set_state(p, 0, state, NULL);
+ 		if (err)
+@@ -74,13 +74,12 @@
+ {
+ 	struct net_bridge_port *p;
+ 
+-	ASSERT_RTNL();
+-
+-	p = br_port_get_rtnl(dev);
+-	if (!p)
+-		return BR_STATE_DISABLED;
+-
+-	return p->state;
++	/* Offload receive hooks can run without RTNL. The bridge port
++	 * can disappear as soon as the read-side section ends.
++	 */
++	guard(rcu)();
++	p = br_port_get_check_rcu(dev);
++	return p ? READ_ONCE(p->state) : BR_STATE_DISABLED;
+ }
+ EXPORT_SYMBOL_GPL(br_port_get_stp_state);
+ 
