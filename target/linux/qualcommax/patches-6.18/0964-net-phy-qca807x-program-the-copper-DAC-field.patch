@@ -1,0 +1,77 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Mon, 14 Dec 2026 18:01:33 +0800
+Subject: [PATCH] net: phy: qca807x: program the copper DAC field
+
+The three control_dac bits occupy bits 9 through 7 of MMD7 register
+0x801a. The previous code changed bits 2 through 0 and could write
+back a truncated read error. Modify only the DAC field and propagate
+MDIO errors.
+
+Use the QCA807x setting from QSDK qca807x_phy_fixup() when the board
+supplies no DAC properties. Preserve the requested amplitude, bias
+and tweak combinations when a property is present.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/phy/qcom/qca807x.c
++++ b/drivers/net/phy/qcom/qca807x.c
+@@ -36,7 +36,7 @@
+ #define QCA807X_MMD7_FIBER_MODE_AUTO_DETECTION_EN		BIT(0)
+ 
+ #define QCA807X_MMD7_1000BASE_T_POWER_SAVE_PER_CABLE_LENGTH	0x801a
+-#define QCA807X_CONTROL_DAC_MASK				GENMASK(2, 0)
++#define QCA807X_CONTROL_DAC_MASK				GENMASK(9, 7)
+ /* List of tweaks enabled by this bit:
+  * - With both FULL amplitude and FULL bias current: bias current
+  *   is set to half.
+@@ -46,9 +46,9 @@
+  *   DSP bias current): bias current is half the detected current
+  *   with cable < 10m.
+  */
+-#define QCA807X_CONTROL_DAC_BIAS_CURRENT_TWEAK			BIT(2)
+-#define QCA807X_CONTROL_DAC_DSP_BIAS_CURRENT			BIT(1)
+-#define QCA807X_CONTROL_DAC_DSP_AMPLITUDE			BIT(0)
++#define QCA807X_CONTROL_DAC_BIAS_CURRENT_TWEAK			BIT(9)
++#define QCA807X_CONTROL_DAC_DSP_BIAS_CURRENT			BIT(8)
++#define QCA807X_CONTROL_DAC_DSP_AMPLITUDE			BIT(7)
+ 
+ #define QCA807X_MMD7_LED_100N_1				0x8074
+ #define QCA807X_MMD7_LED_100N_2				0x8075
+@@ -759,7 +759,7 @@
+ static int qca807x_config_init(struct phy_device *phydev)
+ {
+ 	struct qca807x_priv *priv = phydev->priv;
+-	u16 control_dac;
++	u16 control_dac = 0;
+ 	int ret;
+ 
+ 	if (phy_package_init_once(phydev)) {
+@@ -772,18 +772,22 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	control_dac = phy_read_mmd(phydev, MDIO_MMD_AN,
+-				   QCA807X_MMD7_1000BASE_T_POWER_SAVE_PER_CABLE_LENGTH);
+-	control_dac &= ~QCA807X_CONTROL_DAC_MASK;
+ 	if (!priv->dac_full_amplitude)
+ 		control_dac |= QCA807X_CONTROL_DAC_DSP_AMPLITUDE;
+ 	if (!priv->dac_full_bias_current)
+ 		control_dac |= QCA807X_CONTROL_DAC_DSP_BIAS_CURRENT;
+ 	if (!priv->dac_disable_bias_current_tweak)
+ 		control_dac |= QCA807X_CONTROL_DAC_BIAS_CURRENT_TWEAK;
+-	return phy_write_mmd(phydev, MDIO_MMD_AN,
+-			     QCA807X_MMD7_1000BASE_T_POWER_SAVE_PER_CABLE_LENGTH,
+-			     control_dac);
++
++	/* With no board override, use the QSDK 101 setting at link
++	 * training. Keep DSP amplitude and the bias current tweak.
++	 */
++	if (control_dac == QCA807X_CONTROL_DAC_MASK)
++		control_dac &= ~QCA807X_CONTROL_DAC_DSP_BIAS_CURRENT;
++
++	return phy_modify_mmd(phydev, MDIO_MMD_AN,
++			      QCA807X_MMD7_1000BASE_T_POWER_SAVE_PER_CABLE_LENGTH,
++			      QCA807X_CONTROL_DAC_MASK, control_dac);
+ }
+ 
+ static int qca807x_update_stats(struct phy_device *phydev)
