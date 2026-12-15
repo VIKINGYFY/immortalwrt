@@ -1,0 +1,104 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Wed, 16 Dec 2026 07:28:47 +0800
+Subject: [PATCH] net: sfp: reprobe OEM copper host rate on BE10000 ES
+
+The OEM copper module changes its host mode and A0 identity on copper
+renegotiation without signalling removal. On LOS recovery, validate the
+identity, serial number, checksums and rate before asking the existing
+state machine to reprobe. Fixed-rate modules keep their current mode.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/phy/sfp.c
++++ b/drivers/net/phy/sfp.c
+@@ -3252,6 +3252,70 @@
+ 	rtnl_unlock();
+ }
+ 
++/* This copper module rewrites A0 to describe its new host interface
++ * while keeping MOD_DEF0 asserted. Match the observed identities and
++ * nominal bit rates together to exclude unrelated OEM modules.
++ */
++static bool sfp_es_variable_host(const struct sfp_eeprom_base *id)
++{
++	const char *part;
++	size_t len;
++
++	if (id->phys_id != SFF8024_ID_SFP ||
++	    id->phys_ext_id != SFP_PHYS_EXT_ID_SFP ||
++	    memcmp(id->vendor_oui, "\x00\x1b\x21", sizeof(id->vendor_oui)) ||
++	    !sfp_match("OEM", id->vendor_name,
++		       sfp_strlen(id->vendor_name, sizeof(id->vendor_name)), false))
++		return false;
++
++	switch (id->br_nominal) {
++	case 13:
++		part = "SFP+10G-T-G";
++		break;
++	case 31:
++		part = "SFP+10G-T-H";
++		break;
++	case 103:
++		part = "SFP+10G-T";
++		break;
++	default:
++		return false;
++	}
++
++	len = sfp_strlen(id->vendor_pn, sizeof(id->vendor_pn));
++	return sfp_match(part, id->vendor_pn, len, false);
++}
++
++static bool sfp_es_host_changed(struct sfp *sfp)
++{
++	struct sfp_eeprom_id current_id;
++	const struct sfp_eeprom_id *old = &sfp->id;
++	int ret;
++
++	if (sfp->sm_state != SFP_S_WAIT_LOS ||
++	    sfp->sm_mod_state != SFP_MOD_PRESENT || sfp->mod_phy ||
++	    !sfp_es_variable_host(&old->base) ||
++	    !sfp_strlen(old->ext.vendor_sn, sizeof(old->ext.vendor_sn)) ||
++	    !of_machine_is_compatible("xiaomi,be10000-es"))
++		return false;
++
++	ret = sfp_read(sfp, false, 0, &current_id, sizeof(current_id));
++	if (ret != sizeof(current_id) ||
++	    current_id.base.br_nominal == old->base.br_nominal ||
++	    !sfp_es_variable_host(&current_id.base) ||
++	    sfp_check(&current_id.base, sizeof(current_id.base) - 1) !=
++			current_id.base.cc_base ||
++	    sfp_check(&current_id.ext, sizeof(current_id.ext) - 1) !=
++			current_id.ext.cc_ext ||
++	    memcmp(current_id.ext.vendor_sn, old->ext.vendor_sn,
++		   sizeof(old->ext.vendor_sn)))
++		return false;
++
++	dev_info(sfp->dev, "host rate changed from %u to %u MBd, reprobing\n",
++		 old->base.br_nominal * 100, current_id.base.br_nominal * 100);
++	return true;
++}
++
+ static void sfp_check_state(struct sfp *sfp)
+ {
+ 	unsigned int state, i, changed;
+@@ -3280,9 +3344,18 @@
+ 		__sfp_sm_event(sfp, state & SFP_F_TX_FAULT ?
+ 				    SFP_E_TX_FAULT : SFP_E_TX_CLEAR);
+ 
+-	if (changed & SFP_F_LOS)
++	if ((changed & SFP_F_LOS) && !(state & SFP_F_LOS) &&
++	    (state & SFP_F_PRESENT) && !(state & SFP_F_TX_FAULT) &&
++	    sfp_es_host_changed(sfp)) {
++		/* Let the normal probe path revalidate A0 and reconfigure
++		 * phylink. Do not manufacture a link event for the old mode.
++		 */
++		__sfp_sm_event(sfp, SFP_E_REMOVE);
++		__sfp_sm_event(sfp, SFP_E_INSERT);
++	} else if (changed & SFP_F_LOS) {
+ 		__sfp_sm_event(sfp, state & SFP_F_LOS ?
+ 				    SFP_E_LOS_HIGH : SFP_E_LOS_LOW);
++	}
+ 	mutex_unlock(&sfp->sm_mutex);
+ 	rtnl_unlock();
+ }
