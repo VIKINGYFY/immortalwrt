@@ -1,0 +1,205 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Tue, 15 Dec 2026 12:36:45 +0800
+Subject: [PATCH] luci-app-router-tool: refresh mapped Ethernet ports on overview
+
+Combine board ports with live adapters referenced by interfaces. Refresh
+network and firewall data before each overview poll so changes made in
+another tab also update the port badges. Retry transient load failures.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/htdocs/luci-static/resources/view/status/index-router-tool.js
++++ b/htdocs/luci-static/resources/view/status/index-router-tool.js
+@@ -4,6 +4,7 @@
+ 'require poll';
+ 'require fs';
+ 'require network';
++'require uci';
+ 'require ui';
+ 
+ return view.extend({
+@@ -42,6 +43,7 @@
+ 			}
+ 
+ 			if (typeof(includes[i].load) == 'function') {
++				includes[i].failed = false;
+ 				tasks.push(includes[i].load().catch(L.bind(function() {
+ 					this.failed = true;
+ 				}, includes[i])));
+@@ -57,6 +59,12 @@
+ 	},
+ 
+ 	poll_status: function(includes, containers, first_load) {
++		/* The read-only overview may stay open while another tab applies
++		 * interface and zone changes. Reload both before refreshing devices.
++		 */
++		if (!first_load)
++			uci.unload([ 'network', 'firewall' ]);
++
+ 		return network.flushCache().then(L.bind(
+ 			this.invokeIncludesLoad, this, includes, first_load
+ 		)).then(function(results) {
+--- a/htdocs/luci-static/resources/view/status/ports-router-tool.js
++++ b/htdocs/luci-static/resources/view/status/ports-router-tool.js
+@@ -175,7 +175,7 @@
+ 	buildVLANMappings(vlanmap);
+ 
+ 	for (let net of networks) {
+-		const l3dev = net.getDevice();
++		const l3dev = net.getDevice() || net.getL2Device();
+ 
+ 		if (!l3dev)
+ 			continue;
+@@ -197,7 +197,7 @@
+ 			if (!netmap[nn])
+ 				continue;
+ 
+-			const l3dev = netmap[nn].getDevice();
++			const l3dev = netmap[nn].getDevice() || netmap[nn].getL2Device();
+ 
+ 			if (!l3dev)
+ 				continue;
+@@ -325,7 +325,7 @@
+ }
+ 
+ function renderNetworkBadge(network, zonename) {
+-	const l3dev = network.getDevice();
++	const l3dev = network.getDevice() || network.getL2Device();
+ 	const span = E('span', { 'class': 'ifacebadge', 'style': 'margin:.125em 0' }, [
+ 		E('span', {
+ 			'class': 'zonebadge',
+@@ -381,98 +381,54 @@
+ 			firewall.getZones(),
+ 			network.getNetworks(),
+ 			uci.load('network')
+-		]).then((data) => {
+-			/* Get all known port names from builtin ports or board.json */
+-			const builtinPorts = data[0] || [];
+-			const board = JSON.parse(data[1] || '{}');
+-			const allPorts = new Set();
+-
+-			/* Collect port names from builtin ethernet ports */
+-			builtinPorts.forEach((port) => {
+-				if (port.device)
+-					allPorts.add(port.device);
+-			});
+-
+-			/* Collect port names from board.json if no builtin ports */
+-			if (allPorts.size === 0 && board.network) {
+-				['lan', 'wan'].forEach((role) => {
+-					if (board.network[role]) {
+-						if (Array.isArray(board.network[role].ports))
+-							board.network[role].ports.forEach((p) => allPorts.add(p));
+-						else if (board.network[role].device)
+-							allPorts.add(board.network[role].device);
+-					}
+-				});
++		]).then(([builtin, json, zones, networks]) => {
++			const mapping = buildInterfaceMapping(zones, networks);
++			const names = new Set(builtin.map(p => p.device).filter(isString));
++
++			if (!names.size) {
++				const board = JSON.parse(json || '{}');
++				for (const role of [ 'lan', 'wan' ]) {
++					const net = board.network?.[role];
++					for (const name of L.toArray(net?.ports || net?.device))
++						names.add(name);
++				}
++			}
++
++			/* Include mapped Ethernet adapters only while the kernel reports
++			 * them. Keep unplugged board ports and exclude DSA conduits,
++			 * virtual links and the VLANs already resolved by the mapping.
++			 */
++			for (const name of Object.keys(mapping)) {
++				if (names.has(name))
++					continue;
++
++				const dev = network.instantiateDevice(name);
++				if (dev.getType() == 'ethernet' && !dev.getParent() &&
++				    dev._devstate('idx') > 0 && dev._devstate('type') == 1 &&
++				    [ 'ethernet', 'wwan' ].includes(dev._devstate('devtype')))
++					names.add(name);
+ 			}
+ 
+-			/* Query PSE status from netifd for all known ports */
+-			const psePromises = Array.from(allPorts).map((devname) => {
+-				return L.resolveDefault(callNetworkDeviceStatus(devname), {}).then((status) => {
+-					return { name: devname, pse: status.pse || null };
+-				});
+-			});
+-
+-			return Promise.all(psePromises).then((pseResults) => {
+-				const pseMap = {};
+-				pseResults.forEach((r) => {
+-					if (r.pse)
+-						pseMap[r.name] = r.pse;
+-				});
+-				data.push(pseMap);
+-				return data;
+-			});
++			const ports = Array.from(names).sort(L.naturalCompare);
++			return Promise.all(ports.map(async device => {
++				const status = await L.resolveDefault(callNetworkDeviceStatus(device), {});
++				return { device, netdev: network.instantiateDevice(device),
++					mapping: mapping[device], pse: status.pse };
++			}));
+ 		});
+ 	},
+ 
+-	render(data) {
++	render(ports) {
+ 		if (L.hasSystemFeature('swconfig'))
+ 			return null;
+ 
+-		const board = JSON.parse(data[1]),
+-		      port_map = buildInterfaceMapping(data[2], data[3]),
+-		      pseMap = data[5] || {};
+-		let known_ports = [];
+-
+-		if (Array.isArray(data[0]) && data[0].length > 0) {
+-			known_ports = data[0].map(port => ({
+-				...port,
+-				netdev: network.instantiateDevice(port.device)
+-			}));
+-		}
+-		else {
+-			if (L.isObject(board) && L.isObject(board.network)) {
+-				for (let k = 'lan'; k != null; k = (k == 'lan') ? 'wan' : null) {
+-					if (!L.isObject(board.network[k]))
+-						continue;
+-
+-					if (Array.isArray(board.network[k].ports))
+-						for (let i = 0; i < board.network[k].ports.length; i++)
+-							known_ports.push({
+-								role: k,
+-								device: board.network[k].ports[i],
+-								netdev: network.instantiateDevice(board.network[k].ports[i])
+-							});
+-					else if (typeof(board.network[k].device) == 'string')
+-						known_ports.push({
+-							role: k,
+-							device: board.network[k].device,
+-							netdev: network.instantiateDevice(board.network[k].device)
+-						});
+-				}
+-			}
+-		}
+-
+-		known_ports.sort(function(a, b) {
+-			return L.naturalCompare(a.device, b.device);
+-		});
+-
+-		return E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit, minmax(100px, 1fr));margin-bottom:1em;align-items:center;justify-items:center;text-align:center' }, known_ports.map(function(port) {
++		return E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit, minmax(100px, 1fr));margin-bottom:1em;align-items:center;justify-items:center;text-align:center' }, ports.map(function(port) {
+ 			const speed = port.netdev.getSpeed();
+ 			const duplex = port.netdev.getDuplex();
+ 			const carrier = port.netdev.getCarrier();
+-			const pmap = port_map[port.netdev.getName()];
++			const pmap = port.mapping;
+ 			const pzones = (pmap && pmap.zones.length) ? pmap.zones.sort((a, b) => L.naturalCompare(a.getName(), b.getName())) : [ null ];
+-			const pse = pseMap[port.device];
++			const pse = port.pse;
+ 			const pseInfo = getPSEStatus(pse);
+ 			const psePower = formatPSEPower(pse);
+ 
