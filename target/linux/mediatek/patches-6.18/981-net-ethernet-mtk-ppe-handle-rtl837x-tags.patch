@@ -1,0 +1,188 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Tue, 15 Dec 2026 22:35:55 +0800
+Subject: [PATCH] net: ethernet: mtk: encode RTL837x tags in PPE entries
+
+Represent the destination service VID, optional customer VLAN and routed
+hop count in hardware entries. Validate source service tags and MAC
+addresses before binding.
+
+Split from:
+- 981-net-ethernet-mtk-offload-rtl837x-untagged-bridge.patch
+  [PATCH] net: ethernet: mtk: offload untagged RTL837x bridge flows
+- 982-net-ethernet-mtk-offload-rtl837x-routed-wan.patch
+  [PATCH] net: ethernet: mtk: offload routed RTL837x WAN flows
+
+Merged from:
+- 981-net-ethernet-mtk-offload-rtl837x-untagged-bridge.patch
+  [PATCH] net: ethernet: mtk: offload untagged RTL837x bridge flows
+- 982-net-ethernet-mtk-offload-rtl837x-routed-wan.patch
+  [PATCH] net: ethernet: mtk: offload routed RTL837x WAN flows
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -427,6 +427,24 @@
+ 	}
+ }
+ 
++void mtk_foe_entry_set_rtl837x_tag(struct mtk_eth *eth,
++				   struct mtk_foe_entry *entry, u16 svid,
++				   u16 cvid, bool routed)
++{
++	struct mtk_foe_mac_info *l2 = mtk_foe_entry_l2(eth, entry);
++
++	/* VPM clear takes the outer TPID from the FOE entry. Only
++	 * bridged packets keep their original TTL and hop limit.
++	 */
++	entry->ib1 &= ~MTK_FOE_IB1_BIND_VLAN_TAG_V2;
++	if (!routed)
++		entry->ib1 &= ~MTK_FOE_IB1_BIND_TTL_V2;
++	entry->ib1 |= mtk_prep_ib1_vlan_layer(eth, cvid ? 2 : 1);
++	l2->etype = ETH_P_8021AD;
++	l2->vlan1 = svid;
++	l2->vlan2 = cvid;
++}
++
+ int mtk_foe_entry_set_pppoe(struct mtk_eth *eth, struct mtk_foe_entry *entry,
+ 			    int sid)
+ {
+@@ -1015,6 +1033,7 @@
+ 	flow_info->hash = hash;
+ 	flow_info->wed_index = entry->wed_index;
+ 	flow_info->wcid = entry->wcid;
++	flow_info->ingress_svid = entry->data.bridge.svid;
+ 
+ 	/* all subflows of a bridge entry come from one station */
+ 	entry->rx_wed_index = rx_wed_index;
+@@ -1049,6 +1068,18 @@
+ 	__mtk_foe_entry_commit(ppe, &flow_info->data, hash);
+ }
+ 
++static bool
++mtk_ppe_rtl837x_mac_match(struct mtk_eth *eth, struct mtk_foe_entry *entry,
++			  const struct ethhdr *eh)
++{
++	struct mtk_foe_mac_info *l2 = mtk_foe_entry_l2(eth, entry);
++
++	return l2->src_mac_hi == get_unaligned_be32(eh->h_source) &&
++	       l2->src_mac_lo == get_unaligned_be16(eh->h_source + 4) &&
++	       l2->dest_mac_hi == get_unaligned_be32(eh->h_dest) &&
++	       l2->dest_mac_lo == get_unaligned_be16(eh->h_dest + 4);
++}
++
+ void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash,
+ 			 int rx_wed_index, u16 rx_wcid)
+ {
+@@ -1065,7 +1096,37 @@
+ 	int dscp;
+ 	u8 *tag;
+ 
++	eh = eth_hdr(skb);
+ #if IS_ENABLED(CONFIG_NET_DSA)
++	if (netdev_uses_dsa(skb->dev) &&
++	    skb->dev->dsa_ptr->tag_ops->proto == DSA_TAG_PROTO_RTL837X_8021AD) {
++		struct vlan_hdr buf, *sh;
++
++		/* The service tag is still on the frame here. Keep both
++		 * tag identities for the ingress check before binding.
++		 */
++		if (eh->h_proto != htons(ETH_P_8021AD))
++			return;
++
++		sh = skb_header_pointer(skb, 0, sizeof(buf), &buf);
++		if (!sh)
++			return;
++		key.svid = ntohs(sh->h_vlan_TCI) & VLAN_VID_MASK;
++		if (!key.svid)
++			return;
++		if (sh->h_vlan_encapsulated_proto == htons(ETH_P_8021Q)) {
++			sh = skb_header_pointer(skb, VLAN_HLEN, sizeof(buf), &buf);
++			if (!sh)
++				return;
++			key.vlan = ntohs(sh->h_vlan_TCI) & VLAN_VID_MASK;
++			if (!key.vlan)
++				return;
++		}
++		if (sh->h_vlan_encapsulated_proto != htons(ETH_P_IP) &&
++		    sh->h_vlan_encapsulated_proto != htons(ETH_P_IPV6))
++			return;
++	}
++
+ 	/* An untagged access frame does not expose its bridge PVID to PPE.
+ 	 * Do not bind it using a MAC-only key shared by distinct VLANs.
+ 	 */
+@@ -1090,6 +1151,22 @@
+ 	dscp = mtk_ppe_skb_dscp(skb);
+ 
+ 	hlist_for_each_entry_safe(entry, n, head, list) {
++		if (entry->ingress_svid != key.svid)
++			continue;
++
++		if (key.svid) {
++			if (entry->ingress_cvid != key.vlan)
++				continue;
++			/* Routed entries contain the rewritten output MACs. */
++			if (!is_zero_ether_addr(entry->ingress_dmac)) {
++				if (!ether_addr_equal(entry->ingress_dmac, eh->h_dest) ||
++				    !is_valid_ether_addr(eh->h_source))
++					continue;
++			} else if (!mtk_ppe_rtl837x_mac_match(ppe->eth, &entry->data, eh)) {
++				continue;
++			}
++		}
++
+ 		if (found ||
+ 		    !mtk_flow_entry_match(ppe->eth, entry, &foe, entry_len)) {
+ 			if (entry->hash == hash)
+@@ -1112,11 +1189,9 @@
+ 	if (found)
+ 		goto out;
+ 
+-	eh = eth_hdr(skb);
+ 	ether_addr_copy(key.dest_mac, eh->h_dest);
+ 	ether_addr_copy(key.src_mac, eh->h_source);
+ 	tag = skb->data - 2;
+-	key.vlan = 0;
+ 	switch (skb->protocol) {
+ #if IS_ENABLED(CONFIG_NET_DSA)
+ 	case htons(ETH_P_XDSA):
+@@ -1124,6 +1199,8 @@
+ 			goto out;
+ 
+ 		switch (skb->dev->dsa_ptr->tag_ops->proto) {
++		case DSA_TAG_PROTO_RTL837X_8021AD:
++			break;
+ 		case DSA_TAG_PROTO_MTK:
+ 			if (!skb_metadata_dst(skb))
+ 				tag += 4;
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.h
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.h
+@@ -147,6 +147,7 @@
+ 	u8 dest_mac[ETH_ALEN];
+ 	u8 src_mac[ETH_ALEN];
+ 	u16 vlan;
++	u16 svid;
+ 
+ 	struct {} key_end;
+ 
+@@ -320,6 +321,9 @@
+ 	u16 hash;
+ 	u16 wcid;
+ 	u16 rx_wcid;
++	u16 ingress_svid;
++	u16 ingress_cvid;
++	u8 ingress_dmac[ETH_ALEN];
+ 	struct mtk_foe_entry data;
+ 	struct rhash_head node;
+ 	unsigned long cookie;
+@@ -413,6 +417,9 @@
+ 			  int port);
+ int mtk_foe_entry_set_vlan(struct mtk_eth *eth, struct mtk_foe_entry *entry,
+ 			   int vid);
++void mtk_foe_entry_set_rtl837x_tag(struct mtk_eth *eth,
++				   struct mtk_foe_entry *entry, u16 svid,
++				   u16 cvid, bool routed);
+ int mtk_foe_entry_set_pppoe(struct mtk_eth *eth, struct mtk_foe_entry *entry,
+ 			    int sid);
+ int mtk_foe_entry_set_wdma(struct mtk_eth *eth, struct mtk_foe_entry *entry,
