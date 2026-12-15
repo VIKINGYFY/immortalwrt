@@ -40,6 +40,8 @@ export function read_snapshot(text, mode, legacy) {
 		type(s.sid) == 'string' && length(s.sid) && type(s.type) == 'string' && length(s.type);
 	if (state?.version != 1 || index([ 'main', 'sub', 'ap' ], mode) < 0 || state.mode != mode || type(state.subnet_done) != 'bool' ||
 		(exists(state, 'manual_lan') && type(state.manual_lan) != 'bool') ||
+		(exists(state, 'checked_wans') && (type(state.checked_wans) != 'array' ||
+			length(filter(state.checked_wans, name => type(name) != 'string')))) ||
 		(exists(state, 'dhcpv4_defaults') && type(state.dhcpv4_defaults) != 'bool') ||
 		(exists(state, 'proto') && state.proto != null && type(state.proto) != 'string') ||
 		(exists(state, 'lan') && (type(state.lan) != 'object' ||
@@ -122,7 +124,7 @@ export function lan_context(uci) {
 	return result;
 }
 
-export function finish_snapshot(uci, state) {
+export function finish_snapshot(uci, state, primary) {
 	for (let o in state.options) {
 		let value = uci.get(o.config, o.sid, o.key);
 		if (state.mode != 'ap' && exists(o, 'expected') && !option_equal(o, value, o.expected)) o.custom = true;
@@ -146,7 +148,7 @@ export function finish_snapshot(uci, state) {
 	if (state.mode != 'ap') {
 		state.created = [];
 		state.lan = lan_context(uci);
-		state.proto = uci.get('network', 'wan', 'proto');
+		state.proto = uci.get('network', primary, 'proto');
 	}
 	return sprintf('%J', state);
 }

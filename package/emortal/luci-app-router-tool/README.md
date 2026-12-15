@@ -57,3 +57,26 @@ intact.
 Regular runtime paths do not repair old snapshot formats. They still record new
 sections, restore AP settings, preserve manual edits, and resume interrupted
 configuration transactions. These operations are part of normal mode switching.
+
+## Boards with multiple uplinks
+
+Use separate device arguments in board.d, for example
+`ucidef_set_interfaces_lan_wan "lan0 lan1" "wan0" "wan1" "wan2"`.
+The interface pairs are `wan0` and `wan0_6`, `wan1` and `wan1_6`, etc.
+Multi-WAN route metrics start at 10 and increase by 10. To choose independent
+protocols, declare each link with `ucidef_set_interface_wan`, for example
+`ucidef_set_interface_wan "eth1" "dhcp" "wan0" 10` and
+`ucidef_set_interface_wan "eth2" "pppoe" "wan1" 20`.
+A single WAN keeps the `wan` and `wan6` interface names.
+A single argument containing several WAN ports still creates a bridge.
+
+The board description lists all physical WAN ports under `network.wan.ports`
+for the overview and names the logical networks in `network.wan.interfaces`.
+Each member carries `role=wan`. Both address
+families join the WAN firewall zone. The primary WAN determines the router
+preset and owns IPv6 relay service. Each uplink's first IPv4 lease participates
+in LAN conflict detection. Route metrics set preference. They do not perform
+health checks or load balancing.
+
+Disconnect redundant upstream cables before enabling AP mode. The AP bridge
+uses all declared Ethernet uplinks and could otherwise form a loop.

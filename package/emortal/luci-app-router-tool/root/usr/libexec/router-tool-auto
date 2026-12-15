@@ -4,7 +4,7 @@ import { cursor } from 'uci';
 import { readfile, open, mkdir, stat, writefile, unlink, glob } from 'fs';
 import { connect } from 'ubus';
 import { openlog, syslog, closelog, LOG_PID, LOG_DAEMON, LOG_DEBUG, LOG_INFO, LOG_NOTICE, LOG_WARNING, LOG_ERR } from 'log';
-import { synchronize } from '/usr/share/router-tool/auto.uc';
+import { synchronize, wan_addresses, wan_names } from '/usr/share/router-tool/auto.uc';
 import { read_snapshot, check_snapshot } from '/usr/share/router-tool/snapshot.uc';
 import { configuration, transaction, save_transaction, commit_transaction } from '/usr/share/router-tool/transaction.uc';
 
@@ -86,16 +86,13 @@ try {
 	if (!ap && uci.get('router-tool', 'main', 'ap_state'))
 		die('Mode switch refused: an AP snapshot exists while AP mode is disabled; restore AP mode and use LuCI to switch back');
 	if (ap) check_snapshot(uci, read_snapshot(uci.get('router-tool', 'main', 'ap_state'), 'ap'));
-	let upstream = [];
+	let upstream = {};
 	if (!ap) {
 		try {
 			let bus = connect();
-			let status = bus?.call('network.interface.wan', 'status', {});
-			if (status?.up && status.proto == uci.get('network', 'wan', 'proto'))
-				upstream = map(status['ipv4-address'] || [], address => `${address.address}/${address.mask}`);
+			upstream = wan_addresses(uci, bus);
 			bus?.disconnect();
-			if (status) unlink('/var/run/router-tool-log-wan');
-			else log_once(LOG_DEBUG, 'wan', 'WAN status is unavailable; LAN subnet check awaits the next interface event');
+			unlink('/var/run/router-tool-log-wan');
 		}
 		catch (e) {
 			log_once(LOG_WARNING, 'wan', 'WAN status query failed; LAN subnet check deferred: ' + e.message);
@@ -122,7 +119,7 @@ try {
 		save_transaction(transaction_path, pending);
 		changed = commit(pending);
 	}
-	let mode = ap ? 'ap' : uci.get('network', 'wan', 'proto') == 'pppoe' ? 'main' : 'sub';
+	let mode = ap ? 'ap' : uci.get('network', wan_names()[0], 'proto') == 'pppoe' ? 'main' : 'sub';
 	let status = sprintf('%J', { mode,
 		lan_proto: uci.get('network', 'lan', 'proto'), lan_address: uci.get('network', 'lan', 'ipaddr') });
 	if (readfile('/var/run/router-tool-status') != status) {

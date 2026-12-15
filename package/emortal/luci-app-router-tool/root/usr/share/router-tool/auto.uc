@@ -1,4 +1,5 @@
 // Shared preset data is also used by the LuCI post-parse save callback.
+import { readfile } from 'fs';
 import { read_snapshot, record_option, custom_option, tracked_option, lan_context, equal, finish_snapshot } from './snapshot.uc';
 
 function sections(uci, config, type) {
@@ -11,13 +12,34 @@ function array(value) {
 	return type(value) == 'array' ? value : value == null ? [] : split(value, /\s+/);
 }
 
-function wan6_device(uci) {
-	let proto = uci.get('network', 'wan', 'proto');
-	let device = uci.get('network', 'wan', 'device');
-	// Ethernet IPv6 must be available before the IPv4 DHCP lease arrives.
-	// PPP and other protocols still need their negotiated L3 device.
+// Only board-declared uplinks belong to the factory preset. User-created
+// tunnels, VLANs and interfaces with similar names keep their own policy.
+export function wan_names() {
+	let names = json(readfile('/etc/board.json') || '{}')?.network?.wan?.interfaces;
+	return type(names) == 'array' && length(names) ? names : [ 'wan' ];
+}
+
+export function wan6_name(name) {
+	return name == 'wan' ? 'wan6' : name + '_6';
+}
+
+export function wan_addresses(uci, bus) {
+	let addresses = {};
+	for (let name in wan_names()) {
+		let status = bus?.call('network.interface.' + name, 'status', {});
+		if (status?.up && status.proto == uci.get('network', name, 'proto') && length(status['ipv4-address'] || []))
+			addresses[name] = map(status['ipv4-address'], a => `${a.address}/${a.mask}`);
+	}
+	return addresses;
+}
+
+function wan6_device(uci, name) {
+	let proto = uci.get('network', name, 'proto');
+	let device = uci.get('network', name, 'device');
+	// PPP needs its negotiated L3 device. DHCPv6 on Ethernet can start
+	// before the matching IPv4 lease arrives.
 	return index([ 'dhcp', 'static' ], proto) >= 0 &&
-		type(device) == 'string' && length(device) && !match(device, /\s/) ? device : '@wan';
+		type(device) == 'string' && length(device) && !match(device, /\s/) ? device : '@' + name;
 }
 
 function subnet(value, netmask) {
@@ -51,7 +73,7 @@ function overlaps(a, b) {
 	return (a.address & mask) == (b.address & mask);
 }
 
-export function synchronize(uci, data, upstream4, target) {
+export function synchronize(uci, data, leases, target) {
 	let changed = {};
 	if (uci.get_all('router-tool', 'main')?.['.type'] != 'settings')
 		die('Invalid router-tool.main settings section');
@@ -107,7 +129,9 @@ export function synchronize(uci, data, upstream4, target) {
 	}
 	let sid = sections(uci, 'network', 'globals')[0]?.['.name'] || ensure('network', 'globals', 'globals');
 	let ap = uci.get('router-tool', 'main', 'ap_mode') == '1';
-	let role = uci.get('network', 'wan', 'proto') == 'pppoe' ? 'main' : 'sub';
+	let wans = wan_names();
+	let primary = wans[0];
+	let role = uci.get('network', primary, 'proto') == 'pppoe' ? 'main' : 'sub';
 	let previous = uci.get('router-tool', 'main', 'auto_role');
 	let saved = uci.get('router-tool', 'main', 'state');
 	let state = previous || saved ? read_snapshot(saved, previous) : null;
@@ -133,6 +157,12 @@ export function synchronize(uci, data, upstream4, target) {
 		set('router-tool', 'main', { offload_defaults_done: '1' });
 	}
 	if (ap) return keys(changed);
+	let managed = [];
+	for (let name in wans) {
+		let v6 = wan6_name(name);
+		if (name == 'wan' || uci.get_all('network', name)) push(managed, name);
+		if (name == 'wan' || uci.get_all('network', v6)) push(managed, v6);
+	}
 	if (previous != role) {
 		let context = previous_state?.lan;
 		let manual_lan = !!previous_state?.manual_lan || context && !equal(context, lan_context(uci));
@@ -142,13 +172,26 @@ export function synchronize(uci, data, upstream4, target) {
 		state = { version: 1, mode: role, options: deleted, created: [], manual_lan: !!manual_lan,
 			subnet_done: role != 'sub' || !!manual_lan, lan: lan_context(uci) };
 		recorder = state;
-		for (let group in [ data.common, data.roles[role] ])
-			for (let config in [ 'network', 'dhcp' ])
-				for (let name, options in group[config] || {}) {
-					let section = ensure(config, config == 'network' ? 'interface' : 'dhcp', name);
-					set(config, section, config == 'network' && name == 'wan6' ?
-						{ ...options, device: wan6_device(uci) } : options);
+		// The WAN keys in auto.json are templates. The primary uplink
+		// determines the router role and is the only IPv6 relay master.
+		for (let config in [ 'network', 'dhcp' ]) {
+			let type_name = config == 'network' ? 'interface' : 'dhcp';
+			for (let group in [ data.common, data.roles[role] ])
+				if (group[config]?.lan)
+					set(config, ensure(config, type_name, 'lan'), group[config].lan);
+			for (let name in wans) {
+				let v6 = wan6_name(name);
+				let preset = data.roles[name == primary ? role : 'main'];
+				for (let net in [ name, v6 ]) {
+					if (index(managed, net) < 0) continue;
+					let key = net == name ? 'wan' : 'wan6';
+					let options = { ...data.common[config][key], ...(preset[config]?.[key] || {}) };
+					if (config == 'dhcp') options.interface = net;
+					else if (net == v6) options.device = wan6_device(uci, name);
+					set(config, ensure(config, type_name, net), options);
 				}
+			}
+		}
 		let zones = {};
 		for (let name in [ 'lan', 'wan' ]) {
 			let existing = find_unique('firewall', 'zone', section => section.name == name);
@@ -157,9 +200,9 @@ export function synchronize(uci, data, upstream4, target) {
 			set('firewall', zones[name], { name, ...data.firewall.zones[name] });
 		}
 		for (let section in sections(uci, 'firewall', 'zone')) {
-			let networks = filter(array(uci.get('firewall', section['.name'], 'network')), name => index([ 'lan', 'wan', 'wan6' ], name) < 0);
+			let networks = filter(array(uci.get('firewall', section['.name'], 'network')), name => name != 'lan' && index(managed, name) < 0);
 			if (section['.name'] == zones.lan) push(networks, 'lan');
-			if (section['.name'] == zones.wan) push(networks, 'wan', 'wan6');
+			if (section['.name'] == zones.wan) push(networks, ...managed);
 			set('firewall', section['.name'], { network: length(networks) ? networks : null });
 		}
 		for (let section in sections(uci, 'firewall', 'defaults')) set('firewall', section['.name'], { disable_ipv6: null });
@@ -178,9 +221,13 @@ export function synchronize(uci, data, upstream4, target) {
 		recorder = null;
 		set('router-tool', 'main', { auto_role: role });
 	}
-	// Await the first lease, then check the LAN subnet once for this mode.
-	// Later lease events must not overwrite a user's addressing decisions.
-	if (role == 'sub' && !state.subnet_done && length(upstream4 || [])) {
+	// Check each WAN's first lease, including links plugged in later.
+	let active = keys(leases || {});
+	let checked = state.checked_wans || (state.subnet_done ? [ primary ] : []);
+	let dirty = previous != role;
+	if (role == 'sub' && !state.manual_lan && length(filter(active, name => index(checked, name) < 0))) {
+		let upstream4 = [];
+		for (let name in active) push(upstream4, ...leases[name]);
 		let context = state.lan;
 		if (context && !equal(context, lan_context(uci))) state.manual_lan = true;
 		recorder = state;
@@ -204,21 +251,27 @@ export function synchronize(uci, data, upstream4, target) {
 		}
 		recorder = null;
 		state.subnet_done = true;
-		set('router-tool', 'main', { state: finish_snapshot(uci, state) });
+		state.checked_wans = [ ...checked, ...filter(active, name => index(checked, name) < 0) ];
+		dirty = true;
 	}
-	else if (previous != role) set('router-tool', 'main', { state: finish_snapshot(uci, state) });
-	else {
-		let protocol = tracked_option(state, 'network', 'wan', 'proto');
-		let last_proto = state.proto;
-		let device = tracked_option(state, 'network', 'wan6', 'device');
-		if (last_proto != uci.get('network', 'wan', 'proto') ||
-			device && !device.custom && device.expected != wan6_device(uci) && !custom_option(uci, state, 'network', 'wan6', 'device')) {
+	if (previous == role) {
+		for (let name in wans) {
+			let v6 = wan6_name(name);
+			let device = tracked_option(state, 'network', v6, 'device');
+			let expected = wan6_device(uci, name);
+			if (!device || device.custom || device.expected == expected ||
+			    !uci.get_all('network', v6) || custom_option(uci, state, 'network', v6, 'device')) continue;
 			recorder = state;
-			set('network', 'wan6', { device: wan6_device(uci) });
+			set('network', v6, { device: expected });
 			recorder = null;
-			if (protocol) protocol.expected = uci.get('network', 'wan', 'proto');
-			set('router-tool', 'main', { state: finish_snapshot(uci, state) });
+			dirty = true;
+		}
+		if (state.proto != uci.get('network', primary, 'proto')) {
+			let protocol = tracked_option(state, 'network', primary, 'proto');
+			if (protocol) protocol.expected = uci.get('network', primary, 'proto');
+			dirty = true;
 		}
 	}
+	if (dirty) set('router-tool', 'main', { state: finish_snapshot(uci, state, primary) });
 	return keys(changed);
 }

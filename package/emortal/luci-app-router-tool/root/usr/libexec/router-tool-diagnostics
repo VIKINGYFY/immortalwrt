@@ -43,7 +43,15 @@ for (let name, radio in json(readfile("/dev/stdin")) || {})
 '
 
 section interfaces
-for interface in lan wan wan6; do
+uplinks=$(ucode -e '
+import { cursor } from "uci";
+import { wan_names, wan6_name } from "/usr/share/router-tool/auto.uc";
+let uci = cursor();
+for (let name in wan_names()) {
+	print(name, " ");
+	if (uci.get_all("network", wan6_name(name))) print(wan6_name(name), " ");
+}')
+for interface in lan $uplinks; do
 	printf '%s\n' "$interface"
 	ubus call "network.interface.$interface" status 2>&1
 done
