@@ -1,11 +1,10 @@
 From: Sam Shih <sam.shih@mediatek.com>
-Date: Tue, 15 Dec 2026 17:41:46 +0800
-Subject: [PATCH] arm64: dts: mediatek: calibrate MT7988A and link CPU and CCI OPPs
+Date: Tue, 15 Dec 2026 18:31:44 +0800
+Subject: [PATCH] arm64: dts: mediatek: enable 2.2 GHz on MT7988A and MT7988D
 
-Keep the eFuse cells and link CPU and CCI operating points to avoid
-interpolation outside the CCI table. Allow explicitly selected builds
-to include a lab-tested 2.2 GHz CPU OPP with passive cooling.
-Leave the stock frequency and voltage limits in place by default.
+Keep the eFuse calibration cells and map each CPU operating point to a
+supported CCI rate. Add the 2.2 GHz operating point to the shared table
+at 930 mV with CCI at 1080 MHz and passive CPU cooling at 75 degrees C.
 
 Based on upstream commit c776eb44070d009375559d8c6eb8790edfe129a9.
 
@@ -21,7 +20,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #include <dt-bindings/interrupt-controller/arm-gic.h>
  #include <dt-bindings/phy/phy.h>
  #include <dt-bindings/pinctrl/mt65xx.h>
-@@ -23,21 +24,26 @@
+@@ -23,21 +24,22 @@
  	cci_opp: opp-table-cci {
  		compatible = "operating-points-v2";
  		opp-shared;
@@ -43,16 +42,13 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 -		opp-1080000000 {
 +		cci_1080: opp-1080000000 {
  			opp-hz = /bits/ 64 <1080000000>;
-+#ifdef MT7988_CPU_2200
+-			opp-microvolt = <900000>;
 +			/* CPU and CCI share Vproc during early boot. */
 +			opp-microvolt = <930000>;
-+#else
- 			opp-microvolt = <900000>;
-+#endif
  		};
  	};
  
-@@ -55,7 +61,10 @@
+@@ -55,7 +57,10 @@
  				 <&topckgen CLK_TOP_XTAL>;
  			clock-names = "cpu", "intermediate";
  			operating-points-v2 = <&cluster0_opp>;
@@ -63,7 +59,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		};
  
  		cpu1: cpu@1 {
-@@ -68,7 +77,10 @@
+@@ -68,7 +73,10 @@
  				 <&topckgen CLK_TOP_XTAL>;
  			clock-names = "cpu", "intermediate";
  			operating-points-v2 = <&cluster0_opp>;
@@ -74,7 +70,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		};
  
  		cpu2: cpu@2 {
-@@ -81,7 +93,10 @@
+@@ -81,7 +89,10 @@
  				 <&topckgen CLK_TOP_XTAL>;
  			clock-names = "cpu", "intermediate";
  			operating-points-v2 = <&cluster0_opp>;
@@ -85,7 +81,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		};
  
  		cpu3: cpu@3 {
-@@ -94,7 +109,10 @@
+@@ -94,7 +105,10 @@
  				 <&topckgen CLK_TOP_XTAL>;
  			clock-names = "cpu", "intermediate";
  			operating-points-v2 = <&cluster0_opp>;
@@ -96,7 +92,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		};
  
  		l2_cache: l2-cache {
-@@ -109,20 +127,31 @@
+@@ -109,20 +123,29 @@
  
  			opp-800000000 {
  				opp-hz = /bits/ 64 <800000000>;
@@ -118,41 +114,35 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +				required-opps = <&cci_1080>;
  				opp-microvolt = <900000>;
  			};
-+#ifdef MT7988_CPU_2200
 +			opp-2200000000 {
 +				opp-hz = /bits/ 64 <2200000000>;
 +				required-opps = <&cci_1080>;
 +				opp-microvolt = <930000>;
 +			};
-+#endif
  		};
  	};
  
-@@ -1319,12 +1348,27 @@
+@@ -1319,12 +1342,23 @@
  			polling-delay = <1000>;
  			thermal-sensors = <&lvts 0>;
  			trips {
-+#ifdef MT7988_CPU_2200
 +				cpu_trip_passive: cpu-passive {
 +					temperature = <75000>;
 +					hysteresis = <5000>;
 +					type = "passive";
 +				};
-+#endif
  				cpu_trip_crit: crit {
  					temperature = <125000>;
  					hysteresis = <2000>;
  					type = "critical";
  				};
  			};
-+#ifdef MT7988_CPU_2200
 +			cooling-maps {
 +				map-cpufreq {
 +					trip = <&cpu_trip_passive>;
 +					cooling-device = <&cpu0 1 THERMAL_NO_LIMIT>;
 +				};
 +			};
-+#endif
  		};
  	};
  
