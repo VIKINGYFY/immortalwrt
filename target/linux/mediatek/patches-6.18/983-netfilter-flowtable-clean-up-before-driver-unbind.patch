@@ -1,0 +1,33 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Tue, 15 Dec 2026 13:16:50 +0800
+Subject: [PATCH] netfilter: flowtable: tear down device flows before unbind
+
+On a firewall reload the flow block can lose its last driver callback
+before the flow table is freed. The destroy requests then reach no
+driver. A later flow reusing the same cookie is rejected with -EEXIST
+by the MediaTek PPE driver.
+
+Drain outstanding operations before running per-device cleanup so that
+GC does not skip pending flows. Keep the callbacks installed until their
+destroy requests have finished. Leave the software and XDP path alone.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1308,6 +1308,15 @@
+ 	if (!nf_flowtable_hw_offload(flowtable))
+ 		return nf_flow_offload_xdp_setup(flowtable, dev, cmd);
+ 
++	/* Remove flows while the driver can still process their destroy
++	 * requests. A pending add or stats job would defer teardown past
++	 * the last callback, leaving stale cookies on a firewall reload.
++	 */
++	if (cmd == FLOW_BLOCK_UNBIND) {
++		nf_flow_table_offload_flush(flowtable);
++		nf_flow_table_gc_cleanup(flowtable, dev);
++	}
++
+ 	if (dev->netdev_ops->ndo_setup_tc)
+ 		err = nf_flow_table_offload_cmd(&bo, flowtable, dev, cmd,
+ 						&extack);
