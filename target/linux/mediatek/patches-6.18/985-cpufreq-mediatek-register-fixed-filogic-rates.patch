@@ -1,0 +1,89 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Tue, 15 Dec 2026 22:35:55 +0800
+Subject: [PATCH] cpufreq: mediatek: register fixed Filogic rates with cpufreq-dt
+
+Register the boot clock as the only shared operating point. Keep MT7988A
+and MT7988D on the MediaTek driver for CPU and CCI voltage scaling.
+
+Split from:
+- 985-cpufreq-mediatek-report-fixed-filogic-cpu-clocks.patch
+  [PATCH] cpufreq: mediatek: report fixed Filogic CPU clocks via cpufreq-dt
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/cpufreq/cpufreq-dt-platdev.c
++++ b/drivers/cpufreq/cpufreq-dt-platdev.c
+@@ -134,6 +134,8 @@
+ 	{ .compatible = "mediatek,mt2712", },
+ 	{ .compatible = "mediatek,mt7622", },
+ 	{ .compatible = "mediatek,mt7623", },
++	{ .compatible = "mediatek,mt7988a", },
++	{ .compatible = "mediatek,mt7988d", },
+ 	{ .compatible = "mediatek,mt8167", },
+ 	{ .compatible = "mediatek,mt817x", },
+ 	{ .compatible = "mediatek,mt8173", },
+--- a/drivers/cpufreq/mediatek-cpufreq.c
++++ b/drivers/cpufreq/mediatek-cpufreq.c
+@@ -16,6 +16,8 @@
+ #include <linux/pm_opp.h>
+ #include <linux/regulator/consumer.h>
+ 
++#include "cpufreq-dt.h"
++
+ struct mtk_cpufreq_platform_data {
+ 	int min_volt_shift;
+ 	int max_volt_shift;
+@@ -763,6 +765,53 @@
+ };
+ MODULE_DEVICE_TABLE(of, mtk_cpufreq_machines);
+ 
++#if IS_BUILTIN(CONFIG_CPUFREQ_DT) && !defined(MODULE)
++/* Fixed-supply Filogic CPUs share a single clock and have no DT OPP table. */
++static int __init mt798x_fixed_cpufreq_init(void)
++{
++	static const struct of_device_id clocks[] __initconst = {
++		{ .compatible = "mediatek,mt7981-apmixedsys" },
++		{ .compatible = "mediatek,mt7986-apmixedsys" },
++		{ .compatible = "mediatek,mt7987-mcusys" },
++		{ }
++	};
++	struct device *cpu = get_cpu_device(0);
++	struct device_node *provider __free(device_node) = NULL;
++	unsigned long rate;
++	struct clk *clk;
++	int ret;
++
++	if (!cpu || of_property_present(cpu->of_node, "operating-points-v2"))
++		return -ENODEV;
++
++	provider = of_parse_phandle(cpu->of_node, "clocks", 0);
++	if (!of_match_node(clocks, provider))
++		return -ENODEV;
++
++	clk = clk_get(cpu, NULL);
++	if (IS_ERR(clk))
++		return PTR_ERR(clk);
++
++	rate = clk_get_rate(clk);
++	clk_put(clk);
++	if (!rate)
++		return -EINVAL;
++
++	ret = dev_pm_opp_add(cpu, rate, 0);
++	if (ret)
++		return ret;
++
++	ret = dev_pm_opp_set_sharing_cpus(cpu, cpu_possible_mask);
++	if (!ret)
++		ret = PTR_ERR_OR_ZERO(cpufreq_dt_pdev_register(cpu));
++	if (ret)
++		dev_pm_opp_remove(cpu, rate);
++
++	return ret;
++}
++late_initcall(mt798x_fixed_cpufreq_init);
++#endif
++
+ static int __init mtk_cpufreq_driver_init(void)
+ {
+ 	struct device_node *np;

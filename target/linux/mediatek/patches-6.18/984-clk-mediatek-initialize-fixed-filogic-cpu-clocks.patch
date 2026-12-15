@@ -1,0 +1,157 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Tue, 15 Dec 2026 22:35:55 +0800
+Subject: [PATCH] clk: mediatek: initialize fixed Filogic CPU clocks
+
+Program ARMPLL once on MT7981, MT7986 and MT7987 before publishing
+clocks. Switch to the crystal during programming and verify register
+readback before reselecting the PLL.
+
+Split from:
+- 984-clk-mediatek-set-fixed-cpu-rates-on-mt7981-mt7986-mt7987.patch
+  [PATCH] clk: mediatek: set fixed CPU rates on MT7981, MT7986 and MT7987
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/clk/mediatek/clk-mt7981-apmixed.c
++++ b/drivers/clk/mediatek/clk-mt7981-apmixed.c
+@@ -15,6 +15,7 @@
+ #include "clk-mtk.h"
+ #include "clk-mux.h"
+ #include "clk-pll.h"
++#include "clk-mt798x-cpu.h"
+ 
+ #include <dt-bindings/clock/mediatek,mt7981-clk.h>
+ #include <linux/clk.h>
+@@ -76,6 +77,7 @@
+ 	if (!clk_data)
+ 		return -ENOMEM;
+ 
++	mt798x_set_cpu_rate(&pdev->dev, 0x0200, 1500);
+ 	mtk_clk_register_plls(&pdev->dev, plls, ARRAY_SIZE(plls), clk_data);
+ 
+ 	r = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, clk_data);
+--- a/drivers/clk/mediatek/clk-mt7986-apmixed.c
++++ b/drivers/clk/mediatek/clk-mt7986-apmixed.c
+@@ -13,6 +13,7 @@
+ #include "clk-mtk.h"
+ #include "clk-mux.h"
+ #include "clk-pll.h"
++#include "clk-mt798x-cpu.h"
+ 
+ #include <dt-bindings/clock/mt7986-clk.h>
+ #include <linux/clk.h>
+@@ -74,6 +75,7 @@
+ 	if (!clk_data)
+ 		return -ENOMEM;
+ 
++	mt798x_set_cpu_rate(&pdev->dev, 0x0200, 2200);
+ 	mtk_clk_register_plls(&pdev->dev, plls, ARRAY_SIZE(plls), clk_data);
+ 
+ 	r = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, clk_data);
+--- a/drivers/clk/mediatek/clk-mt7987-apmixed.c
++++ b/drivers/clk/mediatek/clk-mt7987-apmixed.c
+@@ -13,6 +13,7 @@
+ #include "clk-gate.h"
+ #include "clk-mux.h"
+ #include "clk-pll.h"
++#include "clk-mt798x-cpu.h"
+ #include <dt-bindings/clock/mediatek,mt7987-clk.h>
+ 
+ #define MT7987_PLL_FMAX (2500UL * MHZ)
+@@ -86,6 +87,7 @@
+ 	if (!clk_data)
+ 		return -ENOMEM;
+ 
++	mt798x_set_cpu_rate(&pdev->dev, 0x0104, 2200);
+ 	r = mtk_clk_register_plls(&pdev->dev, plls, ARRAY_SIZE(plls), clk_data);
+ 	if (r)
+ 		goto free_apmixed_data;
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt798x-cpu.h
+@@ -0,0 +1,86 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __CLK_MT798X_CPU_H
++#define __CLK_MT798X_CPU_H
++
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/irqflags.h>
++#include <linux/of_address.h>
++
++/* BUS_PLL_DIVIDER is in MCUSYS, separate from APMIXEDSYS on all three SoCs. */
++#define MT798X_BUS_PLL_DIVIDER	0x104007c0
++#define MT798X_ARMPLL_SEL	BIT(9)
++#define MT798X_PLL_EN		BIT(0)
++#define MT798X_PLL_CHG		BIT(2)
++#define MT798X_PLL_DIV		GENMASK(6, 4)
++
++static bool mt798x_program_cpu_pll(void __iomem *con0, u32 config, u32 pcw)
++{
++	u32 off = config & ~(MT798X_PLL_EN | MT798X_PLL_CHG);
++
++	/* Stage the full 32-bit control word at /2 while the PLL is off. */
++	writel(readl(con0) & ~(MT798X_PLL_EN | MT798X_PLL_CHG), con0);
++	writel((off & ~MT798X_PLL_DIV) | FIELD_PREP(MT798X_PLL_DIV, 1), con0);
++	udelay(20);
++	writel(pcw, con0 + 4);
++	if (readl(con0 + 4) != pcw)
++		return false;
++
++	writel(off | MT798X_PLL_CHG, con0);
++	udelay(20);
++	writel(off | MT798X_PLL_CHG | MT798X_PLL_EN, con0);
++	udelay(100);
++	writel(config, con0);
++	udelay(20);
++
++	return readl(con0) == config && readl(con0 + 4) == pcw;
++}
++
++/* Set the fixed rate before the common clock framework caches ARMPLL. */
++static void mt798x_set_cpu_rate(struct device *dev, u32 offset, u32 mhz)
++{
++	void __iomem *base, *mux, *con0;
++	u32 bus, old, pcw, target, config;
++	unsigned long flags;
++
++	base = of_iomap(dev->of_node, 0);
++	mux = ioremap(MT798X_BUS_PLL_DIVIDER, sizeof(u32));
++	if (!base || !mux) {
++		dev_err(dev, "cannot map CPU clock registers\n");
++		goto out;
++	}
++
++	con0 = base + offset;
++	bus = readl(mux);
++	old = readl(con0);
++	pcw = readl(con0 + 4);
++	/* 40 MHz reference, 25 fractional bits and no post-divider. */
++	target = (mhz / 20) << 24;
++	config = old & ~(MT798X_PLL_DIV | MT798X_PLL_CHG);
++	if (!(bus & MT798X_ARMPLL_SEL) || !(old & MT798X_PLL_EN) ||
++	    (pcw == target && config == old))
++		goto out;
++
++	local_irq_save(flags);
++	writel(bus & ~MT798X_ARMPLL_SEL, mux);
++	if (readl(mux) == (bus & ~MT798X_ARMPLL_SEL)) {
++		if (!mt798x_program_cpu_pll(con0, config, target) &&
++		    !mt798x_program_cpu_pll(con0, old, pcw)) {
++			local_irq_restore(flags);
++			dev_err(dev, "CPU PLL restore failed, staying on crystal\n");
++			goto out;
++		}
++	}
++	writel(bus, mux);
++	local_irq_restore(flags);
++	if (readl(mux) != bus || readl(con0 + 4) != target || readl(con0) != config)
++		dev_warn(dev, "CPU clock did not reach %u MHz\n", mhz);
++out:
++	if (mux)
++		iounmap(mux);
++	if (base)
++		iounmap(base);
++}
++
++#endif
