@@ -1,17 +1,26 @@
-From eef758fee8d25f56086eaaf7df1edb19929ced1a Mon Sep 17 00:00:00 2001
 From: "SkyLake.Huang" <skylake.huang@mediatek.com>
-Date: Thu, 23 Jun 2022 18:39:56 +0800
-Subject: [PATCH 5/6] drivers: mtd: spinand: Add calibration support for
- spinand
+Date: Tue, 15 Dec 2026 22:35:55 +0800
+Subject: [PATCH] mtd: spinand: calibrate reads through SPI memory operations
+
+Run calibration at SPI NAND initialization. Use the read delay
+parameters required by spinand_wait in this kernel.
+
+Split from:
+- 436-drivers-mtd-spi-nor-Add-calibration-support-for-spi-.patch
+  7ec7de94c87654e6cc3f8f604b2f65c003f3e5dc
+
+Merged from:
+- 435-drivers-mtd-spinand-Add-calibration-support-for-spin.patch
+  eef758fee8d25f56086eaaf7df1edb19929ced1a
+- 436-drivers-mtd-spi-nor-Add-calibration-support-for-spi-.patch
+  7ec7de94c87654e6cc3f8f604b2f65c003f3e5dc
 
 Signed-off-by: SkyLake.Huang <skylake.huang@mediatek.com>
----
- drivers/mtd/nand/spi/core.c | 54 +++++++++++++++++++++++++++++++++++++
- 1 file changed, 54 insertions(+)
+Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/mtd/nand/spi/core.c
 +++ b/drivers/mtd/nand/spi/core.c
-@@ -1291,6 +1291,56 @@ static int spinand_manufacturer_match(st
+@@ -1291,6 +1291,59 @@
  	return -EOPNOTSUPP;
  }
  
@@ -56,7 +65,10 @@ Signed-off-by: SkyLake.Huang <skylake.huang@mediatek.com>
 +	if (ret)
 +		return ret;
 +
-+	ret = spinand_wait(spinand, &status);
++	ret = spinand_wait(spinand,
++			   SPINAND_READ_INITIAL_DELAY_US,
++			   SPINAND_READ_POLL_DELAY_US,
++			   &status);
 +	if (ret < 0)
 +		return ret;
 +
@@ -68,7 +80,7 @@ Signed-off-by: SkyLake.Huang <skylake.huang@mediatek.com>
  static int spinand_id_detect(struct spinand_device *spinand)
  {
  	u8 *id = spinand->id.data;
-@@ -1610,6 +1660,10 @@ static int spinand_init(struct spinand_d
+@@ -1610,6 +1663,10 @@
  
  	spinand_init_ssdr_templates(spinand);
  
