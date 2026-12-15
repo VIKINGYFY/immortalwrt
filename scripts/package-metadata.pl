@@ -717,6 +717,16 @@ sub image_manifest_packages($)
 	return %packages;
 }
 
+sub cyclonedx_licenses($)
+{
+	my $license = shift;
+
+	defined $license or return;
+	$license =~ /\s(AND|OR|WITH)\s/ and return { "expression" => $license };
+
+	return map { { "license" => { "name" => $_ } } } split(/\s+/, $license);
+}
+
 sub dump_cyclonedxsbom_json {
 	my (@components) = @_;
 
@@ -786,13 +796,7 @@ sub gen_image_cyclonedxsbom() {
 			next if !$pkg;
 		}
 
-		my @licenses;
-		my @license = split(/\s+/, $pkg->{license});
-		foreach my $lic (@license) {
-			push @licenses, (
-				{ "license" => { "name" => $lic } }
-			);
-		}
+		my @licenses = cyclonedx_licenses($pkg->{license});
 		my $type;
 		if ($pkg->{category}) {
 			my $category = $pkg->{category};
@@ -842,13 +846,7 @@ sub gen_package_cyclonedxsbom() {
 	foreach my $name (sort {uc($a) cmp uc($b)} keys %mpkgs) {
 		my $pkg = $mpkgs{$name};
 
-		my @licenses;
-		my @license = split(/\s+/, $pkg->{license});
-		foreach my $lic (@license) {
-			push @licenses, (
-				{ "license" => { "name" => $lic } }
-			);
-		}
+		my @licenses = cyclonedx_licenses($pkg->{license});
 
 		my $type;
 		if ($pkg->{section}) {
