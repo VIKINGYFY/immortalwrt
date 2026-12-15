@@ -3785,19 +3785,12 @@ define Device/ruijie_rg-eg310mg-p
   DEVICE_DTS_DIR := ../dts
   DEVICE_PACKAGES := -wpad-openssl kmod-dsa-rtl837x kmod-hwmon-lm75 kmod-hwmon-pwmfan \
 	luci-app-poe-controller luci-i18n-poe-controller-zh-cn
-  DEVICE_COMPAT_VERSION := 2.0
-  DEVICE_COMPAT_MESSAGE := The 230 MiB UBI layout requires the matching bootloader and a fresh installation
   KERNEL_LOADADDR := 0x48080000
   BLOCKSIZE := 128k
   PAGESIZE := 2048
-  IMAGE_SIZE := 235520k
-  NAND_SIZE := 256m
   KERNEL_IN_UBI := 1
-  KERNEL_INITRAMFS := kernel-bin | lzma | \
-	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd
-  IMAGES := factory.bin factory.ubi sysupgrade.bin
-  IMAGE/factory.bin := sysupgrade-tar | check-size
-  IMAGE/factory.ubi := append-ubi | check-size
+  IMAGES := factory.ubi sysupgrade.bin
+  IMAGE/factory.ubi := append-ubi
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
 endef
 TARGET_DEVICES += ruijie_rg-eg310mg-p

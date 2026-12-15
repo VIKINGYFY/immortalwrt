@@ -159,10 +159,6 @@ platform_do_upgrade() {
 	local board=$(board_name)
 
 	case "$board" in
-	ruijie,rg-eg310mg-p)
-		CI_UBIPART="ubi"
-		nand_do_upgrade "$1"
-		;;
 	abt,asr3000|\
 	acer,predator-w6x-ubootmod|\
 	asus,rt-ax59u-ubi|\
@@ -322,7 +318,8 @@ platform_do_upgrade() {
 	huasifei,wh3000-pro-nand|\
 	huasifei,wh3000r-nand|\
 	jiorouter,ax6000-jidu6101|\
-	jiorouter,ax6000-jidu6j01)
+	jiorouter,ax6000-jidu6j01|\
+	ruijie,rg-eg310mg-p)
 		CI_UBIPART="ubi"
 		nand_do_upgrade "$1"
 		;;
