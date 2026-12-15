@@ -106,19 +106,62 @@ generate_static_network() {
 	fi
 }
 
+add_wan_to_zone() {
+	local zone="$1" name networks
+	shift
+	config_get name "$zone" name
+	[ "$name" = wan ] || return 0
+	config_get networks "$zone" network
+	for name in wan wan6; do
+		list_contains networks "$name" && uci -q del_list "firewall.$zone.network=$name"
+	done
+	for name in "$@"; do
+		list_contains networks "$name" ||
+			uci add_list "firewall.$zone.network=$name"
+	done
+}
+
+generate_wan_defaults() (
+	. /lib/functions.sh
+	if [ -s /etc/config/firewall ]; then
+		config_load firewall
+		config_foreach add_wan_to_zone zone "$@"
+	fi
+	[ -s /etc/config/dhcp ] || return 0
+	local name
+	if [ "$(uci -q get dhcp.wan.interface)" = wan ] && [ "$(uci -q get dhcp.wan.ignore)" = 1 ]; then
+		uci -q delete dhcp.wan
+	fi
+	for name in "$@"; do
+		uci -q get "dhcp.$name" >/dev/null && continue
+		uci -q batch <<-EOF
+			set dhcp.$name=dhcp
+			set dhcp.$name.interface='$name'
+			set dhcp.$name.ignore='1'
+		EOF
+	done
+)
+
 addr_offset=2
 generate_network() {
-	local ports device macaddr protocol type ipaddr netmask vlan
-	local bridge=$2
+	local ports device macaddr metric protocol type ipaddr netmask vlan role interfaces
+	local bridge=$2 v6="${1}6"
 
 	json_select network
 		json_select "$1"
-			json_get_vars device macaddr metric protocol ipaddr netmask vlan
+			json_get_vars device macaddr metric protocol ipaddr netmask vlan role
 			json_get_values ports ports
+			json_get_values interfaces interfaces
 		json_select ..
 	json_select ..
 
 	[ -n "$device" -o -n "$ports" ] || return
+	[ "$1" = wan ] && [ -n "$interfaces" ] && return 0
+
+	if [ "$role" = wan ]; then
+		v6="${1}_6"
+		wan_networks="$wan_networks $1"
+	fi
 
 	# Force bridge for "lan" as it may have other devices (e.g. wireless)
 	# bridged
@@ -202,10 +245,10 @@ generate_network() {
 			uci set network.$1.proto='dhcp'
 			[ -e /proc/sys/net/ipv6 ] && {
 				uci -q batch <<-EOF
-					delete network.${1}6
-					set network.${1}6='interface'
-					set network.${1}6.device='$device'
-					set network.${1}6.proto='dhcpv6'
+					delete network.$v6
+					set network.$v6='interface'
+					set network.$v6.device='$device'
+					set network.$v6.proto='dhcpv6'
 				EOF
 			}
 		;;
@@ -219,10 +262,10 @@ generate_network() {
 			[ -e /proc/sys/net/ipv6 ] && {
 				uci -q batch <<-EOF
 					set network.$1.ipv6='1'
-					delete network.${1}6
-					set network.${1}6='interface'
-					set network.${1}6.device='@${1}'
-					set network.${1}6.proto='dhcpv6'
+					delete network.$v6
+					set network.$v6='interface'
+					set network.$v6.device='@${1}'
+					set network.$v6.proto='dhcpv6'
 				EOF
 			}
 		;;
@@ -236,6 +279,11 @@ generate_network() {
 			EOF
 		;;
 	esac
+
+	if [ "$role" = wan ] && [ -e /proc/sys/net/ipv6 ] && [ "$(uci -q get "network.$v6.proto")" = dhcpv6 ]; then
+		[ -z "$metric" ] || uci set "network.$v6.metric=$metric"
+		wan_networks="$wan_networks $v6"
+	fi
 }
 
 generate_switch_vlans_ports() {
@@ -565,7 +613,9 @@ if [ ! -s /etc/config/network ]; then
 	}
 
 	json_get_keys keys network
-	for key in $keys; do generate_network $key $bridge_name; done
+	wan_networks=
+	for key in $keys; do generate_network "$key" "$bridge_name"; done
+	[ -z "$wan_networks" ] || generate_wan_defaults $wan_networks
 
 	json_get_keys keys switch
 	for key in $keys; do generate_switch $key; done
