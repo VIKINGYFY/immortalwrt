@@ -1,0 +1,97 @@
+From: Shi Jiayang <shi05275@163.com>
+Date: Tue, 15 Dec 2026 22:35:55 +0800
+Subject: [PATCH] phy: mediatek: share XFI TPHY state with the PCS
+
+Move the PHY state to a shared header for the PCS reset and link
+recovery paths.
+
+Split from:
+- 978-net-pcs-mtk-usxgmii-support-fixed-10g-links.patch
+  [PATCH] net: pcs: mtk_usxgmii: support fixed 10G links
+
+Earlier changes carried by 978:
+* net: pcs: mtk_usxgmii: add pextp reset
+  Bo-Cun Chen <bc-bocun.chen@mediatek.com>, 18 Sep 2025
+* net: pcs: mtk_usxgmii: add link_poll mechanism
+  Bo-Cun Chen <bc-bocun.chen@mediatek.com>, 2 Jan 2026
+* net: pcs: mtk_usxgmii: reconfigure PCS on link up
+  GL.iNet <support@gl-inet.com>, 23 Jul 2026
+
+Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
+Signed-off-by: Shi Jiayang <shi05275@163.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/phy/mediatek/phy-mtk-xfi-tphy.c
++++ b/drivers/phy/mediatek/phy-mtk-xfi-tphy.c
+@@ -18,11 +18,10 @@
+ #include <linux/reset.h>
+ #include <linux/phy.h>
+ #include <linux/phy/phy.h>
++#include <linux/phy/phy-mtk-xfi-tphy.h>
+ 
+ #include "phy-mtk-io.h"
+ 
+-#define MTK_XFI_TPHY_NUM_CLOCKS		2
+-
+ #define REG_DIG_GLB_70			0x0070
+ #define  XTP_PCS_RX_EQ_IN_PROGRESS(x)	FIELD_PREP(GENMASK(25, 24), (x))
+ #define  XTP_PCS_MODE_MASK		GENMASK(17, 16)
+@@ -57,22 +56,6 @@
+ #define  XTP_GLB_USXGMII_EN		BIT(0)
+ 
+ /**
+- * struct mtk_xfi_tphy - run-time data of the XFI phy instance
+- * @base: IO memory area to access phy registers.
+- * @dev: Kernel device used to output prefixed debug info.
+- * @reset: Reset control corresponding to the phy instance.
+- * @clocks: All clocks required for the phy to operate.
+- * @da_war: Enables work-around for 10GBase-R mode.
+- */
+-struct mtk_xfi_tphy {
+-	void __iomem		*base;
+-	struct device		*dev;
+-	struct reset_control	*reset;
+-	struct clk_bulk_data	clocks[MTK_XFI_TPHY_NUM_CLOCKS];
+-	bool			da_war;
+-};
+-
+-/**
+  * mtk_xfi_tphy_setup() - Setup phy for specified interface mode.
+  * @xfi_tphy: XFI phy instance.
+  * @interface: Ethernet interface mode
+--- /dev/null
++++ b/include/linux/phy/phy-mtk-xfi-tphy.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (C) 2025 MediaTek Inc.
++ */
++
++#ifndef __LINUX_PHY_MTK_XFI_TPHY_H
++#define __LINUX_PHY_MTK_XFI_TPHY_H
++
++#include <linux/clk.h>
++#include <linux/types.h>
++
++struct device;
++struct reset_control;
++
++#define MTK_XFI_TPHY_NUM_CLOCKS		2
++
++/**
++ * struct mtk_xfi_tphy - run-time data of the XFI phy instance
++ * @base: IO memory area to access phy registers.
++ * @dev: Kernel device used to output prefixed debug info.
++ * @reset: Reset control corresponding to the phy instance.
++ * @clocks: All clocks required for the phy to operate.
++ * @da_war: Enables work-around for 10GBase-R mode.
++ */
++struct mtk_xfi_tphy {
++	void __iomem		*base;
++	struct device		*dev;
++	struct reset_control	*reset;
++	struct clk_bulk_data	clocks[MTK_XFI_TPHY_NUM_CLOCKS];
++	bool			da_war;
++};
++
++#endif /* __LINUX_PHY_MTK_XFI_TPHY_H */
