@@ -1,0 +1,71 @@
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 15 Dec 2026 22:35:55 +0800
+Subject: [PATCH] arm64: dts: mediatek: add MT7988A serial NAND pins and controller
+
+Expose pinctrl as a syscon and describe the serial NAND pin group and
+controller.
+
+Split from:
+- 186-arm64-dts-mt7988a-complete-dtsi.patch
+  [PATCH] arm64: dts: mt7988a: complete dtsi
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/arch/arm64/boot/dts/mediatek/mt7988a.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt7988a.dtsi
+@@ -192,7 +192,7 @@
+ 		};
+ 
+ 		pio: pinctrl@1001f000 {
+-			compatible = "mediatek,mt7988-pinctrl";
++			compatible = "mediatek,mt7988-pinctrl", "syscon";
+ 			reg = <0 0x1001f000 0 0x1000>,
+ 			      <0 0x11c10000 0 0x1000>,
+ 			      <0 0x11d00000 0 0x1000>,
+@@ -211,6 +211,13 @@
+ 			interrupt-parent = <&gic>;
+ 			#interrupt-cells = <2>;
+ 
++			snfi_pins: snfi-pins {
++				mux {
++					function = "flash";
++					groups = "snfi";
++				};
++			};
++
+ 			pcie0_pins: pcie0-pins {
+ 				mux {
+ 					function = "pcie";
+@@ -318,6 +325,32 @@
+ 			status = "disabled";
+ 		};
+ 
++		snand: spi@11001000 {
++			compatible = "mediatek,mt7986-snand";
++			reg = <0 0x11001000 0 0x1000>;
++			interrupts = <GIC_SPI 121 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&infracfg CLK_INFRA_SPINFI>,
++				 <&infracfg CLK_INFRA_NFI>,
++				 <&infracfg CLK_INFRA_66M_NFI_HCK>;
++			clock-names = "pad_clk", "nfi_clk", "nfi_hclk";
++			nand-ecc-engine = <&bch>;
++			mediatek,quad-spi;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&snfi_pins>;
++			status = "disabled";
++		};
++
++		bch: ecc@11002000 {
++			compatible = "mediatek,mt7686-ecc";
++			reg = <0 0x11002000 0 0x1000>;
++			interrupts = <GIC_SPI 122 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&infracfg CLK_INFRA_NFI>;
++			clock-names = "nfiecc_clk";
++			status = "disabled";
++		};
++
+ 		i2c0: i2c@11003000 {
+ 			compatible = "mediatek,mt7981-i2c";
+ 			reg = <0 0x11003000 0 0x1000>,

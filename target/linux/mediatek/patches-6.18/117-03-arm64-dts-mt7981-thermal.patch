@@ -1,0 +1,105 @@
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 15 Dec 2026 22:35:55 +0800
+Subject: [PATCH] arm64: dts: mediatek: mt7981: connect the ADC and thermal zones
+
+Describe the thermal sensors, ADC clocks and fan cooling maps.
+
+Split from:
+- 117-complete-mt7981b-dtsi.patch
+  3986156b3ba97a9c280f4dfe0efbccf52e1fc488
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/arch/arm64/boot/dts/mediatek/mt7981b.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt7981b.dtsi
+@@ -257,7 +257,7 @@
+ 			status = "disabled";
+ 		};
+ 
+-		thermal@1100c800 {
++		thermal: thermal@1100c800 {
+ 			compatible = "mediatek,mt7981-thermal",
+ 				     "mediatek,mt7986-thermal";
+ 			reg = <0 0x1100c800 0 0x800>;
+@@ -274,10 +274,12 @@
+ 
+ 		auxadc: adc@1100d000 {
+ 			compatible = "mediatek,mt7981-auxadc",
+-				     "mediatek,mt7986-auxadc";
++				     "mediatek,mt7986-auxadc",
++				     "mediatek,mt7622-auxadc";
+ 			reg = <0 0x1100d000 0 0x1000>;
+-			clocks = <&infracfg CLK_INFRA_ADC_26M_CK>;
+-			clock-names = "main";
++			clocks = <&infracfg CLK_INFRA_ADC_26M_CK>,
++				 <&infracfg CLK_INFRA_ADC_FRC_CK>;
++			clock-names = "main", "32k";
+ 			#io-channel-cells = <1>;
+ 			status = "disabled";
+ 		};
+@@ -387,6 +389,65 @@
+ 		};
+ 	};
+ 
++	thermal-zones {
++		cpu_thermal: cpu-thermal {
++			polling-delay-passive = <1000>;
++			polling-delay = <1000>;
++			thermal-sensors = <&thermal 0>;
++			trips {
++				cpu_trip_crit: crit {
++					temperature = <125000>;
++					hysteresis = <2000>;
++					type = "critical";
++				};
++
++				cpu_trip_hot: hot {
++					temperature = <120000>;
++					hysteresis = <2000>;
++					type = "hot";
++				};
++
++				cpu_trip_active_high: active-high {
++					temperature = <115000>;
++					hysteresis = <2000>;
++					type = "active";
++				};
++
++				cpu_trip_active_med: active-med {
++					temperature = <85000>;
++					hysteresis = <2000>;
++					type = "active";
++				};
++
++				cpu_trip_active_low: active-low {
++					temperature = <60000>;
++					hysteresis = <2000>;
++					type = "active";
++				};
++			};
++
++			cooling-maps {
++				cpu-active-high {
++					/* active: set fan to cooling level 3 */
++					cooling-device = <&fan 3 3>;
++					trip = <&cpu_trip_active_high>;
++				};
++
++				cpu-active-med {
++					/* active: set fan to cooling level 2 */
++					cooling-device = <&fan 2 2>;
++					trip = <&cpu_trip_active_med>;
++				};
++
++				cpu-active-low {
++					/* passive: set fan to cooling level 1 */
++					cooling-device = <&fan 1 1>;
++					trip = <&cpu_trip_active_low>;
++				};
++			};
++		};
++	};
++
+ 	timer {
+ 		compatible = "arm,armv8-timer";
+ 		interrupt-parent = <&gic>;

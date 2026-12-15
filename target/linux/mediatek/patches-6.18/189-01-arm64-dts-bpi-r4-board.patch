@@ -1,7 +1,15 @@
-From f7fb27b62f0ef45f94f4ec33c608bfad1c7691b3 Mon Sep 17 00:00:00 2001
 From: Daniel Golle <daniel@makrotopia.org>
-Date: Wed, 26 Jul 2023 14:56:28 +0100
-Subject: [PATCH 32/32] WIP: add BPi-R4
+Date: Tue, 15 Dec 2026 22:35:55 +0800
+Subject: [PATCH] arm64: dts: mediatek: wire BPI-R4 board peripherals
+
+Describe front panel controls, aliases, I2C, CCI supply and SFP wiring
+on BPI-R4 boards.
+
+Split from:
+- 189-arm64-dts-mediatek-mt7988a-complete-bpi-r4.patch
+  f7fb27b62f0ef45f94f4ec33c608bfad1c7691b3
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/arch/arm64/boot/dts/mediatek/mt7988a-bananapi-bpi-r4-2g5.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt7988a-bananapi-bpi-r4-2g5.dts
@@ -22,95 +30,6 @@ Subject: [PATCH 32/32] WIP: add BPi-R4
 +	pinctrl-names = "i2p5gbe-led";
 +	pinctrl-0 = <&i2p5gbe_led0_pins>;
 +};
---- a/arch/arm64/boot/dts/mediatek/mt7988a-bananapi-bpi-r4-emmc.dtso
-+++ b/arch/arm64/boot/dts/mediatek/mt7988a-bananapi-bpi-r4-emmc.dtso
-@@ -29,5 +29,31 @@
- 	#address-cells = <1>;
- 	#size-cells = <0>;
- 	status = "okay";
-+
-+	card@0 {
-+		compatible = "mmc-card";
-+		reg = <0>;
-+
-+		partitions {
-+			compatible = "gpt-partitions";
-+
-+			block-partition-env {
-+				partname = "ubootenv";
-+				nvmem-layout {
-+					compatible = "u-boot,env-layout";
-+				};
-+			};
-+
-+			emmc_rootfs: block-partition-production {
-+				partname = "production";
-+			};
-+		};
-+	};
- };
- 
-+&{/chosen} {
-+	rootdisk-emmc = <&emmc_rootfs>;
-+};
-+
-+
-+
---- /dev/null
-+++ b/arch/arm64/boot/dts/mediatek/mt7988a-bananapi-bpi-r4-rtc.dtso
-@@ -0,0 +1,19 @@
-+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
-+/*
-+ * Copyright (C) 2023
-+ * Author: Daniel Golle <daniel@makrotopia.org>
-+ */
-+
-+/dts-v1/;
-+/plugin/;
-+
-+/ {
-+	compatible = "bananapi,bpi-r4", "mediatek,mt7988a";
-+
-+	fragment@0 {
-+		target = <&pcf8563>;
-+		__overlay__ {
-+			status = "okay";
-+		};
-+	};
-+};
---- a/arch/arm64/boot/dts/mediatek/mt7988a-bananapi-bpi-r4-sd.dtso
-+++ b/arch/arm64/boot/dts/mediatek/mt7988a-bananapi-bpi-r4-sd.dtso
-@@ -27,5 +27,30 @@
- 	#address-cells = <1>;
- 	#size-cells = <0>;
- 	status = "okay";
-+
-+	card@0 {
-+		compatible = "mmc-card";
-+		reg = <0>;
-+
-+		partitions {
-+			compatible = "gpt-partitions";
-+
-+			block-partition-env {
-+				partname = "ubootenv";
-+				nvmem-layout {
-+					compatible = "u-boot,env-layout";
-+				};
-+			};
-+
-+			sd_rootfs: block-partition-production {
-+				partname = "production";
-+			};
-+		};
-+	};
- };
- 
-+&{/chosen} {
-+	rootdisk-sd = <&sd_rootfs>;
-+};
-+
-+
 --- a/arch/arm64/boot/dts/mediatek/mt7988a-bananapi-bpi-r4.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt7988a-bananapi-bpi-r4.dts
 @@ -36,3 +36,11 @@
@@ -135,16 +54,7 @@ Subject: [PATCH 32/32] WIP: add BPi-R4
  #include <dt-bindings/leds/common.h>
  #include <dt-bindings/regulator/richtek,rt5190a-regulator.h>
  #include <dt-bindings/leds/common.h>
-@@ -18,6 +19,8 @@
- 
- 	chosen {
- 		stdout-path = "serial0:115200n8";
-+		bootargs = "console=ttyS0,115200n1 pci=pcie_bus_perf ubi.block=0,fit root=/dev/fit0";
-+		rootdisk-spim-nand = <&ubi_rootfs>;
- 	};
- 
- 	fan: pwm-fan {
-@@ -78,6 +81,142 @@
+@@ -78,6 +79,142 @@
  		tx-disable-gpios = <&pio 70 GPIO_ACTIVE_HIGH>;
  		tx-fault-gpios = <&pio 69 GPIO_ACTIVE_HIGH>;
  	};
@@ -287,7 +197,7 @@ Subject: [PATCH 32/32] WIP: add BPi-R4
  };
  
  &cci {
-@@ -262,6 +401,10 @@
+@@ -262,6 +399,10 @@
  	color = <LED_COLOR_ID_GREEN>;
  };
  
@@ -298,7 +208,7 @@ Subject: [PATCH 32/32] WIP: add BPi-R4
  &i2c0 {
  	pinctrl-names = "default";
  	pinctrl-0 = <&i2c0_pins>;
-@@ -353,6 +496,14 @@
+@@ -353,6 +494,14 @@
  			#size-cells = <0>;
  			reg = <1>;
  		};
@@ -309,39 +219,6 @@ Subject: [PATCH 32/32] WIP: add BPi-R4
 +			reg = <3>;
 +
 +			status = "disabled";
-+		};
- 	};
- };
- 
-@@ -499,6 +650,32 @@
- 			reg = <0x0 0x200000>;
- 			read-only;
- 		};
-+
-+		partition@200000 {
-+			label = "ubi";
-+			reg = <0x200000 0x7e00000>;
-+			compatible = "linux,ubi";
-+
-+			volumes {
-+				ubi-volume-ubootenv {
-+					volname = "ubootenv";
-+					nvmem-layout {
-+						compatible = "u-boot,env-redundant-bool-layout";
-+					};
-+				};
-+
-+				ubi-volume-ubootenv2 {
-+					volname = "ubootenv2";
-+					nvmem-layout {
-+						compatible = "u-boot,env-redundant-bool-layout";
-+					};
-+				};
-+
-+				ubi_rootfs: ubi-volume-fit {
-+					volname = "fit";
-+				};
-+			};
 +		};
  	};
  };

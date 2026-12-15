@@ -1,0 +1,184 @@
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 15 Dec 2026 22:35:55 +0800
+Subject: [PATCH] arm64: dts: mediatek: mt7981: connect Ethernet, Wi-Fi and WED
+
+Add Ethernet and its PHY interfaces, the wireless subsystem and blocks
+shared with the offload engine.
+
+Split from:
+- 117-complete-mt7981b-dtsi.patch
+  3986156b3ba97a9c280f4dfe0efbccf52e1fc488
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/arch/arm64/boot/dts/mediatek/mt7981b.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt7981b.dtsi
+@@ -406,6 +406,129 @@
+ 			#reset-cells = <1>;
+ 		};
+ 
++		wed: wed@15010000 {
++			compatible = "mediatek,mt7981-wed",
++				     "mediatek,mt7986-wed",
++				     "syscon";
++			reg = <0 0x15010000 0 0x1000>;
++			interrupt-parent = <&gic>;
++			interrupts = <GIC_SPI 205 IRQ_TYPE_LEVEL_HIGH>;
++			memory-region = <&wo_emi0>, <&wo_data>;
++			memory-region-names = "wo-emi", "wo-data";
++			mediatek,wo-ccif = <&wo_ccif0>;
++			mediatek,wo-ilm = <&wo_ilm0>;
++			mediatek,wo-dlm = <&wo_dlm0>;
++			mediatek,wo-cpuboot = <&wo_cpuboot>;
++		};
++
++		eth: ethernet@15100000 {
++			compatible = "mediatek,mt7981-eth";
++			reg = <0 0x15100000 0 0x80000>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			interrupts = <GIC_SPI 196 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 197 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 198 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 199 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&ethsys CLK_ETH_FE_EN>,
++				<&ethsys CLK_ETH_GP2_EN>,
++				<&ethsys CLK_ETH_GP1_EN>,
++				<&ethsys CLK_ETH_WOCPU0_EN>,
++				<&sgmiisys0 CLK_SGM0_TX_EN>,
++				<&sgmiisys0 CLK_SGM0_RX_EN>,
++				<&sgmiisys0 CLK_SGM0_CK0_EN>,
++				<&sgmiisys0 CLK_SGM0_CDR_CK0_EN>,
++				<&sgmiisys1 CLK_SGM1_TX_EN>,
++				<&sgmiisys1 CLK_SGM1_RX_EN>,
++				<&sgmiisys1 CLK_SGM1_CK1_EN>,
++				<&sgmiisys1 CLK_SGM1_CDR_CK1_EN>,
++				<&topckgen CLK_TOP_SGM_REG>,
++				<&topckgen CLK_TOP_NETSYS_SEL>,
++				<&topckgen CLK_TOP_NETSYS_500M_SEL>;
++			clock-names = "fe", "gp2", "gp1", "wocpu0",
++						"sgmii_tx250m", "sgmii_rx250m",
++						"sgmii_cdr_ref", "sgmii_cdr_fb",
++						"sgmii2_tx250m", "sgmii2_rx250m",
++						"sgmii2_cdr_ref", "sgmii2_cdr_fb",
++						"sgmii_ck", "netsys0", "netsys1";
++			assigned-clocks = <&topckgen CLK_TOP_NETSYS_2X_SEL>,
++					  <&topckgen CLK_TOP_SGM_325M_SEL>;
++			assigned-clock-parents = <&topckgen CLK_TOP_CB_NET2_800M>,
++						 <&topckgen CLK_TOP_CB_SGM_325M>;
++			mediatek,ethsys = <&ethsys>;
++			mediatek,sgmiisys = <&sgmiisys0>, <&sgmiisys1>;
++			mediatek,infracfg = <&topmisc>;
++			mediatek,wed = <&wed>;
++			mediatek,wed-pcie = <&wed_pcie>;
++			status = "disabled";
++
++			mdio_bus: mdio-bus {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				int_gbe_phy: ethernet-phy@0 {
++					reg = <0>;
++					compatible = "ethernet-phy-ieee802.3-c22";
++					phy-mode = "gmii";
++					phy-is-integrated;
++					nvmem-cells = <&phy_calibration>;
++					nvmem-cell-names = "phy-cal-data";
++
++					leds {
++						#address-cells = <1>;
++						#size-cells = <0>;
++
++						int_gbe_phy_led0: int-gbe-phy-led0@0 {
++							reg = <0>;
++							function = LED_FUNCTION_LAN;
++							status = "disabled";
++						};
++
++						int_gbe_phy_led1: int-gbe-phy-led1@1 {
++							reg = <1>;
++							function = LED_FUNCTION_LAN;
++							status = "disabled";
++						};
++					};
++				};
++			};
++		};
++
++		wo_dlm0: syscon@151e8000 {
++			compatible = "mediatek,mt7986-wo-dlm", "syscon";
++			reg = <0 0x151e8000 0 0x2000>;
++		};
++
++		wo_ilm0: syscon@151e0000 {
++			compatible = "mediatek,mt7986-wo-ilm", "syscon";
++			reg = <0 0x151e0000 0 0x8000>;
++		};
++
++		wo_cpuboot: syscon@15194000 {
++			compatible = "mediatek,mt7986-wo-cpuboot", "syscon";
++			reg = <0 0x15194000 0 0x1000>;
++		};
++
++		wo_ccif0: syscon@151a5000 {
++			compatible = "mediatek,mt7986-wo-ccif", "syscon";
++			reg = <0 0x151a5000 0 0x1000>;
++			interrupt-parent = <&gic>;
++			interrupts = <GIC_SPI 211 IRQ_TYPE_LEVEL_HIGH>;
++		};
++
++		sgmiisys0: syscon@10060000 {
++			compatible = "mediatek,mt7981-sgmiisys_0", "mediatek,mt7986-sgmiisys_0", "syscon";
++			reg = <0 0x10060000 0 0x1000>;
++			mediatek,pnswap;
++			#clock-cells = <1>;
++		};
++
++		sgmiisys1: syscon@10070000 {
++			compatible = "mediatek,mt7981-sgmiisys_1", "mediatek,mt7986-sgmiisys_1", "syscon";
++			reg = <0 0x10070000 0 0x1000>;
++			#clock-cells = <1>;
++		};
++
+ 		topmisc: topmisc@11d10000 {
+ 			compatible = "mediatek,mt7981-topmisc", "syscon";
+ 			reg = <0 0x11d10000 0 0x10000>;
+@@ -447,6 +570,17 @@
+ 			status = "disabled";
+ 		};
+ 
++		wed_pcie: wed_pcie@10003000 {
++			compatible = "mediatek,wed_pcie", "syscon";
++			reg = <0 0x10003000 0 0x10>;
++		};
++
++		consys: consys@10000000 {
++			compatible = "mediatek,mt7981-consys";
++			reg = <0 0x10000000 0 0x8600000>;
++			memory-region = <&wmcpu_emi>;
++		};
++
+ 		xhci: usb@11200000 {
+ 			compatible = "mediatek,mt7986-xhci",
+ 				     "mediatek,mtk-xhci";
+@@ -527,8 +661,10 @@
+ 			status = "disabled";
+ 		};
+ 
+-		wifi@18000000 {
++		wifi: wifi@18000000 {
+ 			compatible = "mediatek,mt7981-wmac";
++			pinctrl-0 = <&wifi_dbdc_pins>;
++			pinctrl-names = "dbdc";
+ 			reg = <0 0x18000000 0 0x1000000>,
+ 			      <0 0x10003000 0 0x1000>,
+ 			      <0 0x11d10000 0 0x1000>;
+@@ -541,6 +677,8 @@
+ 			clock-names = "mcu", "ap2conn";
+ 			resets = <&watchdog MT7986_TOPRGU_CONSYS_SW_RST>;
+ 			reset-names = "consys";
++			memory-region = <&wmcpu_emi>;
++			status = "disabled";
+ 		};
+ 	};
+ 

@@ -1,0 +1,237 @@
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 15 Dec 2026 22:35:55 +0800
+Subject: [PATCH] arm64: dts: mediatek: mt7981: describe shared resources and bus pins
+
+Add the regulator, reserved memory, bus labels, pin groups and
+calibration cells used by the peripheral controllers.
+
+Split from:
+- 117-complete-mt7981b-dtsi.patch
+  3986156b3ba97a9c280f4dfe0efbccf52e1fc488
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/arch/arm64/boot/dts/mediatek/mt7981b.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt7981b.dtsi
+@@ -1,7 +1,14 @@
+ // SPDX-License-Identifier: GPL-2.0-only OR MIT
+ 
+ #include <dt-bindings/clock/mediatek,mt7981-clk.h>
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/linux-event-codes.h>
+ #include <dt-bindings/interrupt-controller/arm-gic.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/leds/common.h>
++#include <dt-bindings/mux/mux.h>
++#include <dt-bindings/pinctrl/mt65xx.h>
++#include <dt-bindings/phy/phy.h>
+ #include <dt-bindings/reset/mt7986-resets.h>
+ 
+ / {
+@@ -41,6 +48,57 @@
+ 		method = "smc";
+ 	};
+ 
++	fan: pwm-fan {
++		compatible = "pwm-fan";
++		/* cooling level (0, 1, 2, 3) : (0% duty, 50% duty, 75% duty, 100% duty) */
++		cooling-levels = <0 128 192 255>;
++		#cooling-cells = <2>;
++		status = "disabled";
++	};
++
++	reg_3p3v: regulator-3p3v {
++		compatible = "regulator-fixed";
++		regulator-name = "fixed-3.3V";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		regulator-boot-on;
++		regulator-always-on;
++	};
++
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		/* 64 KiB reserved for ramoops/pstore */
++		ramoops@42ff0000 {
++			compatible = "ramoops";
++			reg = <0 0x42ff0000 0 0x10000>;
++			record-size = <0x1000>;
++		};
++
++		/* 192 KiB reserved for ARM Trusted Firmware (BL31) */
++		secmon_reserved: secmon@43000000 {
++			reg = <0 0x43000000 0 0x30000>;
++			no-map;
++		};
++
++		wmcpu_emi: wmcpu-reserved@47c80000 {
++			reg = <0 0x47c80000 0 0x100000>;
++			no-map;
++		};
++
++		wo_emi0: wo-emi@47d80000 {
++			reg = <0 0x47d80000 0 0x40000>;
++			no-map;
++		};
++
++		wo_data: wo-data@47dc0000 {
++			reg = <0 0x47dc0000 0 0x240000>;
++			no-map;
++		};
++	};
++
+ 	soc {
+ 		compatible = "simple-bus";
+ 		ranges;
+@@ -77,12 +135,12 @@
+ 		};
+ 
+ 		apmixedsys: clock-controller@1001e000 {
+-			compatible = "mediatek,mt7981-apmixedsys";
++			compatible = "mediatek,mt7981-apmixedsys", "syscon";
+ 			reg = <0 0x1001e000 0 0x1000>;
+ 			#clock-cells = <1>;
+ 		};
+ 
+-		pwm@10048000 {
++		pwm: pwm@10048000 {
+ 			compatible = "mediatek,mt7981-pwm";
+ 			reg = <0 0x10048000 0 0x1000>;
+ 			clocks = <&infracfg CLK_INFRA_PWM_STA>,
+@@ -94,7 +152,7 @@
+ 			#pwm-cells = <2>;
+ 		};
+ 
+-		serial@11002000 {
++		uart0: serial@11002000 {
+ 			compatible = "mediatek,mt7981-uart", "mediatek,mt6577-uart";
+ 			reg = <0 0x11002000 0 0x100>;
+ 			interrupts = <GIC_SPI 123 IRQ_TYPE_LEVEL_HIGH>;
+@@ -105,7 +163,7 @@
+ 			status = "disabled";
+ 		};
+ 
+-		serial@11003000 {
++		uart1: serial@11003000 {
+ 			compatible = "mediatek,mt7981-uart", "mediatek,mt6577-uart";
+ 			reg = <0 0x11003000 0 0x100>;
+ 			interrupts = <GIC_SPI 124 IRQ_TYPE_LEVEL_HIGH>;
+@@ -116,7 +174,7 @@
+ 			status = "disabled";
+ 		};
+ 
+-		serial@11004000 {
++		uart2: serial@11004000 {
+ 			compatible = "mediatek,mt7981-uart", "mediatek,mt6577-uart";
+ 			reg = <0 0x11004000 0 0x100>;
+ 			interrupts = <GIC_SPI 125 IRQ_TYPE_LEVEL_HIGH>;
+@@ -127,11 +185,12 @@
+ 			status = "disabled";
+ 		};
+ 
+-		i2c@11007000 {
++		i2c0: i2c@11007000 {
+ 			compatible = "mediatek,mt7981-i2c";
+ 			reg = <0 0x11007000 0 0x1000>,
+ 			      <0 0x10217080 0 0x80>;
+ 			interrupts = <GIC_SPI 136 IRQ_TYPE_LEVEL_HIGH>;
++			clock-div = <1>;
+ 			clocks = <&infracfg CLK_INFRA_I2C0_CK>,
+ 				 <&infracfg CLK_INFRA_AP_DMA_CK>,
+ 				 <&infracfg CLK_INFRA_I2C_MCK_CK>,
+@@ -142,7 +201,7 @@
+ 			status = "disabled";
+ 		};
+ 
+-		spi@11009000 {
++		spi2: spi@11009000 {
+ 			compatible = "mediatek,mt7981-spi-ipm", "mediatek,spi-ipm";
+ 			reg = <0 0x11009000 0 0x1000>;
+ 			interrupts = <GIC_SPI 142 IRQ_TYPE_LEVEL_HIGH>;
+@@ -156,7 +215,7 @@
+ 			status = "disabled";
+ 		};
+ 
+-		spi@1100a000 {
++		spi0: spi@1100a000 {
+ 			compatible = "mediatek,mt7981-spi-ipm", "mediatek,spi-ipm";
+ 			reg = <0 0x1100a000 0 0x1000>;
+ 			interrupts = <GIC_SPI 140 IRQ_TYPE_LEVEL_HIGH>;
+@@ -170,7 +229,7 @@
+ 			status = "disabled";
+ 		};
+ 
+-		spi@1100b000 {
++		spi1: spi@1100b000 {
+ 			compatible = "mediatek,mt7981-spi-ipm", "mediatek,spi-ipm";
+ 			reg = <0 0x1100b000 0 0x1000>;
+ 			interrupts = <GIC_SPI 141 IRQ_TYPE_LEVEL_HIGH>;
+@@ -229,6 +288,35 @@
+ 			gpio-controller;
+ 			#gpio-cells = <2>;
+ 			#interrupt-cells = <2>;
++
++			mdio_pins: mdc-mdio-pins {
++				mux {
++					function = "eth";
++					groups = "smi_mdc_mdio";
++				};
++			};
++
++			uart0_pins: uart0-pins {
++				mux {
++					function = "uart";
++					groups = "uart0";
++				};
++			};
++
++			wifi_dbdc_pins: wifi-dbdc-pins {
++				mux {
++					function = "eth";
++					groups = "wf0_mode1";
++				};
++				conf {
++					pins = "WF_HB1", "WF_HB2", "WF_HB3", "WF_HB4",
++					       "WF_HB0", "WF_HB0_B", "WF_HB5", "WF_HB6",
++					       "WF_HB7", "WF_HB8", "WF_HB9", "WF_HB10",
++					       "WF_TOP_CLK", "WF_TOP_DATA", "WF_XO_REQ",
++					       "WF_CBA_RESETB", "WF_DIG_RESETB";
++					drive-strength = <MTK_DRIVE_4mA>;
++				};
++			};
+ 		};
+ 
+ 		efuse@11f20000 {
+@@ -240,9 +328,28 @@
+ 			thermal_calibration: thermal-calib@274 {
+ 				reg = <0x274 0xc>;
+ 			};
++
++			phy_calibration: phy-calib@8dc {
++				reg = <0x8dc 0x10>;
++			};
++
++			comb_rx_imp_p0: usb3-rx-imp@8c8 {
++				reg = <0x8c8 1>;
++				bits = <0 5>;
++			};
++
++			comb_tx_imp_p0: usb3-tx-imp@8c8 {
++				reg = <0x8c8 2>;
++				bits = <5 5>;
++			};
++
++			comb_intr_p0: usb3-intr@8c9 {
++				reg = <0x8c9 1>;
++				bits = <2 6>;
++			};
+ 		};
+ 
+-		clock-controller@15000000 {
++		ethsys: clock-controller@15000000 {
+ 			compatible = "mediatek,mt7981-ethsys", "syscon";
+ 			reg = <0 0x15000000 0 0x1000>;
+ 			#clock-cells = <1>;
