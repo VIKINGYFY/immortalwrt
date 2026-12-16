@@ -1,24 +1,13 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Sun, 13 Dec 2026 22:37:48 +0800
+Date: Wed, 16 Dec 2026 20:34:23 +0800
 Subject: [PATCH] spi: spi-qpic-snand: select and report ECC
 
-The SPI NAND minimum ECC requirement does not identify the QPIC layout
-used to write the flash. Use the explicit DT strength first, then a
-valid nandeccbits= value supplied by the boot loader. Without a hint,
-select the strongest layout that fits, preserving the BCH4 layout on
-known boards and parts that are written with it even with larger OOB.
-
-Qualcomm QPIC BCH4 and BCH8 use 16 and 20 OOB bytes per 512-byte
-step, respectively. Reject a layout that does not fit before publishing
-the ECC context. A fixed step size of 512 also allows the DT strength
-to be supplied on its own. Report the active strength and its source.
-
-This allows the ESMT 2048+64 and GigaDevice 2048+128 variants of Xiaomi
-BE6500 to use the same device tree and retain their boot flash layouts.
-
-QPIC reports corrected bytes in the buffer status register. Log once
-at info level that the bitflip counts are estimated. Keep the ECC
-statistics, bitflip threshold and uncorrectable error reporting.
+Use the explicit NAND ECC strength first, then a valid boot loader
+nandeccbits value. If neither is available, respect the controller's
+boot layout and known flash ID defaults before choosing the strongest
+layout that fits. A fixed 512-byte step needs 16 OOB bytes for BCH4
+or 20 for BCH8. Reject unsupported layouts before publishing the ECC
+context. Report the selected layout and estimated bitflip counts.
 
 Link: https://github.com/VIKINGYFY/OpenWRT-CI/issues/442
 Link: https://github.com/openwrt/openwrt/pull/24763
@@ -26,17 +15,29 @@ Link: https://github.com/openwrt/openwrt/pull/26453
 Link: https://git.kernel.org/linus/2a252105e03411e9a5fed78ad4a99e3b6dc98afd
 Link: https://github.com/VIKINGYFY/u-boot-2016/blob/54a2eb299d190abfabca58fe061bd7dcaa2e6c19/drivers/mtd/nand/qpic_nand.c
 
-Refresh against Linux 6.18.66 after the SPI NAND ECC backports.
-
 Merged from:
   413-spi-spi-qpic-snand-select-ECC-from-boot-layout.patch (5116da5d4bb)
   414-spi-spi-qpic-snand-describe-ecc-estimates.patch (06a4b09cc15)
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
+--- a/Documentation/admin-guide/kernel-parameters.txt
++++ b/Documentation/admin-guide/kernel-parameters.txt
+@@ -4149,6 +4149,11 @@
+ 
+ 	n2=		[NET] SDL Inc. RISCom/N2 synchronous serial card
+ 
++	nandeccbits=	[HW,MTD] Boot layout for the built-in Qualcomm QPIC
++			SPI NAND controller. Use 4 or 8 correction bits per
++			512 bytes unless the flash node specifies a strength.
++			An eight-bit hint is ignored if it cannot fit the OOB.
++
+ 	netdev=		[NET] Network devices parameters
+ 			Format: <irq>,<io>,<mem_start>,<mem_end>,<name>
+ 			Note that mem_start is often overloaded to mean
 --- a/drivers/spi/spi-qpic-snand.c
 +++ b/drivers/spi/spi-qpic-snand.c
-@@ -246,63 +246,145 @@
+@@ -246,63 +246,137 @@
  	.free = qcom_spi_ooblayout_free,
  };
  
@@ -92,18 +93,10 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +{
 +	const struct spinand_device *spinand = nand_to_spinand(nand);
 +	const u8 *id = spinand->id.data;
-+	static const char *const bch4_boards[] = {
-+		"elecom,wrc-x3000gs2",
-+		"elecom,wrc-x3000gst2",
-+		"iodata,wn-dax3000gr",
-+		"tplink,archer-ax55-v1",
-+		"tplink,re700x",
-+		"zyxel,scr50axe",
-+		NULL,
-+	};
 +
-+	/* The vendor images use BCH4 even on parts with larger OOB areas. */
-+	if (of_machine_compatible_match(bch4_boards))
++	/* The boot flash may use BCH4 even when a larger layout fits. */
++	if (of_property_read_bool(nand_to_qcom_snand(nand)->dev->of_node,
++				  "qcom,boot-bch4"))
 +		return true;
 +
 +	/* The Qualcomm 2016 bootloader table uses BCH4 for these IDs. */
@@ -218,7 +211,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	snandc->qspi->oob_buf = kmalloc(mtd->writesize + mtd->oobsize,
  					GFP_KERNEL);
  	if (!snandc->qspi->oob_buf) {
-@@ -312,20 +394,20 @@
+@@ -312,20 +386,20 @@
  
  	memset(snandc->qspi->oob_buf, 0xff, mtd->writesize + mtd->oobsize);
  
@@ -246,7 +239,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	/*
  	 * Free the temporary BAM transaction allocated initially by
  	 * qcom_nandc_alloc(), and allocate a new one based on the
-@@ -339,7 +421,7 @@
+@@ -339,7 +413,7 @@
  	if (!snandc->bam_txn) {
  		dev_err(snandc->dev, "failed to allocate BAM transaction\n");
  		ret = -ENOMEM;
@@ -255,7 +248,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	}
  
  	ecc_cfg->cfg0 = FIELD_PREP(CW_PER_PAGE_MASK, (cwperpage - 1)) |
-@@ -389,13 +471,20 @@
+@@ -389,13 +463,20 @@
  	snandc->regs->erased_cw_detect_cfg_clr = cpu_to_le32(CLR_ERASED_PAGE_DET);
  	snandc->regs->erased_cw_detect_cfg_set = cpu_to_le32(SET_ERASED_PAGE_DET);
  
@@ -279,7 +272,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  err_free_ecc_cfg:
  	kfree(snandc->qspi->oob_buf);
  	snandc->qspi->oob_buf = NULL;
-@@ -411,6 +500,8 @@
+@@ -411,6 +492,8 @@
  	kfree(snandc->qspi->oob_buf);
  	snandc->qspi->oob_buf = NULL;
  	snandc->qspi->ecc = NULL;
@@ -288,7 +281,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	kfree(ecc_cfg);
  }
  
-@@ -704,8 +795,8 @@
+@@ -704,8 +787,8 @@
  			 * despite that it is inaccurate in most cases.
  			 */
  			if (stat && stat != ecc_cfg->strength)
