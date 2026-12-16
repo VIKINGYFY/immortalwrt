@@ -1,12 +1,12 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Wed, 09 Dec 2026 17:45:37 +0800
+Date: Wed, 16 Dec 2026 19:49:11 +0800
 Subject: [PATCH] rtl837x: offload native bridges, customer VLANs and service tags
 
 Replace the legacy tag switching, STP, bridge and VLAN callbacks with
 native forwarding and a fixed 802.1ad transport. Keep isolation,
 transaction recovery, standalone operation and customer-tag preservation
-in the same policy implementation. Preserve the earlier selection
-of CPU-assisted bridge FDB learning.
+in the same policy implementation. Preserve topology-based selection of
+CPU-assisted bridge FDB learning.
 
 Split from:
   100-wire-board-and-native-policy-interfaces.patch ([PATCH] rtl837x: wire board and native policy interfaces)
@@ -1055,7 +1055,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  // TODO: init chip based on rtl837x_chip_info
-@@ -3241,6 +2389,7 @@
+@@ -3270,6 +2418,7 @@
  	struct dsa_port *dp;
  	u16 phy_mask = 0;
  	u32 phy_enables = RTL837X_RESET_CTRL_GPHY_EN;
@@ -1063,15 +1063,15 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	int cpu_dp_cnt = 0;
  	int ret;
  
-@@ -3355,7 +2504,6 @@
+@@ -3384,7 +2533,6 @@
  		return ret;
  	}
  
 -	ds->fdb_isolation = true;
- 	/* Each switch on these boards is a separate DSA tree. */
- 	ds->assisted_learning_on_cpu_port =
- 		of_machine_is_compatible("xiaomi,be3600-pro-wired-p8") ||
-@@ -3366,55 +2514,24 @@
+ 	ds->assisted_learning_on_cpu_port = rtl837x_has_peer_tree(ds);
+ 
+ 	// Reset vlan table
+@@ -3392,55 +2540,24 @@
  				     RTL837X_VLAN_CTRL_TABLE_RST_MASK, 1);
  	if (ret)
  		return ret;
@@ -1137,7 +1137,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	}
  
  	ret = rtl837x_lut_l2_flush_all(priv);
-@@ -3434,17 +2551,24 @@
+@@ -3460,17 +2577,24 @@
  	ret = rtl8372n_set_ageing_time(ds, 300 * MSEC_PER_SEC);
  	if (ret)
  		return ret;
@@ -1172,7 +1172,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	rtnl_unlock();
  	if (ret)
  		return ret;
-@@ -3456,7 +2580,6 @@
+@@ -3482,7 +2606,6 @@
  
  static const struct dsa_switch_ops rtl8372n_switch_ops_mdio = {
  	.get_tag_protocol = rtl8372n_get_tag_protocol,
@@ -1180,7 +1180,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	.setup = rtl8372n_setup,
  	.teardown = rtl8372n_teardown,
  
-@@ -3474,18 +2597,18 @@
+@@ -3500,18 +2623,18 @@
  	.port_enable = rtl8372n_port_enable,
  	.port_disable = rtl8372n_port_disable,
  
@@ -1205,7 +1205,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	.port_fdb_add  = rtl8372n_port_fdb_add,
  	.port_fdb_del  = rtl8372n_port_fdb_del,
-@@ -3494,8 +2617,8 @@
+@@ -3520,8 +2643,8 @@
  	.port_mdb_del  = rtl8372n_port_mdb_del,
  	.port_fast_age = rtl8372n_port_fast_age,
  
@@ -1216,7 +1216,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	.support_eee		= dsa_supports_eee,
  	.set_mac_eee		= rtl8372n_set_mac_eee,
-@@ -3517,7 +2640,7 @@
+@@ -3543,7 +2666,7 @@
  const struct rtl837x_variant rtl8372n_variant = {
  	.ds_ops_mdio = &rtl8372n_switch_ops_mdio,
  	.ops = &rtl8372n_ops,

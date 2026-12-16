@@ -2,8 +2,8 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=dsa-rtl837x
-PKG_VERSION:=20261208
-PKG_RELEASE:=6
+PKG_VERSION:=20261216
+PKG_RELEASE:=1
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/airjinkela/rtl837x-dsa-driver.git
