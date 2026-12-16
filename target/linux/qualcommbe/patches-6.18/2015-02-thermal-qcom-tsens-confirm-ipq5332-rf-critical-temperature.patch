@@ -1,24 +1,26 @@
 From: ImmortalWRT QualcommBE maintainers <openwrt-devel@lists.openwrt.org>
-Date: Thu, 05 Nov 2026 16:18:32 +0800
+Date: Wed, 16 Dec 2026 19:49:02 +0800
 Subject: [PATCH] thermal: qcom: confirm IPQ5332 RF critical samples
 
-Normalize the series position without changing the implementation.
+IPQ5332 RF sensor conversions can jump from normal to critical
+temperatures during transmission. Confirm high readings only on the
+two RF channels and stop as soon as a normal conversion is seen.
+Keep the bounded confirmation interval and original trip settings.
+Leave CPU sensors, other channels and IPQ5424 on the normal path.
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/thermal/qcom/tsens-v2.c
 +++ b/drivers/thermal/qcom/tsens-v2.c
-@@ -6,7 +6,9 @@
+@@ -6,6 +6,7 @@
  
  #include <linux/bitfield.h>
  #include <linux/bitops.h>
 +#include <linux/delay.h>
  #include <linux/nvmem-consumer.h>
-+#include <linux/of.h>
  #include <linux/regmap.h>
  #include "tsens.h"
- 
-@@ -266,6 +268,38 @@ static const struct tsens_ops ops_generi
+@@ -266,6 +267,39 @@
  	.resume		= tsens_resume_common,
  };
  
@@ -33,15 +35,14 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	if (ret)
 +		return ret;
 +	if (sensor->hw_id < 11 || sensor->hw_id > 12 ||
-+	    lowest < IPQ5332_RF_CRITICAL_CONFIRM_TEMP ||
-+	    !of_machine_is_compatible("jdcloud,re-cs-06")) {
++	    lowest < IPQ5332_RF_CRITICAL_CONFIRM_TEMP) {
 +		*temp = lowest;
 +		return 0;
 +	}
 +
-+	/* RF activity can corrupt several consecutive conversions. Take the
-+	 * lower envelope across 400 ms; a sustained critical reading still
-+	 * reaches the original thermal trip after this confirmation window.
++	/* RF activity can corrupt several consecutive conversions. Stop
++	 * once a sample clears the confirmation window. Sustained heat
++	 * still reaches the original trip after at most 40 retries.
 +	 */
 +	for (i = 1; i < IPQ5332_RF_CRITICAL_SAMPLES; i++) {
 +		usleep_range(10000, 11000);
@@ -49,6 +50,8 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +		if (ret)
 +			return ret;
 +		lowest = min(lowest, sample);
++		if (lowest < IPQ5332_RF_CRITICAL_CONFIRM_TEMP)
++			break;
 +	}
 +	*temp = lowest;
 +	return 0;
@@ -57,7 +60,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  struct tsens_plat_data data_tsens_v2 = {
  	.ops		= &ops_generic_v2,
  	.feat		= &tsens_v2_feat,
-@@ -284,9 +318,15 @@ static const struct tsens_ops ops_ipq533
+@@ -284,9 +318,15 @@
  	.calibrate	= tsens_v2_calibration,
  };
  
