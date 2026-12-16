@@ -1,0 +1,93 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Wed, 16 Dec 2026 20:34:58 +0800
+Subject: [PATCH] net: sfp: reprobe on host rate change after LOS
+
+An SFP may renegotiate its host rate and update A0 while remaining
+present. On recovery from LOS, check the advertised rate for modules
+without an attached PHY. Match the vendor and serial number across
+both reads and validate the new checksums. A part number change alone
+is not a rate change. Keep the normal LOS event on any read failure,
+unknown rate or identity mismatch. Handle either LOS polarity.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/phy/sfp.c
++++ b/drivers/net/phy/sfp.c
+@@ -3252,6 +3252,54 @@
+ 	rtnl_unlock();
+ }
+ 
++/* SFF-8472 encodes rates above 25.4 GBd in the extended field. */
++static unsigned int sfp_nominal_rate(const struct sfp_eeprom_id *id)
++{
++	if (id->base.br_nominal == U8_MAX)
++		return id->ext.br_max * 250;
++
++	return id->base.br_nominal * 100;
++}
++
++/* Some modules update A0 after renegotiation without deasserting presence.
++ * The part number can change with the rate. Use the vendor and serial
++ * number to distinguish a rate change from replacement of the module.
++ */
++static bool sfp_host_rate_changed(struct sfp *sfp)
++{
++	const struct sfp_eeprom_id *old = &sfp->id;
++	struct sfp_eeprom_id id;
++	unsigned int rate, prev;
++	int ret;
++
++	prev = sfp_nominal_rate(old);
++	if (!prev || sfp->mod_phy || sfp->sm_state != SFP_S_WAIT_LOS ||
++	    sfp->sm_mod_state != SFP_MOD_PRESENT ||
++	    old->base.phys_id != SFF8024_ID_SFP ||
++	    old->base.phys_ext_id != SFP_PHYS_EXT_ID_SFP ||
++	    !sfp_strlen(old->ext.vendor_sn, sizeof(old->ext.vendor_sn)))
++		return false;
++
++	ret = sfp_read(sfp, false, SFP_PHYS_ID, &id, sizeof(id));
++	if (ret != sizeof(id))
++		return false;
++
++	rate = sfp_nominal_rate(&id);
++	if (!rate || rate == prev ||
++	    id.base.phys_id != old->base.phys_id ||
++	    id.base.phys_ext_id != old->base.phys_ext_id ||
++	    sfp_check(&id.base, sizeof(id.base) - 1) != id.base.cc_base ||
++	    sfp_check(&id.ext, sizeof(id.ext) - 1) != id.ext.cc_ext ||
++	    memcmp(id.base.vendor_oui, old->base.vendor_oui, sizeof(id.base.vendor_oui)) ||
++	    memcmp(id.base.vendor_name, old->base.vendor_name, sizeof(id.base.vendor_name)) ||
++	    memcmp(id.ext.vendor_sn, old->ext.vendor_sn, sizeof(id.ext.vendor_sn)))
++		return false;
++
++	dev_info(sfp->dev, "host rate changed from %u to %u MBd, reprobing\n",
++		 prev, rate);
++	return true;
++}
++
+ static void sfp_check_state(struct sfp *sfp)
+ {
+ 	unsigned int state, i, changed;
+@@ -3280,9 +3328,19 @@
+ 		__sfp_sm_event(sfp, state & SFP_F_TX_FAULT ?
+ 				    SFP_E_TX_FAULT : SFP_E_TX_CLEAR);
+ 
+-	if (changed & SFP_F_LOS)
+-		__sfp_sm_event(sfp, state & SFP_F_LOS ?
+-				    SFP_E_LOS_HIGH : SFP_E_LOS_LOW);
++	if (changed & SFP_F_LOS) {
++		unsigned int event = state & SFP_F_LOS ? SFP_E_LOS_HIGH : SFP_E_LOS_LOW;
++
++		if (!(changed & SFP_F_PRESENT) && (state & SFP_F_PRESENT) &&
++		    !(state & SFP_F_TX_FAULT) && sfp_los_event_inactive(sfp, event) &&
++		    sfp_host_rate_changed(sfp)) {
++			/* Let the normal probe path reconfigure phylink. */
++			__sfp_sm_event(sfp, SFP_E_REMOVE);
++			__sfp_sm_event(sfp, SFP_E_INSERT);
++		} else {
++			__sfp_sm_event(sfp, event);
++		}
++	}
+ 	mutex_unlock(&sfp->sm_mutex);
+ 	rtnl_unlock();
+ }

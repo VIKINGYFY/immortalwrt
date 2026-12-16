@@ -1,25 +1,27 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Sun, 15 Nov 2026 09:43:20 +0800
-Subject: [PATCH] net: sfp: expose TL-SM410U 1G and 2.5G host modes
+Date: Wed, 16 Dec 2026 20:34:58 +0800
+Subject: [PATCH] net: sfp: describe dual-rate Base-X copper modules
 
-The SM410U advertises 1G/2.5G copper rates but has no host-accessible PHY.
-Expose separate 1000BASE-X and 2500BASE-X host modes for explicit speed
-selection. Keep host autonegotiation disabled without in-band status.
+Some copper modules support 1G and 2.5G on the host interface but
+expose no PHY or in-band negotiation. A nominal bit rate alone does
+not advertise both capabilities. Keep the selection in the existing
+module quirk table and share the capability handler. Use this profile
+for the TL-SM410U.
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
----
+
 --- a/drivers/net/phy/sfp.c
 +++ b/drivers/net/phy/sfp.c
-@@ -492,6 +492,30 @@ static void sfp_quirk_oem_2_5g(const str
+@@ -492,6 +492,30 @@
  	sfp_quirk_disable_autoneg(id, caps);
  }
  
-+static void sfp_quirk_tp_link_sm410u(const struct sfp_eeprom_id *id,
-+				     struct sfp_module_caps *caps)
++static void sfp_quirk_dual_rate_basex(const struct sfp_eeprom_id *id,
++				      struct sfp_module_caps *caps)
 +{
-+	/* The module exposes no PHY over I2C. Its RJ45 side supports 1G
-+	 * and 2.5G, while the serial host mode must be selected explicitly.
-+	 * Keep host-side autonegotiation disabled without in-band status.
++	/* Copper modules without a host-accessible PHY or in-band
++	 * negotiation may need explicit 1G and 2.5G Base-X selection.
++	 * No other host interface can be inferred from the copper side.
 +	 */
 +	linkmode_zero(caps->link_modes);
 +	linkmode_set_bit(ETHTOOL_LINK_MODE_1000baseX_Full_BIT,
@@ -41,11 +43,11 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static void sfp_quirk_ubnt_uf_instant(const struct sfp_eeprom_id *id,
  				      struct sfp_module_caps *caps)
  {
-@@ -641,6 +665,7 @@ static const struct sfp_quirk sfp_quirks
+@@ -641,6 +665,7 @@
  	SFP_QUIRK_F("Turris", "RTSFP-10G", sfp_fixup_rollball),
  
  	SFP_QUIRK_S("ZOERAX", "SFP-2.5G-T", sfp_quirk_oem_2_5g),
-+	SFP_QUIRK_S("TP-LINK", "TL-SM410U", sfp_quirk_tp_link_sm410u),
++	SFP_QUIRK_S("TP-LINK", "TL-SM410U", sfp_quirk_dual_rate_basex),
  };
  
  static size_t sfp_strlen(const char *str, size_t maxlen)
