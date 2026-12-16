@@ -1,0 +1,65 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Wed, 16 Dec 2026 19:53:32 +0800
+Subject: [PATCH] wifi: ath12k: filter unstable EHT AP TxBF on 5 GHz
+
+QCN9274 hw1.0 with WLAN.WBE.1.0-02903 can stop completing downlink
+frames with EHT transmit beamforming. Disabling only MU beamforming
+does not prevent the stall. Mask both TX capabilities and the related
+sounding dimensions in the 5 GHz AP capability copy. Preserve the
+firmware data, beamformee support, other bands and station operation.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -9195,10 +9195,30 @@
+ 	eht_cap_elem->phy_cap_info[7] &= ~m;
+ }
+ 
++static void ath12k_mac_filter_eht_ap_txbf(struct ath12k_base *ab,
++					  enum nl80211_band band,
++					  u8 *phy)
++{
++	/* This firmware can stall downlink TX until the queued frames
++	 * expire when EHT transmit beamforming is enabled on 5 GHz.
++	 */
++	if (band != NL80211_BAND_5GHZ || ab->hw_rev != ATH12K_HW_QCN9274_HW10 ||
++	    ab->qmi.target.fw_version != 0x10098b57)
++		return;
++
++	phy[0] &= ~IEEE80211_EHT_PHY_CAP0_SU_BEAMFORMER;
++	/* All bits in octet 2 encode the number of sounding dimensions. */
++	phy[2] = 0;
++	phy[3] &= ~IEEE80211_EHT_PHY_CAP3_SOUNDING_DIM_320MHZ_MASK;
++	phy[7] &= ~(IEEE80211_EHT_PHY_CAP7_MU_BEAMFORMER_80MHZ |
++		    IEEE80211_EHT_PHY_CAP7_MU_BEAMFORMER_160MHZ |
++		    IEEE80211_EHT_PHY_CAP7_MU_BEAMFORMER_320MHZ);
++}
++
+ static void ath12k_mac_copy_eht_cap(struct ath12k *ar,
+ 				    struct ath12k_band_cap *band_cap,
+ 				    struct ieee80211_he_cap_elem *he_cap_elem,
+-				    int iftype,
++				    enum nl80211_band band, int iftype,
+ 				    struct ieee80211_sta_eht_cap *eht_cap)
+ {
+ 	struct ieee80211_eht_cap_elem_fixed *eht_cap_elem = &eht_cap->eht_cap_elem;
+@@ -9217,6 +9237,7 @@
+ 
+ 	switch (iftype) {
+ 	case NL80211_IFTYPE_AP:
++		ath12k_mac_filter_eht_ap_txbf(ar->ab, band, eht_cap_elem->phy_cap_info);
+ 		eht_cap_elem->phy_cap_info[0] &=
+ 			~IEEE80211_EHT_PHY_CAP0_242_TONE_RU_GT20MHZ;
+ 		eht_cap_elem->phy_cap_info[4] &=
+@@ -9277,8 +9298,8 @@
+ 			data[idx].he_6ghz_capa.capa =
+ 				ath12k_mac_setup_he_6ghz_cap(cap, band_cap);
+ 		}
+-		ath12k_mac_copy_eht_cap(ar, band_cap, &he_cap->he_cap_elem, i,
+-					&data[idx].eht_cap);
++		ath12k_mac_copy_eht_cap(ar, band_cap, &he_cap->he_cap_elem,
++					band, i, &data[idx].eht_cap);
+ 		idx++;
+ 	}
+ 
