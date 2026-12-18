@@ -970,6 +970,9 @@ static int __nss_wifili_vdev_msg(struct nss_core *core, int if_num, u32 type,
 	struct nss_wifi_vdev_msg *v;
 	int ret;
 
+	if (len > sizeof(v->msg))
+		return -EMSGSIZE;
+
 	v = kzalloc(sizeof(*v), GFP_KERNEL);
 	if (!v)
 		return -ENOMEM;
@@ -1523,6 +1526,9 @@ static int nss_wifili_soc_msg(struct nss_core *core,
 {
 	struct nss_wifili_msg *m;
 	int ret;
+
+	if (len > sizeof(m->msg))
+		return -EMSGSIZE;
 
 	m = kzalloc(sizeof(*m), GFP_KERNEL);
 	if (!m)
@@ -3234,6 +3240,14 @@ void nss_wifili_halted(struct nss_core *core)
 	nss_wifili_forget(core);
 }
 
+/* Stop clears core->up before resetting the instances and halting the
+ * core. Do not hand over new rings in that window.
+ */
+static bool nss_wifili_can_start(struct nss_core *core)
+{
+	return READ_ONCE(core->up) && READ_ONCE(core->online);
+}
+
 /* Called under the WiFiLi mutex; the core mutex follows it everywhere. */
 static int nss_wifili_start_locked(struct nss_core *core, struct seq_file *s)
 {
@@ -3241,7 +3255,7 @@ static int nss_wifili_start_locked(struct nss_core *core, struct seq_file *s)
 	int i, ret, error = 0;
 
 	guard(mutex)(&core->lock);
-	if (!core->online)
+	if (!nss_wifili_can_start(core))
 		return -ENODEV;
 
 	/* A bus can arrive after the other one is already forwarding. Only
@@ -3252,12 +3266,14 @@ static int nss_wifili_start_locked(struct nss_core *core, struct seq_file *s)
 		soc = &nss_wifili_socs[i];
 		if (!nss_wifili_described(soc) || soc->started)
 			continue;
+		if (!nss_wifili_can_start(core))
+			return error ?: -ENODEV;
 		ret = nss_wifili_soc_start(core, soc, s);
 		/* Only retry transient local resource failures after teardown.
 		 * A lost command has already stopped the core.
 		 */
 		if ((ret == -ENOMEM || ret == -EBUSY || ret == -EAGAIN) &&
-		    READ_ONCE(core->online))
+		    nss_wifili_can_start(core))
 			ret = nss_wifili_soc_start(core, soc, s);
 		soc->last_error = ret;
 		if (ret && !error)

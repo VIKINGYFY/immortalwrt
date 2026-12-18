@@ -92,6 +92,9 @@ static int nss_mesh_msg(struct nss_core *core, int if_num, u32 type,
 	if (!m)
 		return -ENOMEM;
 
+	if (len > sizeof(m->msg))
+		return -EMSGSIZE;
+
 	m->cm.interface = if_num;
 	m->cm.type = type;
 	if (body)

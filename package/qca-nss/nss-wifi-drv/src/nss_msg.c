@@ -30,6 +30,13 @@
  */
 #define NSS_MSG_BUF_SIZE	NSS_EMPTY_BUFFER_SIZE
 
+/* Fixed commands must fit the shared command buffer. The variable-length
+ * stats replies are checked separately by nss_msg_xact() and the reader.
+ */
+static_assert(sizeof(struct nss_if_msg) <= NSS_MSG_BUF_SIZE);
+static_assert(sizeof(struct nss_ipv4_msg) <= NSS_MSG_BUF_SIZE);
+static_assert(sizeof(struct nss_ipv6_msg) <= NSS_MSG_BUF_SIZE);
+
 #define NSS_MSG_TIMEOUT_MS	2000
 
 int nss_msg_init(struct nss_core *core)
