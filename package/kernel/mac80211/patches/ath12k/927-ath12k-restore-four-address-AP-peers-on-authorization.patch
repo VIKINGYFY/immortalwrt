@@ -1,0 +1,222 @@
+From: JiaY-shi <shi05275@163.com>
+Date: Fri, 18 Dec 2026 22:53:09 +0800
+Subject: [PATCH] wifi: ath12k: restore four-address AP peers on authorization
+
+Withdraw Direct Switch through the existing AP/VLAN exclusion before
+programming WDS. Restore WDS on the link being authorized if hostapd
+assigned its AP/VLAN early. For late assignment, read authorization
+under the datapath lock and issue WMI after dropping the lock. Revoke
+the firmware permission on deauthorization even for an open network.
+
+Merged from:
+  906-07-wifi-ath12k-keep-four-address-peers-on-mac80211.patch (c344909d0fd56d845d9d253b6857cf1dfb0f9b10)
+  906-08-wifi-ath12k-restore-WDS-after-peer-authorization.patch (c344909d0fd56d845d9d253b6857cf1dfb0f9b10)
+  906-09-wifi-ath12k-authorize-authenticated-WDS-peers.patch (c344909d0fd56d845d9d253b6857cf1dfb0f9b10)
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -6691,74 +6691,94 @@
+ 	return 0;
+ }
+ 
+-static int ath12k_mac_sta_set_4addr(struct wiphy *wiphy, struct ath12k_sta *ahsta)
++static int ath12k_mac_link_set_4addr(struct ath12k_link_sta *arsta, bool authorizing)
+ {
++	struct ath12k_link_vif *arvif = arsta->arvif;
++	struct ath12k_vif *ahvif = arvif->ahvif;
+ 	struct ath12k_dp_link_peer *peer;
+-	struct ath12k_link_vif *arvif;
+-	struct ath12k_link_sta *arsta;
+-	struct ath12k_vif *ahvif;
++	struct ath12k *ar = arvif->ar;
+ 	struct ath12k_dp *dp;
+-	unsigned long links;
+-	struct ath12k *ar;
+-	u8 link_id;
++	bool authorized;
+ 	int ret;
+ 
+-	links = ahsta->links_map;
+-	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
+-		arsta = wiphy_dereference(wiphy, ahsta->link[link_id]);
+-		if (!arsta)
+-			continue;
++	if (arvif->set_wds_vdev_param)
++		goto skip_nawds;
+ 
+-		arvif = arsta->arvif;
+-		ahvif = arvif->ahvif;
+-		ar = arvif->ar;
++	ath12k_dbg(ar->ab, ATH12K_DBG_MAC,
++		   "setting USE_4ADDR for peer %pM\n", arsta->addr);
+ 
+-		if (arvif->set_wds_vdev_param)
+-			goto skip_nawds;
++	ret = ath12k_wmi_set_peer_param(ar, arsta->addr,
++					arvif->vdev_id,
++					WMI_PEER_USE_4ADDR,
++					WMI_PEER_4ADDR_ALLOW_EAPOL_DATA_FRAME);
++	if (ret) {
++		ath12k_warn(ar->ab, "failed to set peer %pM 4addr capability: %d\n",
++			    arsta->addr, ret);
++		return ret;
++	}
+ 
+-		ath12k_dbg(ar->ab, ATH12K_DBG_MAC,
+-			   "setting USE_4ADDR for peer %pM\n", arsta->addr);
++	if (ahvif->dp_vif.tx_encap_type != ATH12K_HW_TXRX_ETHERNET)
++		goto skip_nawds;
+ 
+-		ret = ath12k_wmi_set_peer_param(ar, arsta->addr,
+-						arvif->vdev_id,
+-						WMI_PEER_USE_4ADDR,
+-						WMI_PEER_4ADDR_ALLOW_EAPOL_DATA_FRAME);
+-		if (ret) {
+-			ath12k_warn(ar->ab, "failed to set peer %pM 4addr capability: %d\n",
+-				    arsta->addr, ret);
+-			return ret;
+-		}
++	ret = ath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,
++					    WMI_VDEV_PARAM_AP_ENABLE_NAWDS,
++					    WDS_EXT_ENABLE);
++	if (ret) {
++		ath12k_warn(ar->ab, "failed to set vdev %d nawds parameter: %d\n",
++			    arvif->vdev_id, ret);
++		return ret;
++	}
++
++	arvif->nawds_enabled = true;
++
++skip_nawds:
++	dp = ath12k_ab_to_dp(ar->ab);
++	spin_lock_bh(&dp->dp_lock);
++	peer = ath12k_dp_link_peer_find_by_vdev_and_addr(dp, arvif->vdev_id,
++							 arsta->addr);
++	if (peer && peer->dp_peer) {
++		peer->dp_peer->ucast_ra_only = true;
++		peer->dp_peer->use_4addr = true;
++		authorized = peer->is_authorized;
++	} else {
++		spin_unlock_bh(&dp->dp_lock);
++		ath12k_warn(ar->ab, "failed to find DP peer for %pM\n",
++			    arsta->addr);
++		return -ENOENT;
++	}
+ 
+-		if (ahvif->dp_vif.tx_encap_type != ATH12K_HW_TXRX_ETHERNET)
+-			goto skip_nawds;
++	spin_unlock_bh(&dp->dp_lock);
+ 
+-		ret = ath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,
+-						    WMI_VDEV_PARAM_AP_ENABLE_NAWDS,
+-						    WDS_EXT_ENABLE);
++	/* The AP/VLAN may be assigned on either side of authorization.
++	 * Only authorize this link, and never send WMI under dp_lock.
++	 */
++	if (ahvif->vif->type == NL80211_IFTYPE_AP && (authorizing || authorized)) {
++		ret = ath12k_wmi_set_peer_param(ar, arsta->addr, arvif->vdev_id,
++						WMI_PEER_AUTHORIZE, 1);
+ 		if (ret) {
+-			ath12k_warn(ar->ab, "failed to set vdev %d nawds parameter: %d\n",
+-				    arvif->vdev_id, ret);
++			ath12k_warn(ar->ab, "failed to authorize WDS peer %pM: %d\n",
++				    arsta->addr, ret);
+ 			return ret;
+ 		}
++	}
+ 
+-		arvif->nawds_enabled = true;
++	return 0;
++}
+ 
+-skip_nawds:
+-		dp = ath12k_ab_to_dp(ar->ab);
+-		spin_lock_bh(&dp->dp_lock);
+-		peer = ath12k_dp_link_peer_find_by_vdev_and_addr(dp, arvif->vdev_id,
+-								 arsta->addr);
+-		if (peer && peer->dp_peer) {
+-			peer->dp_peer->ucast_ra_only = true;
+-			peer->dp_peer->use_4addr = true;
+-		} else {
+-			spin_unlock_bh(&dp->dp_lock);
+-			ath12k_warn(ar->ab, "failed to find DP peer for %pM\n",
+-				    arsta->addr);
+-			return -ENOENT;
+-		}
++static int ath12k_mac_sta_set_4addr(struct wiphy *wiphy, struct ath12k_sta *ahsta)
++{
++	unsigned long links = ahsta->links_map;
++	struct ath12k_link_sta *arsta;
++	int link_id, ret;
+ 
+-		spin_unlock_bh(&dp->dp_lock);
++	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
++		arsta = wiphy_dereference(wiphy, ahsta->link[link_id]);
++		if (!arsta)
++			continue;
++
++		ret = ath12k_mac_link_set_4addr(arsta, false);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	return 0;
+@@ -7095,6 +7115,14 @@
+ 
+ 	spin_unlock_bh(&dp->dp_lock);
+ 
++	if (arvif->ahvif->vif->type == NL80211_IFTYPE_AP && arsta->ahsta->enable_4addr) {
++		ret = ath12k_wmi_set_peer_param(ar, arsta->addr, arvif->vdev_id,
++						WMI_PEER_AUTHORIZE, 0);
++		if (ret)
++			ath12k_warn(ar->ab, "failed to deauthorize WDS peer %pM: %d\n",
++				    arsta->addr, ret);
++	}
++
+ 	/* Driver must clear the keys during the state change from
+ 	 * IEEE80211_STA_AUTHORIZED to IEEE80211_STA_ASSOC, since after
+ 	 * returning from here, mac80211 is going to delete the keys
+@@ -7122,6 +7150,15 @@
+ 
+ 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
+ 
++	/* Association can overwrite a previously requested WDS mode.
++	 * Publish authorization only after firmware accepted the change.
++	 */
++	if (vif->type == NL80211_IFTYPE_AP && arsta->ahsta->enable_4addr) {
++		ret = ath12k_mac_link_set_4addr(arsta, true);
++		if (ret)
++			return ret;
++	}
++
+ 	spin_lock_bh(&dp->dp_lock);
+ 
+ 	peer = ath12k_dp_link_peer_find_by_vdev_and_addr(dp, arvif->vdev_id,
+@@ -8193,12 +8230,20 @@
+ 	 * during run time. So, add support only for enable case, for
+ 	 * disable case station interface needs to be reconnect.
+ 	 */
+-	if (!enabled || ahsta->enable_4addr ||
+-	    ath12k_mac_sta_set_4addr(hw->wiphy, ahsta))
++	if (!enabled || ahsta->enable_4addr)
+ 		return;
+ 
+-	ahsta->enable_4addr = true;
+-	ath12k_mac_update_sta_ds(hw, ahsta);
++	/* A Direct Switch routing command may replace the peer RX mode.
++	 * Withdraw the AP route first and keep it excluded on WMI failure.
++	 */
++	if (vif->type == NL80211_IFTYPE_AP) {
++		ahsta->ap_vlan = true;
++		if (ath12k_mac_update_sta_ds(hw, ahsta))
++			return;
++	}
++
++	if (!ath12k_mac_sta_set_4addr(hw->wiphy, ahsta))
++		ahsta->enable_4addr = true;
+ }
+ EXPORT_SYMBOL(ath12k_mac_op_sta_set_4addr);
+ 
