@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=qca-ppe-qos
-PKG_VERSION:=20261117
+PKG_VERSION:=20261218
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=Julius Bairaktaris <julius@bairaktaris.de>

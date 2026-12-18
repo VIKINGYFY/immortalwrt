@@ -81,13 +81,23 @@ valid_ports() {		# space/comma separated ports or ranges; empty = any
 	return 0
 }
 
-# Every DSA user port of the switch, from what is present rather than from a
-# name or a count - the port set differs across boards.
+# A cascaded DSA switch also exports phys_switch_id, but its ports do
+# not implement the PPE classifiers. Check the owner of each port.
+ppe_port() {
+	local path="/sys/class/net/$1"
+
+	[ -s "$path/phys_switch_id" ] || return 1
+	case "$(readlink -f "$path/device/driver" 2>/dev/null)" in
+		*/qca-ppe) return 0 ;;
+	esac
+	return 1
+}
+
 switch_ports() {
 	local d
-	for d in /sys/class/net/*/phys_switch_id ; do
-		[ -s "$d" ] || continue
+	for d in /sys/class/net/*/phys_switch_id; do
 		d="${d%/phys_switch_id}"
+		ppe_port "${d##*/}" || continue
 		echo "${d##*/}"
 	done
 }
@@ -101,7 +111,8 @@ wan_port() {
 	config_get dev global wan_port
 	[ -z "$dev" ] && dev=$(uci -q get network.wan.device)
 	dev="${dev%%.*}"
-	[ -n "$dev" ] && [ -s "/sys/class/net/$dev/phys_switch_id" ] && echo "$dev"
+	[ -n "$dev" ] && ppe_port "$dev" || return 0
+	echo "$dev"
 }
 
 # One flower filter per ECN codepoint. $1=port $2=protocol $3=ip_proto
@@ -376,7 +387,7 @@ apply() {
 
 	WAN_PORT=$(wan_port)
 	[ -n "$WAN_PORT" ] ||
-		logger -t qca-ppe-qos "the uplink is not a switch port; every rule's download half is skipped - set qca-ppe-qos.global.wan_port"
+		logger -t qca-ppe-qos "the uplink is not a PPE port; every rule's download half is skipped - set qca-ppe-qos.global.wan_port"
 
 	# The uplink port carries the download half of every rule, which is what
 	# a mark is actually worth here: it picks the egress queue toward the
