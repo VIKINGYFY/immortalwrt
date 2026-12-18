@@ -1,0 +1,216 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Sat, 19 Dec 2026 01:13:03 +0800
+Subject: [PATCH] wifi: ath12k: wait for three-address RX before HW1 Direct Switch
+
+WDS clients can complete the handshake before hostapd creates their
+AP VLAN. Sending their first four-address frames to the HW1 source
+repair path can stop the entire Direct Switch node.
+
+Keep the initial host route on firmware requiring source repair. Arm
+a one-shot promotion on authorization and require an error-free data
+frame from the station itself, excluding EAPOL and four-address RX.
+Serialize the handoff with teardown and submit WMI under the wiphy
+mutex. Cancel pending work on AP VLAN assignment and peer removal.
+
+A pending station keeps the shared VAP TX queue on the CPU. Validate
+an existing station's enabled RX route against its own authorization
+and live VP independently of the VAP TX queue.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -544,6 +544,7 @@
+ 
+ 	bool enable_4addr;
+ 	bool ap_vlan;
++	struct wiphy_work ds_work;
+ };
+ 
+ #define ATH12K_HALF_20MHZ_BW	10
+--- a/drivers/net/wireless/ath/ath12k/dp_peer.h
++++ b/drivers/net/wireless/ath/ath12k/dp_peer.h
+@@ -152,6 +152,7 @@
+ 	struct ath12k_dp_rx_tid rx_tid[IEEE80211_NUM_TIDS + 1];
+ 
+ 	bool use_4addr;
++	bool ds_wait_rx;
+ };
+ 
+ struct ath12k_dp_link_peer *
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -8111,6 +8111,12 @@
+ 			ath12k_mac_ml_station_remove(ahvif, ahsta);
+ 		else
+ 			ath12k_dp_peer_delete(&ah->dp_hw, sta->addr, sta);
++
++		/* RX can no longer queue work after the datapath RCU grace
++		 * period, even if a deleted vdev skipped the link callback.
++		 */
++		if (ahsta->ds_work.func)
++			wiphy_work_cancel(hw->wiphy, &ahsta->ds_work);
+ 	}
+ 
+ 	ret = 0;
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
+@@ -318,6 +318,35 @@
+ 			   CHECKSUM_NONE : CHECKSUM_UNNECESSARY;
+ }
+ 
++/* HW1 needs a three-address source before the firmware can route a
++ * station to PPE. RX runs under RCU. Serialize the one-shot handoff
++ * with disarming and cancelling the work on the wiphy side.
++ */
++static void ath12k_wifi7_ds_rx_ready(struct ath12k_pdev_dp *dp_pdev,
++				     struct ath12k_dp_peer *peer,
++				     struct sk_buff *msdu)
++{
++	struct ath12k_dp *dp = dp_pdev->dp;
++	const struct ethhdr *eth = (void *)msdu->data;
++	struct ath12k_dp_link_peer *link;
++	struct ath12k_sta *ahsta;
++
++	if (skb_headlen(msdu) < ETH_HLEN || eth->h_proto == cpu_to_be16(ETH_P_PAE) ||
++	    !ether_addr_equal(eth->h_source, peer->addr))
++		return;
++
++	spin_lock_bh(&dp->dp_lock);
++	link = ath12k_dp_link_peer_find_by_addr(dp, peer->addr);
++	if (link && link->dp_peer == peer && link->sta && link->sta == peer->sta &&
++	    link->peer_id == ATH12K_SKB_RXCB(msdu)->peer_id &&
++	    link->is_authorized && !link->mlo && READ_ONCE(peer->ds_wait_rx)) {
++		ahsta = ath12k_sta_to_ahsta(link->sta);
++		WRITE_ONCE(peer->ds_wait_rx, false);
++		wiphy_work_queue(dp_pdev->hw->wiphy, &ahsta->ds_work);
++	}
++	spin_unlock_bh(&dp->dp_lock);
++}
++
+ static int ath12k_wifi7_dp_rx_h_mpdu(struct ath12k_pdev_dp *dp_pdev,
+ 				     struct sk_buff *msdu,
+ 				     struct hal_rx_desc_data *rx_info)
+@@ -393,6 +422,13 @@
+ 					   RX_FLAG_PN_VALIDATED;
+ 	}
+ 
++	if (IS_ENABLED(CPTCFG_ATH12K_PPE_DS_SUPPORT) && peer &&
++	    unlikely(READ_ONCE(peer->ds_wait_rx)) &&
++	    rx_info->decap_type == DP_RX_DECAP_TYPE_ETHERNET2_DIX &&
++	    rx_info->is_to_ds && !rx_info->is_from_ds && !err_bitmap &&
++	    (is_decrypted || enctype == HAL_ENCRYPT_TYPE_OPEN))
++		ath12k_wifi7_ds_rx_ready(dp_pdev, peer, msdu);
++
+ 	ath12k_wifi7_dp_rx_h_csum_offload(msdu, rx_info);
+ 	ath12k_dp_rx_h_undecap(dp_pdev, msdu, enctype, is_decrypted, rx_info,
+ 			       peer);
+--- a/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
+@@ -344,12 +344,16 @@
+ 			       ether_addr_to_u64(source)) {
+ 		if (peer->ar->ab != owner->ab || peer->vdev != vdev ||
+ 		    !READ_ONCE(peer->enabled) || !READ_ONCE(peer->authorized) ||
++		    READ_ONCE(peer->fallback) != ATH12K_DS_FALLBACK_NONE ||
+ 		    !ether_addr_equal(peer->addr, source))
+ 			continue;
++		/* The VAP's TX queue may be on CPU for another station.
++		 * The enabled RX route belongs to this authorized peer.
++		 */
+ 		for (i = 0; i < ATH12K_DS_VP_COUNT; i++) {
+ 			vp = &ds->vps[i];
+ 			if (READ_ONCE(vp->vif) == peer->vif &&
+-			    READ_ONCE(vp->direct) && !READ_ONCE(vp->closing)) {
++			    READ_ONCE(vp->reserved) && !READ_ONCE(vp->closing)) {
+ 				port = READ_ONCE(vp->port);
+ 				break;
+ 			}
+@@ -1138,7 +1142,7 @@
+ 			 */
+ 			if (peer->fallback != fallback && fallback)
+ 				ds->fallback_events[fallback]++;
+-			peer->fallback = fallback;
++			WRITE_ONCE(peer->fallback, fallback);
+ 			if (fallback) {
+ 				ret = ath12k_ds_peer_cpu(ds, peer);
+ 				goto unlock;
+@@ -1211,12 +1215,58 @@
+ 	return ret;
+ }
+ 
++static void ath12k_ds_authorize_work(struct wiphy *wiphy, struct wiphy_work *wk)
++{
++	struct ath12k_sta *ahsta = container_of(wk, struct ath12k_sta, ds_work);
++	struct ath12k_link_sta *arsta = &ahsta->deflink;
++	struct ath12k_link_vif *arvif = arsta->arvif;
++	int ret;
++
++	lockdep_assert_wiphy(wiphy);
++	if (!arvif || !arvif->ar || ahsta->state != IEEE80211_STA_AUTHORIZED ||
++	    ahsta->enable_4addr || ahsta->ap_vlan)
++		return;
++
++	ret = ath12k_ds_peer_update(arvif->ar, arvif, arsta, true);
++	if (ret)
++		ath12k_warn(arvif->ar->ab, "Direct Switch RX admission failed: %d\n", ret);
++}
++
++/* A WDS station can complete authorization before its first four-address
++ * frame causes hostapd to move it to an AP VLAN. Keep HW1 on the host
++ * path until we have positive evidence for a normal station.
++ */
++static void ath12k_ds_wait_rx(struct ath12k *ar, struct ath12k_link_sta *arsta,
++			      bool wait)
++{
++	struct ath12k_dp *dp = ath12k_ab_to_dp(ar->ab);
++	struct ath12k_sta *ahsta = arsta->ahsta;
++	struct wiphy *wiphy = ar->ah->hw->wiphy;
++	struct ath12k_dp_link_peer *link;
++
++	lockdep_assert_wiphy(wiphy);
++	if (wait && !ahsta->ds_work.func)
++		wiphy_work_init(&ahsta->ds_work, ath12k_ds_authorize_work);
++	if (!ahsta->ds_work.func)
++		return;
++
++	spin_lock_bh(&dp->dp_lock);
++	link = ath12k_dp_link_peer_find_by_addr(dp, arsta->addr);
++	if (link && link->dp_peer && link->sta == ath12k_ahsta_to_sta(ahsta))
++		WRITE_ONCE(link->dp_peer->ds_wait_rx, wait);
++	spin_unlock_bh(&dp->dp_lock);
++	if (!wait)
++		wiphy_work_cancel(wiphy, &ahsta->ds_work);
++}
++
+ int ath12k_wifi7_ds_peer_setup(struct ath12k *ar, struct ath12k_link_vif *arvif,
+ 			       struct ath12k_link_sta *arsta)
+ {
+ 	if (!ath12k_wifi7_ds_hw1_compat(ar->ab) &&
+ 	    !arsta->ahsta->enable_4addr && !arsta->ahsta->ap_vlan)
+ 		return 0;
++	if (arsta->ahsta->ap_vlan || arsta->ahsta->enable_4addr)
++		ath12k_ds_wait_rx(ar, arsta, false);
+ 	return ath12k_ds_peer_update(ar, arvif, arsta, false);
+ }
+ 
+@@ -1229,10 +1279,18 @@
+ 	struct ath12k_dp *dp;
+ 	int i, error, ret = 0;
+ 
+-	if (enable)
+-		return ath12k_ds_peer_update(ar, arvif, arsta, true);
+ 	if (arvif->ahvif->vif->type != NL80211_IFTYPE_AP)
+ 		return 0;
++	if (!enable)
++		ath12k_ds_wait_rx(ar, arsta, false);
++	if (enable && ath12k_wifi7_ds_hw1_registered(ar->ab) &&
++	    !ath12k_ahsta_to_sta(arsta->ahsta)->mlo &&
++	    !arsta->ahsta->ap_vlan && !arsta->ahsta->enable_4addr) {
++		ath12k_ds_wait_rx(ar, arsta, true);
++		return 0;
++	}
++	if (enable)
++		return ath12k_ds_peer_update(ar, arvif, arsta, true);
+ 	ds = ath12k_ab_to_dp(ar->ab)->ds;
+ 	if (!ds)
+ 		return 0;
