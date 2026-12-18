@@ -20,6 +20,8 @@ include ../arm-trusted-firmware-rockchip/atf-version.mk
 
 define U-Boot/Default
   BUILD_TARGET:=rockchip
+  # Let InstallDev select the boot flow unless a board lists its own images.
+  UBOOT_IMAGE:=
   UENV:=default
   HIDDEN:=1
 endef
