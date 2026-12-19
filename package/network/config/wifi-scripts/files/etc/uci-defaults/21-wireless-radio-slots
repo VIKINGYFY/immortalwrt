@@ -1,0 +1,104 @@
+#!/bin/sh
+# Renumber generated wifi-device sections once on upgrade. Never infer a
+# missing radio from the order in which its siblings happened to probe.
+[ -s /etc/config/wireless ] || exit 0
+
+ucode - <<'UCODE' || exit 1
+'use strict';
+import * as uci from 'uci';
+import { radio_layout } from 'wifi.utils';
+import { open, readfile } from 'fs';
+
+let lock = open('/var/lock/network-config.lock', 'a');
+if (!lock || !lock.lock('x'))
+	exit(1);
+
+let wlan = json(readfile('/etc/board-base.json')).wlan;
+radio_layout(wlan);
+let slots = wlan?.defaults?.radio_slots;
+if (!length(slots))
+	exit(0);
+
+let cfg = uci.cursor();
+let sections = cfg.get_all('wireless');
+if (!sections)
+	exit(1);
+
+let moves = {}, targets = {}, members = {};
+
+function move(src, dst) {
+	if (targets[dst])
+		die(`Ambiguous wireless slot ${dst}\n`);
+	targets[dst] = src;
+	if (src != dst)
+		moves[src] = dst;
+}
+
+for (let name, dev in sections) {
+	if (dev['.type'] != 'wifi-device' || dev.type != 'mac80211' ||
+	    !match(name, /^radio[0-9]+$/))
+		continue;
+	let id = dev.phy || dev.path;
+	let slot = index(slots, id);
+	if (slot < 0 && dev.path)
+		slot = index(map(slots, k => wlan[k]?.path), dev.path);
+	if (slot < 0)
+		continue;
+
+	if (wlan.defaults.radio_group) {
+		if (dev.radio != null) {
+			if (!match(dev.radio, /^[0-9]+$/) || +dev.radio >= length(slots))
+				die(`Invalid member in wireless.${name}\n`);
+			slot = +dev.radio;
+		}
+		let key = index(slots[0], '/') >= 0 ? 'path' : 'phy';
+		if (dev[key] != slots[0] || dev.radio != '' + slot)
+			members[name] = { key, slot };
+	}
+	move(name, 'radio' + slot);
+	let iface = sections['default_' + name];
+	if (iface?.['.type'] == 'wifi-iface' && iface.device == name)
+		move('default_' + name, 'default_radio' + slot);
+}
+
+if (!length(moves) && !length(members))
+	exit(0);
+
+// Preflight the complete permutation before changing the in-memory cursor.
+for (let src, dst in moves)
+	if ((sections[dst] && !moves[dst]) || sections['slot_tmp_' + src])
+		die(`Wireless section conflict at ${dst}\n`);
+
+for (let name, member in members) {
+	let other = member.key == 'phy' ? 'path' : 'phy';
+	if (sections[name][other] && !cfg.delete('wireless', name, other))
+		exit(1);
+	if (!cfg.set('wireless', name, member.key, slots[0]) ||
+	    !cfg.set('wireless', name, 'radio', '' + member.slot))
+		exit(1);
+}
+
+for (let name, iface in sections) {
+	if (iface['.type'] != 'wifi-iface' || !iface.device)
+		continue;
+	let list = type(iface.device) == 'array';
+	let old = list ? iface.device : split(iface.device, /[ \t]+/);
+	if (!length(filter(old, k => moves[k])))
+		continue;
+	let next = map(old, k => moves[k] || k);
+	if (!cfg.set('wireless', name, 'device', list ? next : join(' ', next)))
+		exit(1);
+}
+
+for (let src in moves)
+	if (!cfg.rename('wireless', src, 'slot_tmp_' + src))
+		exit(1);
+for (let src, dst in moves)
+	if (!cfg.rename('wireless', 'slot_tmp_' + src, dst))
+		exit(1);
+
+if (!cfg.commit('wireless'))
+	exit(1);
+lock.close();
+exit(system([ '/sbin/wifi', 'config' ]));
+UCODE

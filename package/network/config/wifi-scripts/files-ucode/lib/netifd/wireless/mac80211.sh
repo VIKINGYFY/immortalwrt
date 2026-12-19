@@ -8,7 +8,7 @@ import * as supplicant from 'wifi.supplicant';
 import * as hostapd from 'wifi.hostapd';
 import * as netifd from 'wifi.netifd';
 import * as iface from 'wifi.iface';
-import { find_phy, wiphy_info, wiphy_band, wiphy_country } from 'wifi.utils';
+import { resolve_radio, wiphy_info, wiphy_band, wiphy_country } from 'wifi.utils';
 import { ap_channel_plan, dfs_idle_upgrade_allowed } from 'wifi.channels';
 import * as nl80211 from 'nl80211';
 import * as fs from 'fs';
@@ -159,9 +159,12 @@ function config_add_mesh_params(config, data) {
 function setup() {
 	let data = json(ARGV[3]);
 
-	data.phy = find_phy(data.config, true);
+	let binding = resolve_radio(data.config, true);
+	data.phy = binding.phy;
+	if (binding.radio != null)
+		data.config.radio = binding.radio;
 	if (!data.phy) {
-		log('Bug: PHY is undefined for device');
+		log('No PHY for configured radio');
 		netifd.setup_failed('PHY_NOT_FOUND');
 		return 1;
 	}
@@ -390,7 +393,7 @@ function teardown() {
 		return 0;
 
 	if (!data.data?.phy) {
-		log('Bug: PHY is undefined for device');
+		log('No PHY for configured radio');
 		return 1;
 	}
 
