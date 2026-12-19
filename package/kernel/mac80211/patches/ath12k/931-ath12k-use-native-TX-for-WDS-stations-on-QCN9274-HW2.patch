@@ -1,0 +1,41 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Sat, 19 Dec 2026 09:33:44 +0800
+Subject: [PATCH] wifi: ath12k: use native TX for WDS stations on QCN9274 HW2
+
+With Ethernet TX encapsulation on QCN9274 HW2, a four-address STA
+can finish authentication while its peer AP never creates the AP VLAN.
+The station then receives its own broadcast frames. Clearing just the
+four-address encapsulation flag does not recover this link.
+
+Configure a native TX vdev at startup for WDS stations on the affected
+hardware. Leave AP, three-address STA and RX settings alone.
+
+Tested on JDCloud RE-CS-06 with a Xiaomi BE10000 ES AP.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -10506,12 +10506,22 @@
+ {
+ 	struct ath12k_vif *ahvif = arvif->ahvif;
+ 	struct ieee80211_vif *vif = ath12k_ahvif_to_vif(ahvif);
++	struct wireless_dev *wdev = ieee80211_vif_to_wdev(vif);
+ 	struct ath12k *ar = arvif->ar;
+ 	struct ath12k_base *ab = ar->ab;
+ 	u32 param_id, param_value;
+ 	int ret;
+ 
+ 	vif->offload_flags &= ~IEEE80211_OFFLOAD_ENCAP_MCAST;
++
++	/* QCN9274 HW2 needs a native TX vdev to signal a WDS
++	 * station to the AP. Keep RX decapsulation enabled.
++	 */
++	if (vif->type == NL80211_IFTYPE_STATION && wdev && wdev->use_4addr &&
++	    ab->hw_rev == ATH12K_HW_QCN9274_HW20)
++		vif->offload_flags &= ~(IEEE80211_OFFLOAD_ENCAP_ENABLED |
++					IEEE80211_OFFLOAD_ENCAP_4ADDR);
++
+ 	param_id = WMI_VDEV_PARAM_TX_ENCAP_TYPE;
+ 	if (vif->type != NL80211_IFTYPE_STATION &&
+ 	    vif->type != NL80211_IFTYPE_AP)
