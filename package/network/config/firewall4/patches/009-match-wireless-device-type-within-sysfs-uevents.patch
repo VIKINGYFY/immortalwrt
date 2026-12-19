@@ -1,0 +1,24 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Sat, 19 Dec 2026 09:27:47 +0800
+Subject: [PATCH] firewall4: match the wireless device type within sysfs uevents
+
+A netdev uevent has multiple lines. Anchoring DEVTYPE=wlan to the whole
+file misses the interface and index lines that follow it. As a result,
+the wireless link watcher does not refresh stale flowtable devices after
+a radio driver reload, and AP VLAN prefixes are omitted.
+
+Match a complete line, including the first or last line of the file.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -440,7 +440,7 @@
+ 
+ const IFNAMSIZ = 16;
+ const wds_port_re = /^(.+)\.sta[0-9]+$/;
+-const wireless_uevent_re = /^DEVTYPE=wlan$/;
++const wireless_uevent_re = /(^|\n)DEVTYPE=wlan(\n|$)/;
+ 
+ function device_is_wireless(devname) {
+ 	let uevent = fs.readfile(`/sys/class/net/${devname}/uevent`);
