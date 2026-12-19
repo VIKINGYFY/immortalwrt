@@ -1,0 +1,30 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Sat, 19 Dec 2026 09:33:44 +0800
+Subject: [PATCH] wifi: ath12k: keep HW1 WDS station group frames on the data path
+
+A native four-address station sends group traffic to its AP over
+a unicast receiver address. On QCN9274 HW1, passing
+these frames to firmware with peer metadata can leave TX buffers
+outstanding. IPv6 neighbour solicitation then fails and shutting down
+the interface times out waiting for the transmit queue to drain.
+
+Use the normal vdev metadata and TCL data path for this combination.
+Keep firmware handling for AP replication and other hardware.
+
+Tested with a Xiaomi BE10000 ES station and a JDCloud RE-CS-06 AP.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+@@ -183,7 +183,9 @@
+ 		ti.bss_ast_idx = arsta->ast_idx;
+ 		ti.lookup_override = true;
+ 	} else if (!eth && ieee80211_has_a4(hdr->frame_control) &&
+-		   is_multicast_ether_addr(hdr->addr3) && arsta) {
++		   is_multicast_ether_addr(hdr->addr3) && arsta &&
++		   !(ab->hw_rev == ATH12K_HW_QCN9274_HW10 &&
++		     ahvif->vif->type == NL80211_IFTYPE_STATION)) {
+ 		ti.meta_data_flags = arsta->tcl_metadata;
+ 		ti.flags0 |= u32_encode_bits(1, HAL_TCL_DATA_CMD_INFO2_TO_FW);
+ 	}
