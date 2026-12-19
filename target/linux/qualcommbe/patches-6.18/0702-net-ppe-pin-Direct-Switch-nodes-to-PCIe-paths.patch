@@ -1,0 +1,63 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Sat, 19 Dec 2026 11:56:20 +0800
+Subject: [PATCH] net: ppe: pin Direct Switch nodes to PCIe paths
+
+Allocate EDMA ring and queue sets in physical QCN9274 slot order.
+Do not let an earlier probe take another card's resources. Refuse
+duplicate registrations and show the WLAN endpoint on each node
+in the Direct Switch statistics.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
+@@ -19,6 +19,7 @@
+ #include <linux/of_irq.h>
+ #include <linux/regmap.h>
+ #include <linux/seq_file.h>
++#include <linux/soc/qcom/ipq-wifi.h>
+ #include <linux/soc/qcom/ppe-ds.h>
+ 
+ #include "edma.h"
+@@ -793,13 +794,19 @@
+ 		ret = -EOPNOTSUPP;
+ 		goto unlock;
+ 	}
+-	for (node = 0; node < provider->num_nodes; node++)
+-		if (!provider->nodes[node])
+-			break;
+-	if (node == provider->num_nodes) {
++	node = ipq_wifi_pci_index(cfg->wlan_dev->of_node, "pci17cb,1109");
++	if (node < 0) {
++		ret = node;
++		goto unlock;
++	}
++	if (node >= provider->num_nodes) {
+ 		ret = -ENOSPC;
+ 		goto unlock;
+ 	}
++	if (provider->nodes[node]) {
++		ret = -EBUSY;
++		goto unlock;
++	}
+ 	if (!try_module_get(THIS_MODULE))
+ 		goto unlock;
+ 	ds = kzalloc(sizeof(*ds), GFP_KERNEL);
+@@ -1213,14 +1220,15 @@
+ 		}
+ 		seq_printf(seq, "node:%d ring:%u queue:%u running:%u faulted:%u "
+ 			   "down_desc:%lld up_desc:%lld refill:%lld release:%lld "
+-			   "sync:%lld refill_fail:%lld poll_retry:%lld refill_wake:%lld tx_deferred:%lld\n",
++			   "sync:%lld refill_fail:%lld poll_retry:%lld refill_wake:%lld "
++			   "tx_deferred:%lld wlan:%s\n",
+ 			   i, ds->ring, ds->queue,
+ 			   READ_ONCE(ds->running), READ_ONCE(ds->faulted),
+ 			   atomic64_read(&ds->down_desc), atomic64_read(&ds->up_desc),
+ 			   atomic64_read(&ds->refilled), atomic64_read(&ds->released),
+ 			   atomic64_read(&ds->index_updates), atomic64_read(&ds->refill_failures),
+ 			   atomic64_read(&ds->poll_retries), atomic64_read(&ds->refill_wakes),
+-			   atomic64_read(&ds->tx_deferred));
++			   atomic64_read(&ds->tx_deferred), dev_name(ds->cfg.wlan_dev));
+ 		spin_lock_irqsave(&ds->index_lock, flags);
+ 		down = ds->down_stats;
+ 		up = ds->up_stats;
