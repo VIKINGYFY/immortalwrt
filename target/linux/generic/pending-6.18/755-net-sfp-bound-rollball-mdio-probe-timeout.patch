@@ -1,0 +1,95 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Sat, 19 Dec 2026 19:05:25 +0800
+Subject: [PATCH] net: sfp: bound RollBall MDIO probe timeouts
+
+A RollBall read that times out looks like a completed read of 0xffff.
+Clause 45 discovery then walks all the MMDs with RTNL held, waiting
+for the same unresponsive mailbox on every register read.
+
+Report an absent device on a RollBall poll timeout during discovery.
+Preserve -ENODEV through the Clause 45 package and ID reads so the SFP
+state machine retries on its existing timer. Keep scanning on actual
+0xffff replies and retain the read semantics of registered PHYs.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/mdio/mdio-i2c.c
++++ b/drivers/net/mdio/mdio-i2c.c
+@@ -380,9 +380,16 @@
+ 		return ret;
+ 
+ 	ret = i2c_rollball_mii_poll(bus, bus_addr, res, sizeof(res));
+-	if (ret == -ETIMEDOUT)
++	if (ret == -ETIMEDOUT) {
++		/* A stalled mailbox affects every MMD. Let the SFP state
++		 * machine retry discovery after dropping RTNL. Keep the
++		 * usual read result for an already registered PHY.
++		 */
++		if (!mdiobus_is_registered_device(bus, phy_id))
++			return -ENODEV;
+ 		return 0xffff;
+-	else if (ret < 0)
++	}
++	if (ret < 0)
+ 		return ret;
+ 
+ 	val = res[4] << 8 | res[5];
+--- a/drivers/net/phy/phy_device.c
++++ b/drivers/net/phy/phy_device.c
+@@ -906,7 +906,7 @@
+  * Description: reads devices in package registers of a MMD at @dev_addr
+  * from PHY at @addr on @bus.
+  *
+- * Returns: 0 on success, -EIO on failure.
++ * Returns: 0 on success, -ENODEV if absent, -EIO on other bus errors.
+  */
+ static int get_phy_c45_devs_in_pkg(struct mii_bus *bus, int addr, int dev_addr,
+ 				   u32 *devices_in_package)
+@@ -915,12 +915,12 @@
+ 
+ 	phy_reg = mdiobus_c45_read(bus, addr, dev_addr, MDIO_DEVS2);
+ 	if (phy_reg < 0)
+-		return -EIO;
++		return phy_reg == -ENODEV ? -ENODEV : -EIO;
+ 	*devices_in_package = phy_reg << 16;
+ 
+ 	phy_reg = mdiobus_c45_read(bus, addr, dev_addr, MDIO_DEVS1);
+ 	if (phy_reg < 0)
+-		return -EIO;
++		return phy_reg == -ENODEV ? -ENODEV : -EIO;
+ 	*devices_in_package |= phy_reg;
+ 
+ 	return 0;
+@@ -971,7 +971,7 @@
+ 		}
+ 		phy_reg = get_phy_c45_devs_in_pkg(bus, addr, i, &devs_in_pkg);
+ 		if (phy_reg < 0)
+-			return -EIO;
++			return phy_reg;
+ 	}
+ 
+ 	if ((devs_in_pkg & 0x1fffffff) == 0x1fffffff) {
+@@ -981,7 +981,7 @@
+ 		 */
+ 		phy_reg = get_phy_c45_devs_in_pkg(bus, addr, 0, &devs_in_pkg);
+ 		if (phy_reg < 0)
+-			return -EIO;
++			return phy_reg;
+ 
+ 		/* no device there, let's get out of here */
+ 		if ((devs_in_pkg & 0x1fffffff) == 0x1fffffff)
+@@ -1008,12 +1008,12 @@
+ 
+ 		phy_reg = mdiobus_c45_read(bus, addr, i, MII_PHYSID1);
+ 		if (phy_reg < 0)
+-			return -EIO;
++			return phy_reg == -ENODEV ? -ENODEV : -EIO;
+ 		c45_ids->device_ids[i] = phy_reg << 16;
+ 
+ 		phy_reg = mdiobus_c45_read(bus, addr, i, MII_PHYSID2);
+ 		if (phy_reg < 0)
+-			return -EIO;
++			return phy_reg == -ENODEV ? -ENODEV : -EIO;
+ 		c45_ids->device_ids[i] |= phy_reg;
+ 	}
+ 
