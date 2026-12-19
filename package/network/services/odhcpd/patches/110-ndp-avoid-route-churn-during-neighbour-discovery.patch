@@ -1,0 +1,303 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Sat, 19 Dec 2026 18:38:12 +0800
+Subject: [PATCH] ndp: avoid route churn during neighbour discovery
+
+Adding a transient /128 for each relay probe invalidates cached IPv6
+routes and tears down offloaded flows. Have the kernel probe neighbours
+on the downstream interface with NTF_USE. Create missing entries
+exclusively and skip permanent, externally managed and active entries.
+
+Ordinary neighbour state changes can also trigger route learning. Keep
+the existing on-link host route if its interface and metric still match.
+Check the other routes only when a preferred /128 hides the learned
+route. Preserve discovery, route changes and withdrawals.
+
+Merged from:
+  110-ndp-avoid-replacing-unchanged-host-routes.patch
+    ndp: avoid replacing unchanged learned host routes
+  111-ndp-probe-neighbours-without-temporary-host-routes.patch
+    ndp: probe neighbours without temporary host routes
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/src/ndp.c
++++ b/src/ndp.c
+@@ -362,27 +362,6 @@
+ 	}
+ }
+ 
+-/* Send an ICMP-ECHO. This is less for actually pinging but for the
+- * neighbor cache to be kept up-to-date. */
+-static void ping6(struct in6_addr *addr,
+-		struct interface *iface)
+-{
+-	struct sockaddr_in6 dest = { .sin6_family = AF_INET6, .sin6_addr = *addr , };
+-	struct icmp6_hdr echo = { .icmp6_type = ICMP6_ECHO_REQUEST };
+-	struct iovec iov = { .iov_base = &echo, .iov_len = sizeof(echo) };
+-	char ipbuf[INET6_ADDRSTRLEN];
+-
+-	inet_ntop(AF_INET6, addr, ipbuf, sizeof(ipbuf));
+-	debug("Pinging for %s on %s", ipbuf, iface->name);
+-
+-	netlink_setup_route(addr, 128, iface->ifindex, NULL, 128, true);
+-
+-	/* Use link-local address as source for RFC 4861 compliance and macOS compatibility */
+-	odhcpd_try_send_with_src(iface->ndp_ping_fd, &dest, &iov, 1, iface);
+-
+-	netlink_setup_route(addr, 128, iface->ifindex, NULL, 128, false);
+-}
+-
+ /* Send a Neighbor Advertisement. */
+ static void send_na(struct in6_addr *to_addr,
+ 		struct interface *iface, struct in6_addr *for_addr,
+@@ -479,7 +458,8 @@
+ 	if (ip6->ip6_hlim != 255 || req->nd_ns_hdr.icmp6_code != 0)
+ 		return;
+ 
+-	if (IN6_IS_ADDR_LINKLOCAL(&req->nd_ns_target) ||
++	if (IN6_IS_ADDR_UNSPECIFIED(&req->nd_ns_target) ||
++			IN6_IS_ADDR_LINKLOCAL(&req->nd_ns_target) ||
+ 			IN6_IS_ADDR_LOOPBACK(&req->nd_ns_target) ||
+ 			IN6_IS_ADDR_MULTICAST(&req->nd_ns_target))
+ 		return; /* Invalid target */
+@@ -497,7 +477,7 @@
+ 	avl_for_each_element(&interfaces, c, avl) {
+ 		if (iface != c && c->ndp == MODE_RELAY && !c->master &&
+ 				(ns_is_dad || !c->external))
+-			ping6(&req->nd_ns_target, c);
++			netlink_probe_neigh(&req->nd_ns_target, c->ifindex);
+ 	}
+ 
+ 	/* Catch unicast NS addressed to a proxied target. RFC 4861 permits
+@@ -518,6 +498,7 @@
+ /* Use rtnetlink to modify kernel routes */
+ static void setup_route(struct in6_addr *addr, struct interface *iface, bool add)
+ {
++	const uint32_t metric = 1024;
+ 	char ipbuf[INET6_ADDRSTRLEN];
+ 
+ 	inet_ntop(AF_INET6, addr, ipbuf, sizeof(ipbuf));
+@@ -526,8 +507,10 @@
+ 	      iface->learn_routes ? "proxy routing for " : "",
+ 	      ipbuf, iface->name);
+ 
+-	if (iface->learn_routes)
+-		netlink_setup_route(addr, 128, iface->ifindex, NULL, 1024, add);
++	/* NUD refreshes can report the same neighbour several times. */
++	if (iface->learn_routes &&
++	    (!add || !netlink_has_onlink_host_route(addr, iface->ifindex, metric)))
++		netlink_setup_route(addr, 128, iface->ifindex, NULL, metric, add);
+ }
+ 
+ static void setup_addr_for_relaying(struct in6_addr *addr, struct interface *iface, bool add)
+--- a/src/netlink.c
++++ b/src/netlink.c
+@@ -20,6 +20,7 @@
+ #include <linux/neighbour.h>
+ #include <linux/rtnetlink.h>
+ 
++#include <netlink/errno.h>
+ #include <netlink/msg.h>
+ #include <netlink/socket.h>
+ #include <netlink/attr.h>
+@@ -1013,6 +1014,188 @@
+ }
+ 
+ 
++struct host_route_query {
++	const struct in6_addr *addr;
++	int ifindex;
++	uint32_t metric;
++	bool shadowed;
++	bool found;
++};
++
++static int cb_host_route_valid(struct nl_msg *msg, void *arg)
++{
++	struct host_route_query *query = arg;
++	struct nlmsghdr *hdr = nlmsg_hdr(msg);
++	struct nlattr *attrs[RTA_MAX + 1];
++	struct rtmsg *rtm;
++
++	if (hdr->nlmsg_type != RTM_NEWROUTE || !nlmsg_valid_hdr(hdr, sizeof(*rtm)))
++		return NL_SKIP;
++
++	rtm = nlmsg_data(hdr);
++	if (query->found || rtm->rtm_family != AF_INET6 || rtm->rtm_dst_len != 128 ||
++	    rtm->rtm_src_len || rtm->rtm_type != RTN_UNICAST ||
++	    rtm->rtm_table != RT_TABLE_MAIN)
++		return NL_OK;
++
++	if (nlmsg_parse(hdr, sizeof(*rtm), attrs, RTA_MAX, NULL) < 0 ||
++	    !attrs[RTA_DST] || nla_memcmp(attrs[RTA_DST], query->addr, sizeof(*query->addr)) ||
++	    !attrs[RTA_PRIORITY])
++		return NL_OK;
++
++	if (nla_get_u32(attrs[RTA_PRIORITY]) < query->metric) {
++		query->shadowed = true;
++		return NL_OK;
++	}
++
++	query->found = rtm->rtm_protocol == RTPROT_STATIC &&
++		nla_get_u32(attrs[RTA_PRIORITY]) == query->metric &&
++		attrs[RTA_OIF] && nla_get_u32(attrs[RTA_OIF]) == (uint32_t)query->ifindex &&
++		!attrs[RTA_GATEWAY] && !attrs[RTA_VIA] && !attrs[RTA_MULTIPATH] &&
++		!attrs[RTA_NH_ID] && !attrs[RTA_ENCAP] && !attrs[RTA_EXPIRES];
++
++	return NL_OK;
++}
++
++static int cb_query_done(_o_unused struct nl_msg *msg, void *arg)
++{
++	bool *done = arg;
++
++	*done = true;
++	return NL_STOP;
++}
++
++/* Drain the shared request socket through the ACK or the end of a dump. */
++static int netlink_query(struct nl_msg *msg, nl_recvmsg_msg_cb_t valid, void *arg)
++{
++	struct nl_cb *cb = nl_cb_alloc(NL_CB_DEFAULT);
++	bool done = false;
++	int ret;
++
++	if (!cb)
++		return -NLE_NOMEM;
++
++	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, valid, arg);
++	nl_cb_set(cb, NL_CB_ACK, NL_CB_CUSTOM, cb_query_done, &done);
++	nl_cb_set(cb, NL_CB_FINISH, NL_CB_CUSTOM, cb_query_done, &done);
++	ret = nl_send_auto_complete(rtnl_socket, msg);
++	while (ret >= 0 && !done)
++		ret = nl_recvmsgs(rtnl_socket, cb);
++	nl_cb_put(cb);
++
++	return ret;
++}
++
++bool netlink_has_onlink_host_route(const struct in6_addr *addr, int ifindex,
++				  uint32_t metric)
++{
++	struct rtmsg rtm = {
++		.rtm_family = AF_INET6,
++		.rtm_dst_len = 128,
++		.rtm_flags = RTM_F_FIB_MATCH,
++	};
++	struct host_route_query query = {
++		.addr = addr,
++		.ifindex = ifindex,
++		.metric = metric,
++	};
++	struct nl_msg *msg = nlmsg_alloc_simple(RTM_GETROUTE, 0);
++	int ret = -1;
++
++	if (!msg)
++		return false;
++
++	if (nlmsg_append(msg, &rtm, sizeof(rtm), 0) >= 0 &&
++	    nla_put(msg, RTA_DST, sizeof(*addr), addr) >= 0)
++		ret = netlink_query(msg, cb_host_route_valid, &query);
++
++	nlmsg_free(msg);
++
++	/* FIB_MATCH returns only the selected route. A preferred /128 can
++	 * hide our route, but must not suppress learning or a real move.
++	 */
++	if (!ret && query.shadowed) {
++		struct rtmsg dump = { .rtm_family = AF_INET6 };
++
++		msg = nlmsg_alloc_simple(RTM_GETROUTE, NLM_F_DUMP);
++		if (!msg)
++			return false;
++		if (nlmsg_append(msg, &dump, sizeof(dump), 0) >= 0)
++			ret = netlink_query(msg, cb_host_route_valid, &query);
++		nlmsg_free(msg);
++	}
++
++	return ret == 0 && query.found;
++}
++
++static int cb_probe_neigh(struct nl_msg *msg, void *arg)
++{
++	struct nlmsghdr *hdr = nlmsg_hdr(msg);
++	struct nlattr *attrs[NDA_MAX + 1];
++	struct ndmsg *ndm;
++	bool *probe = arg;
++
++	if (hdr->nlmsg_type != RTM_NEWNEIGH || !nlmsg_valid_hdr(hdr, sizeof(*ndm)))
++		return NL_SKIP;
++
++	ndm = nlmsg_data(hdr);
++	if (ndm->ndm_family != AF_INET6 || ndm->ndm_flags ||
++	    nlmsg_parse(hdr, sizeof(*ndm), attrs, NDA_MAX, NULL) < 0 ||
++	    attrs[NDA_FLAGS_EXT])
++		return NL_OK;
++
++	/* NTF_USE can clear NUD_PERMANENT or externally managed flags. */
++	*probe = ndm->ndm_state == NUD_STALE || ndm->ndm_state == NUD_FAILED ||
++		 ndm->ndm_state == NUD_NONE;
++	return NL_OK;
++}
++
++/* Ask the neighbour subsystem to resolve the target on this link. Installing
++ * even a short-lived /128 changes IPv6 route cookies for active flows.
++ */
++void netlink_probe_neigh(const struct in6_addr *addr, int ifindex)
++{
++	struct ndmsg ndm = {
++		.ndm_family = AF_INET6,
++		.ndm_ifindex = ifindex,
++	};
++	struct nl_msg *msg = nlmsg_alloc_simple(RTM_GETNEIGH, 0);
++	bool probe = false;
++	int ret, flags = 0;
++
++	if (!msg)
++		return;
++
++	if (nlmsg_append(msg, &ndm, sizeof(ndm), 0) < 0 ||
++	    nla_put(msg, NDA_DST, sizeof(*addr), addr) < 0)
++		goto out;
++
++	ret = netlink_query(msg, cb_probe_neigh, &probe);
++	if (ret == -NLE_OBJ_NOTFOUND)
++		flags = NLM_F_CREATE | NLM_F_EXCL;
++	else if (ret < 0 || !probe)
++		goto out;
++
++	nlmsg_free(msg);
++	msg = nlmsg_alloc_simple(RTM_NEWNEIGH, flags);
++	if (!msg)
++		return;
++
++	ndm.ndm_flags = NTF_USE;
++	if (nlmsg_append(msg, &ndm, sizeof(ndm), 0) < 0 ||
++	    nla_put(msg, NDA_DST, sizeof(*addr), addr) < 0)
++		goto out;
++
++	ret = nl_send_auto_complete(rtnl_socket, msg);
++	if (ret >= 0)
++		ret = nl_wait_for_ack(rtnl_socket);
++	if (ret < 0 && ret != -NLE_EXIST && ret != -NLE_OBJ_NOTFOUND)
++		debug("Unable to probe IPv6 neighbour on ifindex %d: %s", ifindex, nl_geterror(ret));
++out:
++	nlmsg_free(msg);
++}
++
++
+ int netlink_setup_route(const struct in6_addr *addr, const int prefixlen,
+ 		const int ifindex, const struct in6_addr *gw,
+ 		const uint32_t metric, const bool add)
+--- a/src/odhcpd.h
++++ b/src/odhcpd.h
+@@ -739,6 +739,9 @@
+ ssize_t netlink_get_interface_linklocal(int ifindex, struct odhcpd_ipaddr **oaddrs);
+ bool netlink_has_linklocal(int ifindex);
+ int netlink_get_interface_proxy_neigh(int ifindex, const struct in6_addr *addr);
++void netlink_probe_neigh(const struct in6_addr *addr, int ifindex);
++bool netlink_has_onlink_host_route(const struct in6_addr *addr, int ifindex,
++				  uint32_t metric);
+ int netlink_setup_route(const struct in6_addr *addr, const int prefixlen,
+ 			const int ifindex, const struct in6_addr *gw,
+ 			const uint32_t metric, const bool add);
