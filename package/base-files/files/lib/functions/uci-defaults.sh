@@ -851,6 +851,7 @@ ucidef_add_wlan() {
 	fi
 
 	json_add_fields "$@"
+	[ "${ucidef_wlan_path_only:-0}" = 1 ] && json_add_int path_only 1
 	json_select ..
 	json_select ..
 
