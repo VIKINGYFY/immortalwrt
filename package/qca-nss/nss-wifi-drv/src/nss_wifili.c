@@ -34,6 +34,7 @@
 #include <net/mld.h>
 
 #include "nss_drv.h"
+#include <linux/soc/qcom/ipq-wifi.h>
 #include <linux/soc/qcom/nss_wifi.h>
 
 /* Small on purpose. Nothing drains these, and the receive ring the firmware
@@ -230,6 +231,27 @@ void nss_wifili_bind(struct nss_core *core)
 	nss_wifili_core = core;
 }
 
+/* Match the BAR supplied by ath11k without changing the ring ABI. */
+static int nss_wifili_instance(const struct nss_wifi_soc *desc)
+{
+	struct pci_dev *pdev = NULL;
+	int slot;
+
+	if (!desc->external)
+		return 0;
+
+	while ((pdev = pci_get_device(0x17cb, 0x1104, pdev))) {
+		if (pci_resource_start(pdev, 0) != desc->dev_base)
+			continue;
+
+		slot = ipq_wifi_pci_index(pdev->dev.of_node, "pci17cb,1104");
+		pci_dev_put(pdev);
+		return slot < 0 ? slot : slot + 1;
+	}
+
+	return -ENODEV;
+}
+
 /* Keep what the WLAN driver says; starting the firmware is a separate act,
  * because a running core takes the hardware with it. Returns the instance.
  */
@@ -248,10 +270,12 @@ int nss_wifi_soc_register_v2(const struct nss_wifi_soc *desc)
 	    desc->num_pdevs > NSS_WIFILI_MAX_PDEV_NUM_MSG)
 		return -EINVAL;
 
-	for (i = desc->external; i < ARRAY_SIZE(nss_wifili_socs); i++)
-		if (!nss_wifili_socs[i].used)
-			break;
-	if (i == ARRAY_SIZE(nss_wifili_socs) || (!desc->external && i))
+	i = nss_wifili_instance(desc);
+	if (i < 0)
+		return i;
+	if (i >= ARRAY_SIZE(nss_wifili_socs))
+		return -ENOSPC;
+	if (nss_wifili_socs[i].used)
 		return -EBUSY;
 
 	soc = &nss_wifili_socs[i];
