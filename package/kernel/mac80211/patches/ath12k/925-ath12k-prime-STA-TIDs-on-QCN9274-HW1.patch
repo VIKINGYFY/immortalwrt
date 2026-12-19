@@ -1,15 +1,15 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Wed, 16 Dec 2026 10:05:56 +0800
+Date: Sat, 19 Dec 2026 09:33:44 +0800
 Subject: [PATCH] wifi: ath12k: prime QCN9274 HW1 STA queues before multicast
 
-QCN9274 HW1 running WLAN.WBE.1.0-02903 can lose the first group
+QCN9274 HW1 can lose the first group
 packet on each STA TID when it precedes unicast data. The AP never
 receives that packet and the device never returns its TX descriptor.
 IPv6 multicast during address setup triggers this on every reconnect.
 
 After the AP peer is authorized, send one unicast QoS Null per user
 priority through the native Wi-Fi datapath. Limit this workaround to
-single-link WMM stations on the affected hardware and firmware. Keep
+single-link WMM stations on the affected hardware. Keep
 normal completion accounting and do not fail association if a probe
 cannot be queued.
 
@@ -17,13 +17,11 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/wireless/ath/ath12k/wifi7/hw.c
 +++ b/drivers/net/wireless/ath/ath12k/wifi7/hw.c
-@@ -1168,6 +1168,87 @@
+@@ -1168,6 +1168,84 @@
  	}
  }
  
-+#define ATH12K_QCN9274_HW10_FW_02903 0x10098b57
-+
-+/* QCN9274 HW1 firmware 02903 can consume the first multicast MSDU
++/* QCN9274 HW1 can consume the first multicast MSDU
 + * on a new STA TID without returning its descriptor. A unicast QoS
 + * Null to the AP initializes the TID before group traffic can use it.
 + */
@@ -87,7 +85,6 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +
 +	ar = arvif->ar;
 +	if (ar->ab->hw_rev != ATH12K_HW_QCN9274_HW10 ||
-+	    ar->ab->qmi.target.fw_version != ATH12K_QCN9274_HW10_FW_02903 ||
 +	    ahvif->dp_vif.tx_encap_type != ATH12K_HW_TXRX_NATIVE_WIFI)
 +		return 0;
 +
@@ -105,7 +102,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static const struct ieee80211_ops ath12k_ops_wifi7 = {
  	.tx				= ath12k_wifi7_mac_op_tx,
  	.wake_tx_queue			= ieee80211_handle_wake_tx_queue,
-@@ -1186,7 +1267,7 @@
+@@ -1186,7 +1264,7 @@
  	.cancel_hw_scan                 = ath12k_mac_op_cancel_hw_scan,
  	.set_key                        = ath12k_mac_op_set_key,
  	.set_rekey_data	                = ath12k_mac_op_set_rekey_data,

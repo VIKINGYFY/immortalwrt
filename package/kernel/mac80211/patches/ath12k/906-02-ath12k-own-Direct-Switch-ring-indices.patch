@@ -1,16 +1,12 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Wed, 11 Nov 2026 16:11:45 +0800
-Subject: [PATCH] wifi: ath12k: own Direct Switch rings with the HW1 02903 ABI
+Date: Sat, 19 Dec 2026 09:33:44 +0800
+Subject: [PATCH] wifi: ath12k: select Direct Switch ring handling by hardware
 
 Create the native Direct Switch ring client and retain its producer
 and consumer index ownership across firmware and host operations.
 
-Use the QCN9274 HW1 Direct Switch compatibility path only with the
-WBE.1.0-02903 firmware ABI. Remove the obsolete WBE.1.0.r4-00159
-match; other HW1 firmware builds retain the CPU datapath.
-
-Keep the final implementation of this responsibility directly; subsequent
-repairs listed below are integrated without intermediate replacements.
+Select QCN9274 HW1 source repair and descriptor handling by hardware
+revision. Keep the registration check before enabling the RX path.
 
 Merged from:
   906-02-ath12k-own-Direct-Switch-ring-indices.patch - wifi: ath12k: own Direct Switch rings with the HW1 02903 ABI
@@ -48,7 +44,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #include "hw.h"
  #include "hal_desc.h"
  #include "../hal.h"
-@@ -142,11 +143,28 @@ void ath12k_wifi7_hal_ds_disable(struct
+@@ -142,11 +143,28 @@
  }
  
  /* Only called for empty rings before enabling peer/VP routing. */
@@ -78,7 +74,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	if (srng->ring_dir == HAL_SRNG_DIR_SRC)
  		offset = HAL_TCL1_RING_MISC_OFFSET(&ab->hal);
-@@ -175,6 +193,9 @@ void ath12k_wifi7_hal_ds_set_indices(str
+@@ -175,6 +193,9 @@
  	reg = srng->hwreg_base[HAL_SRNG_REG_GRP_R0] + offset;
  	ath12k_hif_write32(ab, reg, misc);
  	spin_unlock_irqrestore(&srng->lock, flags);
@@ -133,9 +129,9 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +
 +bool ath12k_wifi7_ds_hw1_compat(struct ath12k_base *ab)
 +{
-+	return ab->hw_rev == ATH12K_HW_QCN9274_HW10 &&
-+	       ab->qmi.target.fw_version == 0x10098b57 &&
-+	       strstr(ab->qmi.target.fw_build_id, "WBE.1.0-02903");
++	/* HW1 uses full RX descriptors and needs source repair.
++	 */
++	return ab->hw_rev == ATH12K_HW_QCN9274_HW10;
 +}
 +
 +/* Only select compatible RX settings after successful DS registration.
@@ -669,7 +665,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +
 --- a/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.h
 +++ b/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.h
-@@ -13,7 +13,7 @@ struct ath12k_sta;
+@@ -13,7 +13,7 @@
  #ifdef CPTCFG_ATH12K_PPE_DS_SUPPORT
  bool ath12k_wifi7_ds_hw1_compat(struct ath12k_base *ab);
  bool ath12k_wifi7_ds_hw1_registered(struct ath12k_base *ab);
