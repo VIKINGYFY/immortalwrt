@@ -1,0 +1,51 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Sat, 19 Dec 2026 09:25:01 +0800
+Subject: [PATCH] wifi: ath12k: destroy each hardware group's SoCs once
+
+Removing one member already tears down the SoCs of the whole group.
+Each subsequent bus remove calls core_deinit again with the remaining
+members still in the group. On IPQ5332 paired with QCN9274 this requests
+a second UserPD stop after the first one has been acknowledged.
+
+Mark a successfully created group and consume the flag on the first
+teardown. Serialize destroy calls against each other before either caller
+can unassign a device. Avoid holding the per-group mutex while draining
+QMI work. Partial creation already unwinds the initialized SoCs locally.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -269,6 +269,7 @@
+ 	ATH12K_GROUP_FLAG_UNREGISTER,
+ 	ATH12K_GROUP_FLAG_DS_QUARANTINED,
+ 	ATH12K_GROUP_FLAG_SHUTDOWN,
++	ATH12K_GROUP_FLAG_SOC_CREATED,
+ };
+ 
+ enum ath12k_dev_flags {
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -2296,6 +2296,14 @@
+ 	if (WARN_ON(!ag))
+ 		return;
+ 
++	/* Bus removal calls deinit once per member. Serialize the entire
++	 * group teardown so a second remove cannot unassign a live member.
++	 * QMI work may take ag->mutex while we drain it.
++	 */
++	guard(mutex)(&ath12k_hw_group_mutex);
++	if (!test_and_clear_bit(ATH12K_GROUP_FLAG_SOC_CREATED, &ag->flags))
++		return;
++
+ 	for (i = 0; i < ag->num_devices; i++) {
+ 		ab = ag->ab[i];
+ 		if (!ab)
+@@ -2361,6 +2369,7 @@
+ 		mutex_unlock(&ab->core_lock);
+ 	}
+ 
++	set_bit(ATH12K_GROUP_FLAG_SOC_CREATED, &ag->flags);
+ 	return 0;
+ 
+ destroy:
