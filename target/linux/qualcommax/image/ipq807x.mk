@@ -88,7 +88,8 @@ define Device/arista_c-230
 	SOC := ipq8071
 	DEVICE_PACKAGES := ipq-wifi-arista_c-230 kmod-ath10k-ct ath10k-firmware-qca988x-ct \
 		kmod-spi-gpio kmod-gpio-nxp-74hc164 kmod-tpm-tis-spi airscan luci-app-airscan \
-		arista-power arista-bluetooth tpm2-tools arista-net ubi-utils \
+		arista-power arista-bluetooth tpm2-tools arista-net ubi-utils kmod-usb-storage \
+		kmod-fs-vfat kmod-nls-cp437 kmod-nls-iso8859-1 \
 		squashfs-tools-unsquashfs dfs-look arista-led arista-platform
 endef
 TARGET_DEVICES += arista_c-230
