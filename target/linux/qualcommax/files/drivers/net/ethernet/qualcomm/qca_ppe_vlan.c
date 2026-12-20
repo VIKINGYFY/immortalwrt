@@ -231,8 +231,9 @@ int qca_ppe_vlan_setup(struct dsa_switch *ds)
 		regmap_write(priv->regmap, PPE_EG_VSI_TAG(i),
 			     PPE_EG_VSI_TAG_UNMODIFIED);
 
+	/* Traps and exceptions must reach the CPU with their original DSA tag. */
 	regmap_update_bits(priv->regmap, PPE_EG_BRIDGE_CONFIG,
-			   PPE_EG_L2_EDIT_EN, PPE_EG_L2_EDIT_EN);
+			   PPE_EG_L2_EDIT_EN, 0);
 
 	return 0;
 }
