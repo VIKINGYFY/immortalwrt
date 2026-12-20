@@ -1511,6 +1511,8 @@ struct ppe_res {
 #define PPE_PPPOE_SESSIONS		16
 
 struct ppe_uplink {
+	u16 svid;
+	int service;
 	u16 ref;
 	u16 vid;
 	u8 port;
@@ -1778,6 +1780,8 @@ struct qca_ppe_priv {
 	 */
 	int ul_port;
 	u16 ul_vid;
+	u16 ul_svid;
+	int ul_sw;
 	u16 ul_sid;
 	/* The PPPoE peer's address and the uplink's own, as u64, for upload
 	 * frames the shaper device builds itself; read locklessly.
@@ -1792,6 +1796,7 @@ struct qca_ppe_priv {
 	u16 dsa_core_egress_refs[QCA_PPE_MAX_PORTS];
 	/* A nested S-tag DSA conduit also needs its tag on CPU slow-path TX. */
 	u32 dsa_core_egress_base;
+	u32 qca_core_ports;
 	u32 flow_reject[PPE_REJECT_MAX];
 	struct ppe_flow_reject_info flow_reject_info[PPE_REJECT_MAX];
 	u64 flow_failure_sequence;
@@ -2076,7 +2081,7 @@ int ppe_fdb_replay_vlan(struct qca_ppe_priv *priv, struct dsa_port *cpu_dp,
 			const struct qca_ppe_vlan_entry *vlan);
 
 int qca_ppe_vlan_setup(struct dsa_switch *ds);
-int ppe_dsa_core_port_set_base(struct qca_ppe_priv *priv, int port, bool core);
+int ppe_dsa_core_port_set_base(struct qca_ppe_priv *priv, int port, bool core, bool qca);
 int qca_ppe_port_vlan_filtering(struct dsa_switch *ds, int port,
 				bool vlan_filtering,
 				struct netlink_ext_ack *extack);

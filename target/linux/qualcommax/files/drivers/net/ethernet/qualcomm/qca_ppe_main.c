@@ -1145,15 +1145,16 @@ static int qca_ppe_port_enable(struct dsa_switch *ds, int port,
 	struct qca_ppe_priv *priv = ds_to_priv(ds);
 	struct dsa_port *dp = dsa_to_port(ds, port);
 	struct net_device *user = dp->user;
-	bool core = user && netdev_uses_dsa(user) &&
-		    user->dsa_ptr->tag_ops &&
-		    user->dsa_ptr->tag_ops->proto == DSA_TAG_PROTO_RTL9303_8021AD;
+	const struct dsa_device_ops *ops = user && netdev_uses_dsa(user) ?
+					   user->dsa_ptr->tag_ops : NULL;
+	bool qca = ops && ops->proto == DSA_TAG_PROTO_QCA_8021AD;
+	bool core = qca || (ops && ops->proto == DSA_TAG_PROTO_RTL9303_8021AD);
 	int ret;
 
 	/* DSA installs dsa_ptr before opening a nested switch's conduit.
 	 * Re-evaluate on open, but keep the role across stop and flow expiry.
 	 */
-	ret = ppe_dsa_core_port_set_base(priv, port, core);
+	ret = ppe_dsa_core_port_set_base(priv, port, core, qca);
 	if (ret)
 		return ret;
 
