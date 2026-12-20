@@ -1,0 +1,10 @@
+#!/bin/sh
+
+# Run before block-mount's 10-fstab. Never change an existing mount policy.
+[ -e /etc/config/fstab ] && exit 0
+
+tmp="$(mktemp /etc/config/.fstab.XXXXXX)" || exit 1
+trap 'rm -f "$tmp"' EXIT
+block detect > "$tmp" && [ -s "$tmp" ] || exit 1
+sed -i "/^[[:space:]]*option[[:space:]]*anon_mount[[:space:]]/s/'0'/'1'/" "$tmp" &&
+	mv "$tmp" /etc/config/fstab

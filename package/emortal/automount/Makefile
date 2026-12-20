@@ -1,15 +1,13 @@
-#
+# SPDX-License-Identifier: GPL-2.0-only
 # Copyright (C) 2010-2011 OpenWrt.org
-#
-# This is free software, licensed under the GNU General Public License v2.
-# See /LICENSE for more information.
-#
 
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=automount
 PKG_FLAGS:=nonshared
-PKG_RELEASE:=10
+PKG_VERSION:=20261220
+PKG_RELEASE:=1
+PKG_LICENSE:=GPL-2.0-only
 
 PKG_CONFIG_DEPENDS:= \
 	CONFIG_TARGET_ramips \
@@ -18,7 +16,7 @@ PKG_CONFIG_DEPENDS:= \
 include $(INCLUDE_DIR)/package.mk
 
 define Package/automount
-  TITLE:=Mount autoconfig hotplug script.
+  TITLE:=Automatic mounting with block-mount
   MAINTAINER:=Lean
   DEPENDS:= \
     +block-mount \
@@ -48,10 +46,7 @@ endef
 
 define Package/automount/install
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
-	$(INSTALL_BIN) ./files/11-anonmount $(1)/etc/uci-defaults/
-
-	$(INSTALL_DIR) $(1)/etc/hotplug.d/block
-	$(INSTALL_BIN) ./files/15-automount $(1)/etc/hotplug.d/block/
+	$(INSTALL_CONF) ./files/09-anonmount $(1)/etc/uci-defaults/
 endef
 
 define Package/ntfs3-mount/install
