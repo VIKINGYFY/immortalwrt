@@ -1,0 +1,94 @@
+From: Christopher Griffin <christophergriffin05@gmail.com>
+Date: Mon, 21 Dec 2026 00:11:16 +0800
+Subject: [PATCH] wifi: ath12k: stop QCN9274 APs before multi-vif channel switches
+
+Stop the active non-MLD AP interfaces before switching a QCN9274
+radio with multiple interfaces. Restore beamforming on start. Keep
+the existing path for single interfaces, other radios and MLD links.
+
+Merged from:
+  0182-mac80211-ath12k-stop-every-AP-vdev-before-a-channel-.patch - c73e2330ef949bf3824ea20a6bf98612e4b10fd5
+
+Signed-off-by: Christopher Griffin <christophergriffin05@gmail.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -12020,9 +12020,50 @@
+ 	int ret;
+ 	int i;
+ 	bool monitor_vif = false;
++	unsigned long stopped = 0;
+ 
+ 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
+ 
++	if ((ab->hw_rev == ATH12K_HW_QCN9274_HW10 ||
++	     ab->hw_rev == ATH12K_HW_QCN9274_HW20) &&
++	    n_vifs > 1 && n_vifs <= BITS_PER_LONG) {
++		/* Take every AP vdev that is up down and stop it before any of them
++		 * starts on the new channel, as a fresh start of the radio does.
++		 * When several AP vdevs of one radio are restarted in place, QCN9274
++		 * firmware sends no beacon on any of them after the switch. MLD
++		 * links keep the restart, as this was not tested with MLO.
++		 */
++		for (i = 0; i < n_vifs; i++) {
++			vif = vifs[i].vif;
++			ahvif = ath12k_vif_to_ahvif(vif);
++			if (ahvif->vdev_type != WMI_VDEV_TYPE_AP ||
++			    ieee80211_vif_is_mld(vif))
++				continue;
++
++			link_id = vifs[i].link_conf->link_id;
++			arvif = wiphy_dereference(ath12k_ar_to_hw(ar)->wiphy,
++						  ahvif->link[link_id]);
++			if (!arvif || !arvif->is_started || !arvif->is_up)
++				continue;
++
++			ret = ath12k_wmi_vdev_down(ar, arvif->vdev_id);
++			if (ret) {
++				ath12k_warn(ab, "failed to down vdev %d: %d\n",
++					    arvif->vdev_id, ret);
++				continue;
++			}
++
++			ret = ath12k_mac_vdev_stop(arvif);
++			if (ret) {
++				ath12k_warn(ab, "failed to stop vdev %d: %d\n",
++					    arvif->vdev_id, ret);
++				continue;
++			}
++
++			stopped |= BIT(i);
++		}
++	}
++
+ 	for (i = 0; i < n_vifs; i++) {
+ 		vif = vifs[i].vif;
+ 		ahvif = ath12k_vif_to_ahvif(vif);
+@@ -12055,7 +12096,25 @@
+ 		/* Firmware expect vdev_restart only if vdev is up.
+ 		 * If vdev is down then it expect vdev_stop->vdev_start.
+ 		 */
+-		if (arvif->is_up) {
++		if (i < BITS_PER_LONG && (stopped & BIT(i))) {
++			ret = ath12k_mac_vdev_start(arvif, vifs[i].new_ctx);
++			if (ret) {
++				ath12k_warn(ab, "failed to start vdev %d: %d\n",
++					    arvif->vdev_id, ret);
++				continue;
++			}
++
++			/* as enabling the beacon does after the first start */
++			ret = ath12k_mac_set_he_txbf_conf(arvif);
++			if (ret)
++				ath12k_warn(ab, "failed to set HE TXBF config for vdev %d: %d\n",
++					    arvif->vdev_id, ret);
++
++			ret = ath12k_mac_set_eht_txbf_conf(arvif);
++			if (ret)
++				ath12k_warn(ab, "failed to set EHT TXBF config for vdev %d: %d\n",
++					    arvif->vdev_id, ret);
++		} else if (arvif->is_up) {
+ 			ret = ath12k_mac_vdev_restart(arvif, vifs[i].new_ctx);
+ 			if (ret) {
+ 				ath12k_warn(ab, "failed to restart vdev %d: %d\n",
