@@ -3,7 +3,8 @@
 //
 // Runs only on the board's dedicated scan radio (Arista C-360: the QCN9072
 // multifunction card, PCI 0001:01:00.0, ath11k; Arista C-260: the QCA988x,
-// PCI 0000:01:00.0, ath10k). Serving radios are never touched: no
+// PCI 0000:01:00.0, ath10k; C-460: PCI 0000:01:00.0, ath11k).
+// Serving radios are never touched: no
 // interface, scan, retune or spectral command is ever issued on another phy.
 // The radio is taken out of netifd's control (wifi-device disabled) so that a
 // "wifi reload" cannot tear down the interfaces airscan creates on it, and
@@ -34,7 +35,12 @@ import * as struct from 'struct';
 import * as socket from 'socket';
 import * as nl80211 from 'nl80211';
 
-const BOARDS = { "arista,c-230": "0000:01:00.0", "arista,c-260": "0000:01:00.0", "arista,c-360": "0001:01:00.0" };
+const BOARDS = {
+	"arista,c-230": "0000:01:00.0",
+	"arista,c-260": "0000:01:00.0",
+	"arista,c-360": "0001:01:00.0",
+	"arista,c-460": "0000:01:00.0"
+};
 const OUT = "/tmp/airscan";
 const MON = "as-mon0", STA = "as-sta0";
 const PIDFILE = "/var/run/airscan.pid";
@@ -105,6 +111,10 @@ function add_event(ev) {
 	write_json("events", { time: time(), list: events });
 }
 
+function board_name() {
+	return trim(fs.readfile("/tmp/sysinfo/board_name") || "");
+}
+
 function load_config() {
 	let c = uci.cursor();
 	let s = c.get_all("airscan", "main") || {};
@@ -122,7 +132,8 @@ function load_config() {
 		probe_refresh: +(s.probe_refresh || 300),
 		trusted_ssid: list(s.trusted_ssid),
 		trusted_bssid: map(list(s.trusted_bssid), (b) => lc(b)),
-		ble_enabled: s.ble_enabled != "0",
+		// C-460 shares the EFR32MG24 with Thread and Zigbee.
+		ble_enabled: s.ble_enabled != "0" && board_name() != "arista,c-460",
 		ble_interval: +(s.ble_interval || 120),
 		ble_duration: +(s.ble_duration || 10),
 		ble_expire: +(s.ble_expire || 900),
@@ -130,10 +141,6 @@ function load_config() {
 }
 
 // ---------------------------------------------------------------- radio
-
-function board_name() {
-	return trim(fs.readfile("/tmp/sysinfo/board_name") || "");
-}
 
 function find_phy(pci) {
 	for (let p in fs.lsdir("/sys/class/ieee80211") || []) {

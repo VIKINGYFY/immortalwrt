@@ -1,8 +1,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=airscan
-PKG_VERSION:=0.2
-PKG_RELEASE:=19
+PKG_VERSION:=20261221
+PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -11,7 +11,7 @@ define Package/airscan
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Spectrum, BSS and client survey on a dedicated scan radio
-  DEPENDS:=+arista-platform +ucode +ucode-mod-fs +ucode-mod-uloop +ucode-mod-ubus +ucode-mod-uci \
+  DEPENDS:=+@PACKAGE_ATH_DEBUG +@PACKAGE_ATH_SPECTRAL +arista-platform +ucode +ucode-mod-fs +ucode-mod-uloop +ucode-mod-ubus +ucode-mod-uci \
 	+ucode-mod-struct +ucode-mod-socket +ucode-mod-nl80211 +iw
 endef
 
@@ -21,7 +21,8 @@ define Package/airscan/description
  Bluetooth LE survey on the board's BLE controller (hci0), and
  publishes the results on ubus (object "airscan") and in /tmp/airscan.
  Arista C-360: the QCN9074 multifunction radio (PCI 0001:01:00.0).
- Arista C-260: the QCA988x third radio (PCI 0000:01:00.0).
+ Arista C-230 and C-260: the QCA988x third radio (PCI 0000:01:00.0).
+ Arista C-460: the QCN9074 scan radio (PCI 0000:01:00.0).
 endef
 
 define Package/airscan/conffiles

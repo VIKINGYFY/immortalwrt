@@ -20,7 +20,7 @@ define Device/arista_c-460
 	DEVICE_MODEL := C-460
 	DEVICE_DTS := ipq9574-arista-c-460
 	SOC := ipq9574
-	DEVICE_PACKAGES := arista-gnss arista-platform ipq-wifi-arista_c-460 \
+	DEVICE_PACKAGES := airscan luci-app-airscan arista-gnss arista-platform ipq-wifi-arista_c-460 \
 		kmod-ath11k-pci kmod-gpio-pca953x kmod-phy-realtek kmod-rtc-pcf85363 \
 		kmod-tpm-tis-spi kmod-usb-storage rtl826x-firmware bluetooth-uart \
 		ath11k-firmware-qcn9074-ddwrt arista-led
