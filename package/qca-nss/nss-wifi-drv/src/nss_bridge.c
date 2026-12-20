@@ -17,6 +17,7 @@
 
 #include <linux/cleanup.h>
 #include <linux/etherdevice.h>
+#include <linux/dsa/8021q.h>
 #include <linux/hashtable.h>
 #include <linux/if_bridge.h>
 #include <linux/if_vlan.h>
@@ -25,6 +26,8 @@
 #include <linux/netfilter_bridge.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
+#include <linux/xarray.h>
+#include <net/dsa.h>
 #include <net/netfilter/nf_conntrack.h>
 #include <net/netfilter/nf_conntrack_helper.h>
 #include <net/switchdev.h>
@@ -66,9 +69,11 @@ struct nss_br_conn {
 	struct hlist_node hnode;
 	struct rcu_head rcu;
 	struct list_head todo;
+	struct list_head gone_node;
 	struct nf_conn *ct;
 	struct nss_flow_br_dir dir[IP_CT_DIR_MAX];
 	int ifindex[IP_CT_DIR_MAX];
+	int peer_ifindex;
 	int br_ifindex;
 	u8 smac[IP_CT_DIR_MAX][ETH_ALEN];
 	u8 seen;
@@ -90,6 +95,21 @@ static DECLARE_DELAYED_WORK(nss_br_work, nss_br_gc);
 
 /* Serialize external kicks with the last cancellation during core stop. */
 static bool nss_br_live;
+/* A packet resolving a port across a withdrawal must retry from scratch. */
+static u32 nss_br_epoch;
+/* Serialises the passes that tend and free entries: the gc, the withdrawal
+ * of one port's rules and the stop.
+ */
+static DEFINE_MUTEX(nss_br_tend_lock);
+/* DSA user ports from SWITCHDEV_BRPORT_UNOFFLOADED to their next OFFLOADED
+ * or unlink, by ifindex: their bridge number may be on its way to another
+ * bridge, so nothing is learned on them.
+ */
+static DEFINE_XARRAY(nss_br_draining);
+/* A port that could not be put in nss_br_draining, by ifindex, 0 for none:
+ * until it settles every tag_8021q port drains. Written under rtnl.
+ */
+static int nss_br_drain_all;
 
 static void nss_br_kick(void)
 {
@@ -131,31 +151,94 @@ static struct nss_br_conn *nss_br_find(const struct nf_conn *ct)
 	return NULL;
 }
 
-/* The device a bridge port stands on, and the tag a VLAN port adds to it.
- * NULL for a tag on a tag: the rule carries one per side.
+static u16 nss_br_dsa_tpid(enum dsa_tag_protocol proto)
+{
+	switch (proto) {
+	case DSA_TAG_PROTO_VSC73XX_8021Q:
+	case DSA_TAG_PROTO_QCA_8021Q:
+		return ETH_P_8021Q;
+	case DSA_TAG_PROTO_QCA_8021AD:
+		return ETH_P_8021AD;
+	default:
+		return 0;
+	}
+}
+
+/* The device a bridge port stands on, and the tag a VLAN or tag_8021q
+ * switch port adds to it. NULL for stacked tags: the rule carries one
+ * per side. ERR_PTR(-EAGAIN) for a tag_8021q switch port that its bridge
+ * holds but DSA does not offload, or that is draining, on its way into or
+ * out of the bridge: its bridge VID is not known until it settles. Sets *sw
+ * to the external tag_8021q switch when unwrapped.
  */
 static struct net_device *nss_br_real(struct net_device *dev, u16 *vid,
-				      u16 *vtpid)
+				      u16 *vtpid, struct dsa_switch **sw)
 {
 	*vid = 0;
 	*vtpid = 0;
-	if (!is_vlan_dev(dev))
-		return dev;
+	*sw = NULL;
 
-	*vid = vlan_dev_vlan_id(dev);
-	*vtpid = ntohs(vlan_dev_vlan_proto(dev));
-	dev = vlan_dev_real_dev(dev);
+	if (is_vlan_dev(dev)) {
+		*vid = vlan_dev_vlan_id(dev);
+		*vtpid = ntohs(vlan_dev_vlan_proto(dev));
+		dev = vlan_dev_real_dev(dev);
+		if (is_vlan_dev(dev))
+			return NULL;
+	}
 
-	return is_vlan_dev(dev) ? NULL : dev;
+	if (dsa_user_dev_check(dev)) {
+		struct dsa_port *dp = dsa_port_from_netdev(dev);
+		const struct dsa_bridge *br;
+		struct net_device *conduit;
+		u16 tpid;
+
+		if (IS_ERR(dp))
+			return NULL;
+		if (!dp->ds->tag_8021q_ctx && !dp->ds->ops->port_get_symmetric_vlan)
+			return dev;
+		if (strcmp(nss_br_core->fw->name, "12.5"))
+			return NULL;
+		if (*vtpid || !dp->cpu_dp || !dp->cpu_dp->tag_ops)
+			return NULL;
+		br = READ_ONCE(dp->bridge);
+		if (!br || br->dev != netdev_master_upper_dev_get_rcu(dev) ||
+		    xa_load(&nss_br_draining, dev->ifindex) ||
+		    READ_ONCE(nss_br_drain_all))
+			return ERR_PTR(-EAGAIN);
+		if (br_vlan_enabled(br->dev) || dsa_port_is_vlan_filtering(dp))
+			return NULL;
+		conduit = dsa_port_to_conduit(dp);
+		if (!conduit)
+			return NULL;
+		if (dp->ds->ops->port_get_symmetric_vlan) {
+			__be16 proto;
+
+			if (dp->ds->ops->port_get_symmetric_vlan(dp->ds, dp->index,
+								 &proto, vid) ||
+			    !eth_type_vlan(proto) || !*vid || *vid >= VLAN_VID_MASK)
+				return NULL;
+			*vtpid = ntohs(proto);
+		} else {
+			tpid = nss_br_dsa_tpid(dp->cpu_dp->tag_ops->proto);
+			if (!tpid || !br->tx_fwd_offload || !br->num ||
+			    br->num > DSA_TAG_8021Q_MAX_NUM_BRIDGES)
+				return NULL;
+			*vid = dsa_tag_8021q_bridge_vid(br->num);
+			*vtpid = tpid;
+		}
+		*sw = dp->ds;
+		return conduit;
+	}
+
+	return dev;
 }
 
 /* Why this frame's connection cannot be offloaded, or NSS_BR_WHY_MAX. */
 static int nss_br_check(struct sk_buff *skb, const struct nf_conn *ct,
 			const struct nf_hook_state *state,
+			struct net_device *rin, struct net_device *rout,
 			struct nss_flow_br_dir *in)
 {
-	struct net_device *rin, *rout;
-	u16 vid, vtpid;
 	u32 mtu;
 
 	if (ct->status & IPS_NAT_MASK || nfct_help(ct))
@@ -163,17 +246,13 @@ static int nss_br_check(struct sk_buff *skb, const struct nf_conn *ct,
 	/* The bridge has applied the egress port's tagging by now, and the
 	 * rule carries no bridge tag.
 	 */
-	if (skb_vlan_tag_present(skb))
+	if (skb_vlan_tag_present(skb) || eth_type_vlan(skb->protocol))
 		return NSS_BR_VLAN;
 	/* A VLAN port is its device with the tag the rule then carries. */
-	rin = nss_br_real(state->in, &in->vid, &in->vtpid);
-	rout = nss_br_real(state->out, &vid, &vtpid);
-	if (!rin || !rout)
-		return NSS_BR_VLAN;
 	in->ifnum = nss_flow_ifnum(nss_br_core, rin->ifindex, &in->mtu);
-	if (in->ifnum < 0 || nss_flow_ifnum(nss_br_core, rout->ifindex, &mtu) < 0)
+	if (in->ifnum < 0 || rin == rout ||
+	    nss_flow_ifnum(nss_br_core, rout->ifindex, &mtu) < 0)
 		return NSS_BR_PORT;
-
 	/* A VLAN port can have a smaller MTU than its firmware interface. */
 	in->mtu = min(in->mtu, READ_ONCE(state->in->mtu));
 
@@ -183,7 +262,9 @@ static int nss_br_check(struct sk_buff *skb, const struct nf_conn *ct,
 static unsigned int nss_br_hook(void *priv, struct sk_buff *skb,
 				const struct nf_hook_state *state)
 {
+	struct dsa_switch *sw_in, *sw_out;
 	struct nss_flow_br_dir in = {};
+	u32 epoch;
 	struct net_device *rin, *rout, *br;
 	enum ip_conntrack_info ctinfo;
 	u16 vid, vtpid;
@@ -205,13 +286,17 @@ static unsigned int nss_br_hook(void *priv, struct sk_buff *skb,
 	if (e && READ_ONCE(e->state) != NSS_BR_LEARN)
 		return NF_ACCEPT;
 
-	/* Wired to wired is the switch's; a VLAN port is as wireless as the
-	 * device under it.
+	/* A single switch owns its local forwarding. A port on a second
+	 * switch reaches a different NSS interface through its conduit.
 	 */
-	rin = nss_br_real(state->in, &vid, &vtpid);
-	rout = nss_br_real(state->out, &vid, &vtpid);
-	if ((!rin || !nss_dev_is_wifi(rin)) && (!rout || !nss_dev_is_wifi(rout)))
+	epoch = READ_ONCE(nss_br_epoch);
+	rin = nss_br_real(state->in, &in.vid, &in.vtpid, &sw_in);
+	rout = nss_br_real(state->out, &vid, &vtpid, &sw_out);
+	if (IS_ERR_OR_NULL(rin) || IS_ERR_OR_NULL(rout))
 		return NF_ACCEPT;
+	if (sw_in == sw_out && !nss_dev_is_wifi(rin) && !nss_dev_is_wifi(rout))
+		return NF_ACCEPT;
+	in.cascaded = !!sw_in;
 
 	/* A UDP sender may fall silent once the reply starts, so its
 	 * direction is learned before there is one.
@@ -227,10 +312,12 @@ static unsigned int nss_br_hook(void *priv, struct sk_buff *skb,
 	    br != netdev_master_upper_dev_get_rcu(state->out))
 		return NF_ACCEPT;
 
-	why = nss_br_check(skb, ct, state, &in);
+	why = nss_br_check(skb, ct, state, rin, rout, &in);
 	dir = CTINFO2DIR(ctinfo);
 
 	spin_lock_bh(&nss_br_lock);
+	if (epoch != nss_br_epoch || !nss_br_live)
+		goto out;
 
 	e = nss_br_find(ct);
 	if (!e) {
@@ -256,14 +343,18 @@ static unsigned int nss_br_hook(void *priv, struct sk_buff *skb,
 		goto out;
 	}
 
-	/* Never combine directions learned on different bridges. */
-	if (e->br_ifindex != br->ifindex) {
+	/* A reply must return over the same pair of bridge ports. */
+	if (e->br_ifindex != br->ifindex ||
+	    ((e->seen & BIT(!dir)) &&
+	     (e->ifindex[!dir] != state->out->ifindex ||
+	      e->peer_ifindex != state->in->ifindex))) {
 		e->br_ifindex = br->ifindex;
 		e->seen = 0;
 	}
 	ether_addr_copy(in.dmac, eth_hdr(skb)->h_dest);
 	e->dir[dir] = in;
 	e->ifindex[dir] = state->in->ifindex;
+	e->peer_ifindex = state->out->ifindex;
 	ether_addr_copy(e->smac[dir], eth_hdr(skb)->h_source);
 	if (dir == IP_CT_DIR_ORIGINAL)
 		e->priority = min_t(u32, skb->priority, NSS_BR_MAX_PRIORITY);
@@ -327,41 +418,111 @@ static struct notifier_block nss_br_nb = {
 	.notifier_call = nss_br_fdb_event,
 };
 
-/* A port can leave and rejoin the same bridge between two GC passes.
- * Mark even half-learned entries. Only the worker talks to firmware.
+static bool nss_br_cascaded_port(struct net_device *dev)
+{
+	struct dsa_port *dp;
+
+	if (!dsa_user_dev_check(dev))
+		return false;
+	dp = dsa_port_from_netdev(dev);
+
+	return !IS_ERR(dp) && (dp->ds->tag_8021q_ctx ||
+			       dp->ds->ops->port_get_symmetric_vlan);
+}
+
+/* A rule names a tag_8021q switch port by its bridge's VID, which comes from
+ * the bridge number, and a bridge that gives its number up hands it to the
+ * next bridge the switch offloads. The rules of such a port that leaves a
+ * bridge, or that DSA stops or starts offloading (a change of DSA conduit does
+ * both without leaving, and may take another number), are therefore deleted
+ * before the notifier returns, while the caller still holds the rtnl that a
+ * join, and with it the reuse of a number, needs. Any other port names no
+ * bridge in its rules: its entries are only marked gone, and the gc deletes
+ * them outside rtnl. The gc frees every marked entry.
  */
+static void nss_br_withdraw_port(struct net_device *dev)
+{
+	bool now = nss_br_cascaded_port(dev);
+	struct nss_br_conn *e;
+	LIST_HEAD(gone);
+	bool any = false;
+	int bkt, d;
+
+	/* No entry is freed while this is held. */
+	if (now)
+		mutex_lock(&nss_br_tend_lock);
+	spin_lock_bh(&nss_br_lock);
+	WRITE_ONCE(nss_br_epoch, nss_br_epoch + 1);
+	if (nss_br_live) {
+		hash_for_each(nss_br_tbl, bkt, e, hnode) {
+			for (d = 0; d < IP_CT_DIR_MAX; d++)
+				if ((e->seen & BIT(d)) &&
+				    e->ifindex[d] == dev->ifindex)
+					break;
+			if (d == IP_CT_DIR_MAX)
+				continue;
+			/* Marked by the other port's withdrawal, which left
+			 * the delete to the gc, perhaps after rtnl is let go.
+			 */
+			if (now)
+				list_add_tail(&e->gone_node, &gone);
+			if (e->gone)
+				continue;
+			WRITE_ONCE(e->gone, true);
+			any = true;
+		}
+		if (any)
+			mod_delayed_work(system_percpu_wq, &nss_br_work, 0);
+	}
+	spin_unlock_bh(&nss_br_lock);
+
+	if (!now)
+		return;
+
+	/* Only a tend, under the same mutex, makes an entry PUSHED. */
+	list_for_each_entry(e, &gone, gone_node) {
+		if (READ_ONCE(e->state) != NSS_BR_PUSHED)
+			continue;
+		nss_flow_br_del(e->ct);
+		nss_br_why[NSS_BR_GONE]++;
+		WRITE_ONCE(e->state, NSS_BR_SKIP);
+	}
+	mutex_unlock(&nss_br_tend_lock);
+}
+
+static void nss_br_drain(struct net_device *dev)
+{
+	if (xa_is_err(xa_store(&nss_br_draining, dev->ifindex, xa_mk_value(1),
+			       GFP_KERNEL)))
+		WRITE_ONCE(nss_br_drain_all, dev->ifindex);
+}
+
+static void nss_br_settle(struct net_device *dev)
+{
+	xa_erase(&nss_br_draining, dev->ifindex);
+	if (nss_br_drain_all == dev->ifindex)
+		WRITE_ONCE(nss_br_drain_all, 0);
+}
+
 static int nss_br_netdev_event(struct notifier_block *nb, unsigned long event,
 			       void *ptr)
 {
-	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
 	struct netdev_notifier_changeupper_info *info = ptr;
-	struct nss_br_conn *e;
-	bool kick = false;
-	int bkt, d;
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
 
 	if (!net_eq(dev_net(dev), &init_net))
 		return NOTIFY_DONE;
-	if (event == NETDEV_CHANGEUPPER) {
-		if (info->linking || !netif_is_bridge_master(info->upper_dev))
-			return NOTIFY_DONE;
-	} else if (event != NETDEV_DOWN && event != NETDEV_CHANGEMTU &&
-		   event != NETDEV_UNREGISTER) {
-		return NOTIFY_DONE;
-	}
 
-	spin_lock_bh(&nss_br_lock);
-	hash_for_each(nss_br_tbl, bkt, e, hnode) {
-		for (d = 0; d < IP_CT_DIR_MAX; d++) {
-			if ((e->seen & BIT(d)) && e->ifindex[d] == dev->ifindex) {
-				WRITE_ONCE(e->gone, true);
-				kick = true;
-				break;
-			}
-		}
+	if (event == NETDEV_CHANGEUPPER && !info->linking &&
+	    netif_is_bridge_master(info->upper_dev)) {
+		nss_br_withdraw_port(dev);
+		nss_br_settle(dev);
+	} else if (event == NETDEV_UNREGISTER || event == NETDEV_DOWN ||
+		   event == NETDEV_CHANGEMTU) {
+		nss_br_withdraw_port(dev);
+		if (event == NETDEV_UNREGISTER)
+			nss_br_settle(dev);
 	}
-	spin_unlock_bh(&nss_br_lock);
-	if (kick)
-		nss_br_kick();
 
 	return NOTIFY_DONE;
 }
@@ -370,14 +531,56 @@ static struct notifier_block nss_br_netdev_nb = {
 	.notifier_call = nss_br_netdev_event,
 };
 
+/* DSA sends UNOFFLOADED before it gives up the port's bridge number, and
+ * OFFLOADED once the port has its bridge, and so its VID, again. A port is
+ * drained in between, so that nothing is learned with a VID on its way out.
+ */
+static int nss_br_brport_event(struct notifier_block *nb, unsigned long event,
+			       void *ptr)
+{
+	struct net_device *dev = switchdev_notifier_info_to_dev(ptr);
+
+	if (!net_eq(dev_net(dev), &init_net))
+		return NOTIFY_DONE;
+
+	if (!nss_br_cascaded_port(dev))
+		return NOTIFY_DONE;
+
+	if (event == SWITCHDEV_BRPORT_UNOFFLOADED) {
+		nss_br_drain(dev);
+		nss_br_withdraw_port(dev);
+	} else if (event == SWITCHDEV_BRPORT_OFFLOADED) {
+		nss_br_withdraw_port(dev);
+		nss_br_settle(dev);
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block nss_br_brport_nb = {
+	.notifier_call = nss_br_brport_event,
+};
+
 int nss_bridge_init(void)
 {
-	return register_netdevice_notifier(&nss_br_netdev_nb);
+	int ret;
+
+	ret = register_switchdev_blocking_notifier(&nss_br_brport_nb);
+	if (ret)
+		return ret;
+
+	ret = register_netdevice_notifier(&nss_br_netdev_nb);
+	if (ret)
+		unregister_switchdev_blocking_notifier(&nss_br_brport_nb);
+
+	return ret;
 }
 
 void nss_bridge_exit(void)
 {
 	unregister_netdevice_notifier(&nss_br_netdev_nb);
+	unregister_switchdev_blocking_notifier(&nss_br_brport_nb);
+	xa_destroy(&nss_br_draining);
 }
 
 static void nss_br_free(struct nss_br_conn *e)
@@ -423,6 +626,7 @@ static int nss_br_ports(struct nss_br_conn *e)
 
 	for (d = 0; d < IP_CT_DIR_MAX; d++) {
 		struct net_device *dev, *real, *br;
+		struct dsa_switch *sw;
 		u16 vid, vtpid;
 		guard(rcu)();
 
@@ -444,8 +648,9 @@ static int nss_br_ports(struct nss_br_conn *e)
 			isolated = true;
 		}
 
-		real = nss_br_real(dev, &vid, &vtpid);
-		if (!real || vid != e->dir[d].vid ||
+		real = nss_br_real(dev, &vid, &vtpid, &sw);
+		if (IS_ERR_OR_NULL(real) || !!sw != e->dir[d].cascaded ||
+		    vid != e->dir[d].vid ||
 		    vtpid != e->dir[d].vtpid ||
 		    nss_flow_ifnum(nss_br_core, real->ifindex, &mtu) !=
 		    e->dir[d].ifnum ||
@@ -520,6 +725,8 @@ static void nss_br_gc(struct work_struct *work)
 	LIST_HEAD(todo);
 	int bkt;
 
+	guard(mutex)(&nss_br_tend_lock);
+
 	spin_lock_bh(&nss_br_lock);
 	hash_for_each(nss_br_tbl, bkt, e, hnode)
 		list_add_tail(&e->todo, &todo);
@@ -587,7 +794,11 @@ void nss_bridge_stop(void)
 	spin_lock_bh(&nss_br_lock);
 	nss_br_live = false;
 	spin_unlock_bh(&nss_br_lock);
+	/* The hook dereferences nss_br_core before taking nss_br_lock. */
+	synchronize_net();
 	cancel_delayed_work_sync(&nss_br_work);
+
+	guard(mutex)(&nss_br_tend_lock);
 
 	spin_lock_bh(&nss_br_lock);
 	hash_for_each_safe(nss_br_tbl, bkt, tmp, e, hnode) {

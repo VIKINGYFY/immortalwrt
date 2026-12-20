@@ -585,6 +585,7 @@ struct nf_conn;
  * the port its frames arrive on and the address they are sent to.
  */
 struct nss_flow_br_dir {
+	bool cascaded;		/* rule includes a downstream switch VLAN */
 	int ifnum;
 	u32 mtu;
 	u8 dmac[ETH_ALEN];

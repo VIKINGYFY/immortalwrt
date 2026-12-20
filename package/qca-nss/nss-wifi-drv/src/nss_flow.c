@@ -128,6 +128,7 @@ struct nss_flow_entry {
 	u8 retire_attempts;
 	int retire_errno;
 	bool bridged;
+	bool cascaded;
 	bool learned;	/* bridge learner, rather than a flowtable, owns it */
 	struct nss_flow_pppoe *pppoe;
 	enum flow_offload_tuple_dir pppoe_dir;	/* the side that is PPPoE */
@@ -1578,6 +1579,13 @@ static void nss_flow_forget(struct nss_core *core, struct nss_flow_entry *e)
 
 	if (ret) {
 		nss_flow_retire(e, ret);
+		/* DSA can immediately reuse a bridge VID. An unconfirmed
+		 * delete must not leave a rule running under its new owner.
+		 */
+		if (e->cascaded) {
+			nss_flow_retire_halts++;
+			nss_core_fault(core);
+		}
 		return;
 	}
 	rhashtable_remove_fast(&nss_flow_table, &e->node, nss_flow_ht_params);
@@ -2332,6 +2340,7 @@ int nss_flow_br_add(struct nf_conn *ct, const struct nss_flow_br_dir *dir,
 	INIT_LIST_HEAD(&e->retire_node);
 	e->bridged = true;
 	e->learned = true;
+	e->cascaded = dir[0].cascaded || dir[1].cascaded;
 	e->protocol = nf_ct_protonum(ct);
 	e->v6 = nf_ct_l3num(ct) == NFPROTO_IPV6;
 	e->priority = priority;
