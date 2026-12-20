@@ -1,0 +1,78 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Sun, 20 Dec 2026 22:29:34 +0800
+Subject: [PATCH] net: ppe: recheck EDMA ring space after stopping TX
+
+Pass the descriptor query to netif_txq_try_stop so its barrier precedes
+the consumer read. Pair the completion-side producer read with the
+enqueue store. Let a running queue wake on the last completion even
+if carrier drops during renegotiation. Keep shutdown and requeue guards
+and the existing separation of mapping failures from ring pressure.
+
+Adapted from Manas Maheshwari's OpenWrt PR 27227 for the local BQL path.
+
+Merged from:
+  46450d4aa80b334391a424b577101e900083816e (qualcommbe: edma: close the Tx queue stop/wake races)
+
+Signed-off-by: Manas Maheshwari <maheshwari.manas@gmail.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_port.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_port.c
+@@ -231,7 +231,7 @@
+ 	enum edma_tx_gso_status result;
+ 	struct sk_buff *segs = NULL;
+ 	u8 cpu_id;
+-	u32 avail_desc, skbq;
++	u32 skbq;
+ 	int ret;
+ 
+ 	if (!skb || !dev)
+@@ -265,8 +265,8 @@
+ 				u64_stats_update_begin(&ring_stats->syncp);
+ 				++ring_stats->queue_stops;
+ 				u64_stats_update_end(&ring_stats->syncp);
+-				avail_desc = edma_tx_avail_desc(txdesc_ring);
+-				ret = netif_txq_try_stop(nq, avail_desc,
++				/* Re-read the consumer after publishing the stop bit. */
++				ret = netif_txq_try_stop(nq, edma_tx_avail_desc(txdesc_ring),
+ 							 EDMA_TX_TSO_SEG_MAX);
+ 				if (ret < 0) {
+ 					u64_stats_update_begin(&ring_stats->syncp);
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_tx.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_tx.c
+@@ -271,6 +271,7 @@
+ 	 * the IRQ is affine to. Waking the current CPU's queue leaves any
+ 	 * other stopped queue stopped forever once its ring fills.
+ 	 */
++	/* The last completion can arrive while phylink has carrier off. */
+ 	if (napi_budget) {
+ 		queue_id = (txcmpl_ring->id - edma_ctx->hw_info->txcmpl->ring_start) %
+ 			   num_possible_cpus();
+@@ -280,8 +281,7 @@
+ 					   edma_tx_avail_desc(txdesc_ring),
+ 					   EDMA_TX_TSO_SEG_MAX,
+ 					   edma_ctx->tx_requeue_stop ||
+-					   !netif_running(txcmpl_ring->napi.dev) ||
+-					   !netif_carrier_ok(txcmpl_ring->napi.dev));
++					   !netif_running(txcmpl_ring->napi.dev));
+ 	}
+ 
+ 	return count;
+@@ -673,7 +673,7 @@
+ 	hw_next_to_clean = data & EDMA_TXDESC_CONS_IDX_MASK;
+ 
+ 	avail = EDMA_DESC_AVAIL_COUNT(hw_next_to_clean - 1,
+-				      txdesc_ring->prod_idx, EDMA_TX_RING_SIZE);
++				      READ_ONCE(txdesc_ring->prod_idx), EDMA_TX_RING_SIZE);
+ 
+ 	return avail;
+ }
+@@ -806,7 +806,7 @@
+ 	txdesc_ring->maps[(hw_next_to_use - 1) & EDMA_TX_RING_SIZE_MASK].skb = skb;
+ 
+ 	/* Update producer index. */
+-	txdesc_ring->prod_idx = hw_next_to_use & EDMA_TXDESC_PROD_IDX_MASK;
++	WRITE_ONCE(txdesc_ring->prod_idx, hw_next_to_use & EDMA_TXDESC_PROD_IDX_MASK);
+ 	txdesc_ring->avail_desc -= num_desc_filled;
+ 
+ 	netdev_dbg(netdev, "%s: skb:%pK tx_ring:%u proto:0x%x skb->len:%d\n port:%u prod_idx:%u ip_summed:0x%x\n",
