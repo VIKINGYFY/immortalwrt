@@ -1,0 +1,41 @@
+From: Christopher Griffin <christophergriffin05@gmail.com>
+Date: Mon, 21 Dec 2026 00:11:15 +0800
+Subject: [PATCH] wifi: ath11k: limit number of channels per WMI command
+
+Limit a command to 58 channels as well as the firmware message
+size. A tri-band scan radio can advertise a message length larger
+than the buffer on the host command pipe.
+
+Merged from:
+  0140-mac80211-ath11k-limit-number-of-channels-per-WMI-command.patch - be72047a42cd256f89722dd5eb6a047b2edf0596
+
+Signed-off-by: Christopher Griffin <christophergriffin05@gmail.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath11k/wmi.c
++++ b/drivers/net/wireless/ath/ath11k/wmi.c
+@@ -2590,10 +2590,8 @@
+ 		max_chan_limit = (wmi->wmi_ab->max_msg_len[ar->pdev_idx] - len) /
+ 			sizeof(*chan_info);
+ 
+-		if (chan_list->nallchans > max_chan_limit)
+-			num_send_chans = max_chan_limit;
+-		else
+-			num_send_chans = chan_list->nallchans;
++		num_send_chans = min3(chan_list->nallchans, max_chan_limit,
++				      ATH11K_WMI_MAX_NUM_CHAN_PER_CMD);
+ 
+ 		chan_list->nallchans -= num_send_chans;
+ 		len += sizeof(*chan_info) * num_send_chans;
+--- a/drivers/net/wireless/ath/ath11k/wmi.h
++++ b/drivers/net/wireless/ath/ath11k/wmi.h
+@@ -66,6 +66,9 @@
+ 
+ #define WMI_APPEND_TO_EXISTING_CHAN_LIST_FLAG 1
+ 
++/* each WMI cmd can hold 58 channel entries at most */
++#define ATH11K_WMI_MAX_NUM_CHAN_PER_CMD	58
++
+ #define MAX_WMI_UTF_LEN 252
+ #define WMI_BA_MODE_BUFFER_SIZE_256  3
+ /*
