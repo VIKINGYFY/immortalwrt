@@ -4,34 +4,36 @@
 START=99
 
 start() {
-	rfc="$(uci -q get network.@globals[0].steering_flows)"
-	case "$rfc" in
-		''|*[!0-9]*) rfc=4096 ;;
+	local dev iface flows threads queue driver
+
+	flows="$(uci -q get network.@globals[0].steering_flows)"
+	case "$flows" in
+		''|*[!0-9]*) flows=4096 ;;
 	esac
-	threads="$(grep -c "processor" "/proc/cpuinfo")"
+	[ "$(uci -q get network.@globals[0].packet_steering)" != 0 ] || flows=0
+	while [ "${flows#0}" != "$flows" ]; do flows="${flows#0}"; done
+	flows="${flows:-0}"
+	threads="$(grep -c '^processor' /proc/cpuinfo)"
+	[ "$threads" -gt 0 ] || return 0
+	# The kernel caps the global RFS table at 2^29 entries.
+	[ "$flows" -le "$(((1 << 29) / threads))" ] || return 1
+	sysctl -w net.core.rps_sock_flow_entries="$((flows * threads))" || return 1
 
-	sysctl -w net.core.rps_sock_flow_entries="$(( rfc * threads ))"
+	for dev in /sys/class/net/eth[0-9]*; do
+		[ -d "$dev/device" ] || continue
+		iface="${dev##*/}"
+		for queue in "$dev"/queues/rx-*/rps_flow_cnt; do
+			[ -w "$queue" ] && echo "$flows" > "$queue"
+		done
 
-	for fileRfc in /sys/class/net/eth*/queues/rx-*/rps_flow_cnt
-	do
-		echo "$rfc" > "$fileRfc"
+		ethtool -K "$iface" rx on tx on sg on gso on tso on
+		driver="$(readlink "$dev/device/driver")" || continue
+		[ "${driver##*/}" = igc ] || continue
+		ethtool -g "$iface" | awk '
+			/^RX:/ && !rx { rx = $2 }
+			/^TX:/ && rx && $2 > 0 { print rx, $2; exit }
+		' | while read -r rx tx; do
+			ethtool -G "$iface" rx "$rx" tx "$tx"
+		done
 	done
-
-	for i in $(ip address | awk -F ': ' '/eth[0-9]+/ {print $2}' | grep -v '@' | xargs)
-	do
-		ethtool -K "$i" rx-checksum on
-		ethtool -K "$i" tx-checksum-ip-generic on || {
-			ethtool -K "$i" tx-checksum-ipv4 on
-			ethtool -K "$i" tx-checksum-ipv6 on
-		}
-		ethtool -K "$i" tx-scatter-gather on
-		ethtool -K "$i" gso on
-		ethtool -K "$i" tso on
-		ethtool -K "$i" ufo on
-
-		if ethtool -i "$i" | grep -q "driver: igc"; then
-			ethtool -G "$i" rx "$(ethtool -g "$i" | awk '/^RX:/ {print $2; exit}')"
-			ethtool -G "$i" tx "$(ethtool -g "$i" | awk '/^TX:/ {print $2; exit}')"
-		fi
-	done
-} >"/dev/null" 2>&1
+} >/dev/null 2>&1

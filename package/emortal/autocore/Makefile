@@ -7,7 +7,9 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=autocore
 PKG_FLAGS:=nonshared
-PKG_RELEASE:=44
+PKG_VERSION:=20261220
+PKG_RELEASE:=3
+PKG_LICENSE:=GPL-2.0-only
 
 PKG_CONFIG_DEPENDS:= \
 	CONFIG_TARGET_bcm27xx \
@@ -15,33 +17,33 @@ PKG_CONFIG_DEPENDS:= \
 	CONFIG_TARGET_x86
 
 include $(INCLUDE_DIR)/package.mk
-include $(INCLUDE_DIR)/target.mk
 
 define Package/autocore
-	TITLE:=auto core loadbalance script.
+	TITLE:=CPU and temperature status with x86 network tuning
 	DEPENDS:=@(aarch64||arm||i386||i686||x86_64) \
 		+TARGET_bcm27xx:bcm27xx-utils \
 		+TARGET_bcm53xx:nvram \
-		+TARGET_x86:ethtool \
-		+TARGET_x86:lm-sensors
+		+TARGET_x86:ethtool
 endef
 
 define Build/Compile
 endef
 
-define Package/autocore/install
-
-ifneq ($(filter i386 i686 x86_64, $(ARCH)),)
+ifeq ($(CONFIG_TARGET_x86),y)
+define Install/x86
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/autocore $(1)/etc/init.d/
+endef
 endif
 
+define Package/autocore/install
+	$(call Install/x86,$(1))
 	$(INSTALL_DIR) $(1)/sbin
 	$(INSTALL_BIN) ./files/cpuinfo $(1)/sbin/
 	$(INSTALL_BIN) ./files/tempinfo $(1)/sbin/
 
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
-	$(CP) ./files/luci-mod-status-autocore.json $(1)/usr/share/rpcd/acl.d/
+	$(INSTALL_DATA) ./files/luci-mod-status-autocore.json $(1)/usr/share/rpcd/acl.d/
 endef
 
 $(eval $(call BuildPackage,autocore))

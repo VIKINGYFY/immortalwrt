@@ -2,37 +2,40 @@
 
 . /etc/openwrt_release
 
-CPUINFO_PATH="/proc/cpuinfo"
-CPUFREQ_PATH="/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_cur_freq"
-
-cpu_arch="$(cat "$CPUINFO_PATH" 2>/dev/null | awk -F ': ' '/model name/ {print $2}' | head -n1 || echo 'N/A')"
+awk -F '[[:space:]]*:[[:space:]]*' -v target="$DISTRIB_TARGET" '
+	$1 == "processor" { threads++ }
+	$1 == "model name" && !model { model = $2 }
+	$1 == "physical id" { socket = $2 }
+	$1 == "core id" { cores[socket ":" $2] = 1 }
+	$1 == "cpu cores" && !count { count = $2 }
+	$1 == "cpu MHz" && !mhz { mhz = $2 }
+	END {
+		printf "%s x ", model ? model : "?"
+		if (target ~ /^x86\//) {
+			for (c in cores) n++
+			printf "%dC %dT", n ? n : (count ? count : threads), threads
+			if (mhz > 0) printf " (%.1fMHz)", mhz
+		} else {
+			printf "%d", threads
+		}
+	}
+' /proc/cpuinfo
 
 case "$DISTRIB_TARGET" in
-x86/*)
-	cpu_cores="$(cat "$CPUINFO_PATH" 2>/dev/null | awk -F ': ' '/cpu cores/ {print $2}' | head -n1)C $(grep -c "processor" "$CPUINFO_PATH")T"
-	;;
-*)
-	cpu_cores="$(grep -c "processor" "$CPUINFO_PATH")"
-	;;
-esac
-
-case "$DISTRIB_TARGET" in
+x86/*) exit 0 ;;
 bcm27xx/*)
-	cpu_freq="$(( $(vcgencmd measure_clock arm | awk -F '=' '{print $2}') / 1000000 ))MHz"
+	vcgencmd measure_clock arm | awk -F= '$2 ~ /^[0-9]+$/ && $2 > 0 {printf " (%.1fMHz)", $2 / 1000000}'
 	;;
 bcm53xx/*)
-	cpu_freq="$(nvram get clkfreq | awk -F ',' '{print $1}')MHz"
-	;;
-x86/*)
-	cpu_freq="$(cat "$CPUINFO_PATH" 2>/dev/null | awk -F ': ' '/cpu MHz/ {print $2}' | head -n1)MHz"
+	nvram get clkfreq | awk -F, '$1 ~ /^[0-9]+$/ && $1 > 0 {printf " (%sMHz)", $1}'
 	;;
 *)
-	cpu_freq="$(cat "$CPUFREQ_PATH" 2>/dev/null | awk '{printf("%.1fMHz", $0 / 1000)}')"
+	for policy in /sys/devices/system/cpu/cpufreq/policy[0-9]*; do
+		read -r freq 2>/dev/null < "$policy/cpuinfo_cur_freq" ||
+			read -r freq 2>/dev/null < "$policy/scaling_cur_freq" || continue
+		echo "$freq"
+	done | awk '/^[0-9]+$/ && $1 > 0 {
+		printf "%s%.1fMHz", n++ ? " " : " (", $1 / 1000
+	} END { if (n) printf ")" }'
 	;;
 esac
-
-if [ -n "$cpu_freq" ]; then
-	echo -n "$cpu_arch x $cpu_cores ($cpu_freq)"
-else
-	echo -n "$cpu_arch x $cpu_cores"
-fi
