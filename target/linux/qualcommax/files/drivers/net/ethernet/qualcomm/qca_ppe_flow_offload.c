@@ -1873,9 +1873,25 @@ static void ppe_flow_shaper_track(struct qca_ppe_priv *priv,
 	}
 }
 
+/* An upload IFB hands the frame to the uplink. Its MTU bounds the
+ * egress size unless the PPE has already pushed the headers.
+ */
+static int ppe_flow_mtu_ifindex(struct qca_ppe_priv *priv,
+				const struct ppe_flow_entry *entry)
+{
+	int up = READ_ONCE(priv->uplink_dev);
+
+	if (entry->xdev & PPE_XDEV_PUSH)
+		return 0;
+	if ((entry->xdev & PPE_XDEV_UL) && up)
+		return up;
+
+	return entry->xdev & PPE_XDEV_IFINDEX;
+}
+
 /* Each half of the size check follows the device that owns it: the routing
  * domain's MRU follows the device that routes for the port, and the egress size
- * a flow was built with follows the port itself.
+ * follows both the physical port and the device beyond the shaper.
  *
  * Neither can be taken from DSA's port_change_mtu. That runs before the bridge
  * recomputes its own MTU, so a bridged port reads the previous one there, and
@@ -1944,12 +1960,12 @@ static int ppe_flow_netdev_event(struct notifier_block *nb, unsigned long event,
 		      (entry->ocasc == lower_ifindex && entry->ovid == vid))))
 			ppe_flow_drop(priv, entry);
 
-	/* WLAN is an egress endpoint rather than a DSA port.  Remove its
-	 * bindings before the netdev is released; software flowtable processing
-	 * will continue when no PPE entry can be rebuilt. */
+	/* An upload can name the IFB in xdev but use the uplink's MTU. */
 	list_for_each_entry_safe(entry, tmp, &priv->flow_list, list)
 		if ((entry->steer && entry->fw_ifindex == dev->ifindex) ||
-		    (entry->xdev && (entry->xdev & PPE_XDEV_IFINDEX) == dev->ifindex))
+		    (entry->xdev && (entry->xdev & PPE_XDEV_IFINDEX) == dev->ifindex) ||
+		    (event == NETDEV_CHANGEMTU && net_eq(dev_net(dev), &init_net) &&
+		     ppe_flow_mtu_ifindex(priv, entry) == dev->ifindex))
 			ppe_flow_drop(priv, entry);
 
 	if (event == NETDEV_UNREGISTER || event == NETDEV_DOWN ||
@@ -1973,7 +1989,8 @@ static int ppe_flow_netdev_event(struct notifier_block *nb, unsigned long event,
 		} else {
 			list_for_each_entry_safe(entry, tmp, &priv->flow_list,
 						 list)
-				if (entry->oport == dp->index)
+				if (entry->oport == dp->index ||
+				    entry->xport == dp->index + 1)
 					ppe_flow_drop(priv, entry);
 
 			if (!priv->port_br_dev[dp->index])
@@ -2965,14 +2982,8 @@ static int ppe_flow_egress_path(struct qca_ppe_priv *priv,
 	 * host's path, which fragments it or answers with ICMP.
 	 */
 	if (!push) {
-		int ifindex = entry->xdev & PPE_XDEV_IFINDEX;
+		int ifindex = ppe_flow_mtu_ifindex(priv, entry);
 		struct net_device *ul;
-
-		/* An upload shaper on an ifb hands the frame on to the uplink,
-		 * whose size is the one that counts.
-		 */
-		if ((entry->xdev & PPE_XDEV_UL) && READ_ONCE(priv->uplink_dev))
-			ifindex = READ_ONCE(priv->uplink_dev);
 
 		rcu_read_lock();
 		ul = dev_get_by_index_rcu(&init_net, ifindex);
