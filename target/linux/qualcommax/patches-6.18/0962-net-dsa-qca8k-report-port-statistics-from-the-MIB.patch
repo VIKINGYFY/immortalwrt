@@ -1,22 +1,9 @@
 From: Stanislaw Pal <kuncy7@gmail.com>
-Date: Wed, 28 Oct 2026 13:34:14 +0800
+Date: Mon, 21 Dec 2026 00:40:08 +0800
 Subject: [PATCH] net: dsa: qca8k: report port statistics from the MIB
 
-Without .get_stats64 a DSA user port only counts the frames that cross
-the CPU, via the user netdev's own tstats. With the conduit offloaded
-(NSS firmware, flowtable) the forwarded traffic never does, so the port
-counters stay near zero: on a GL-B3000 a 482 MB upload over the WAN port
-moved the wan netdev by 0.74 MB while the switch's TxByte grew by 503 MB.
-
-The switch counts every frame. .get_stats64 runs in atomic context and
-register reads sleep, so read the MIB from a delayed work every 3 s, as
-ar9331 and rtl8365mb do, and hand out the cached result. The MIB
-counters are cumulative; only the difference since the previous read is
-added, so a 32-bit counter wrapping between reads does not corrupt the
-total.
-
-[julius: ported to this tree, where register reads may go over Ethernet]
-Assisted-by: Claude:claude-opus-5-5
+Read and cache port statistics outside atomic context. Stop the
+poller before unregistering the switch VLANs.
 
 Signed-off-by: Stanislaw Pal <kuncy7@gmail.com>
 Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
@@ -24,7 +11,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/dsa/qca/qca8k-8xxx.c
 +++ b/drivers/net/dsa/qca/qca8k-8xxx.c
-@@ -2056,6 +2056,156 @@ static void qca8k_setup_hol_fixup(struct
+@@ -2276,6 +2276,149 @@
  			   mask);
  }
  
@@ -171,19 +158,12 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	spin_unlock_bh(&ps->lock);
 +}
 +
-+static void qca8k_teardown(struct dsa_switch *ds)
-+{
-+	struct qca8k_priv *priv = ds->priv;
-+
-+	cancel_delayed_work_sync(&priv->stats_work);
-+}
-+
  static int
  qca8k_setup(struct dsa_switch *ds)
  {
-@@ -2224,6 +2374,11 @@ qca8k_setup(struct dsa_switch *ds)
- 	/* qca-8021q tells bridges apart by number */
- 	ds->max_num_bridges = DSA_TAG_8021Q_MAX_NUM_BRIDGES;
+@@ -2433,11 +2576,19 @@
+ 	/* HW learn on CPU port is limited and require manual setting */
+ 	ds->assisted_learning_on_cpu_port = true;
  
 +	for (int port = 0; port < QCA8K_NUM_PORTS; port++)
 +		spin_lock_init(&priv->port_stats[port].lock);
@@ -193,11 +173,15 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	return 0;
  }
  
-@@ -2240,9 +2395,11 @@ static const struct dsa_switch_ops qca8k
- 	.tag_8021q_vlan_add	= qca8k_tag_8021q_vlan_add,
- 	.tag_8021q_vlan_del	= qca8k_tag_8021q_vlan_del,
- 	.setup			= qca8k_setup,
-+	.teardown		= qca8k_teardown,
+ static void qca8k_teardown(struct dsa_switch *ds)
+ {
++	struct qca8k_priv *priv = ds->priv;
++
++	cancel_delayed_work_sync(&priv->stats_work);
+ 	rtnl_lock();
+ 	if (ds->tag_8021q_ctx)
+ 		dsa_tag_8021q_unregister(ds);
+@@ -2459,6 +2610,7 @@
  	.get_strings		= qca8k_get_strings,
  	.get_ethtool_stats	= qca8k_get_ethtool_stats,
  	.get_sset_count		= qca8k_get_sset_count,
@@ -207,8 +191,8 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	.set_mac_eee		= qca8k_set_mac_eee,
 --- a/drivers/net/dsa/qca/qca8k.h
 +++ b/drivers/net/dsa/qca/qca8k.h
-@@ -447,6 +447,51 @@ struct qca8k_led {
- 	struct led_classdev cdev;
+@@ -466,6 +466,51 @@
+ 	unsigned int refcount;
  };
  
 +/* MIB counters behind .get_stats64, in the order qca8k_stats_mib[] reads them */
@@ -259,7 +243,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  struct qca8k_priv {
  	u8 switch_id;
  	u8 switch_revision;
-@@ -477,6 +522,8 @@ struct qca8k_priv {
+@@ -523,6 +568,8 @@
  	struct qca8k_pcs pcs_port_6;
  	const struct qca8k_match_data *info;
  	struct qca8k_led ports_led[QCA8K_LED_COUNT];
