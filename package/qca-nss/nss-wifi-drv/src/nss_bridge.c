@@ -52,7 +52,7 @@ enum nss_br_why {
 	NSS_BR_DYING,
 	NSS_BR_IDLE_DROP,
 	NSS_BR_MOVED,
-	NSS_BR_GONE,		/* a port left the firmware */
+	NSS_BR_GONE,		/* bridge membership or firmware path changed */
 	NSS_BR_POLICY,		/* excluded by the firewall bridge scope */
 	NSS_BR_WHY_MAX,
 };
@@ -69,10 +69,12 @@ struct nss_br_conn {
 	struct nf_conn *ct;
 	struct nss_flow_br_dir dir[IP_CT_DIR_MAX];
 	int ifindex[IP_CT_DIR_MAX];
+	int br_ifindex;
 	u8 smac[IP_CT_DIR_MAX][ETH_ALEN];
 	u8 seen;
 	u8 state;
 	bool moved;
+	bool gone;
 	u32 priority;
 	u32 timeout;
 	unsigned long used;
@@ -86,6 +88,16 @@ static u32 nss_br_n, nss_br_pushed, nss_br_why[NSS_BR_WHY_MAX];
 static void nss_br_gc(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nss_br_work, nss_br_gc);
 
+/* Serialize external kicks with the last cancellation during core stop. */
+static bool nss_br_live;
+
+static void nss_br_kick(void)
+{
+	guard(spinlock_bh)(&nss_br_lock);
+	if (nss_br_live)
+		mod_delayed_work(system_percpu_wq, &nss_br_work, 0);
+}
+
 /* With a firewall bridge selection, let its flowtable own the allowed
  * bridges. The fallback learner must not bypass an explicitly excluded one.
  */
@@ -95,8 +107,8 @@ static int nss_br_set_enabled(const char *val, const struct kernel_param *kp)
 {
 	int ret = param_set_bool(val, kp);
 
-	if (!ret && READ_ONCE(nss_br_core))
-		mod_delayed_work(system_percpu_wq, &nss_br_work, 0);
+	if (!ret)
+		nss_br_kick();
 	return ret;
 }
 
@@ -162,6 +174,9 @@ static int nss_br_check(struct sk_buff *skb, const struct nf_conn *ct,
 	if (in->ifnum < 0 || nss_flow_ifnum(nss_br_core, rout->ifindex, &mtu) < 0)
 		return NSS_BR_PORT;
 
+	/* A VLAN port can have a smaller MTU than its firmware interface. */
+	in->mtu = min(in->mtu, READ_ONCE(state->in->mtu));
+
 	return NSS_BR_WHY_MAX;
 }
 
@@ -169,7 +184,7 @@ static unsigned int nss_br_hook(void *priv, struct sk_buff *skb,
 				const struct nf_hook_state *state)
 {
 	struct nss_flow_br_dir in = {};
-	struct net_device *rin, *rout;
+	struct net_device *rin, *rout, *br;
 	enum ip_conntrack_info ctinfo;
 	u16 vid, vtpid;
 	struct nss_br_conn *e;
@@ -207,6 +222,11 @@ static unsigned int nss_br_hook(void *priv, struct sk_buff *skb,
 	     READ_ONCE(ct->proto.tcp.state) != TCP_CONNTRACK_ESTABLISHED))
 		return NF_ACCEPT;
 
+	br = netdev_master_upper_dev_get_rcu(state->in);
+	if (!br || !netif_is_bridge_master(br) ||
+	    br != netdev_master_upper_dev_get_rcu(state->out))
+		return NF_ACCEPT;
+
 	why = nss_br_check(skb, ct, state, &in);
 	dir = CTINFO2DIR(ctinfo);
 
@@ -227,7 +247,7 @@ static unsigned int nss_br_hook(void *priv, struct sk_buff *skb,
 		nss_br_n++;
 	}
 
-	if (e->state != NSS_BR_LEARN)
+	if (e->state != NSS_BR_LEARN || e->gone)
 		goto out;
 
 	if (why != NSS_BR_WHY_MAX) {
@@ -236,6 +256,11 @@ static unsigned int nss_br_hook(void *priv, struct sk_buff *skb,
 		goto out;
 	}
 
+	/* Never combine directions learned on different bridges. */
+	if (e->br_ifindex != br->ifindex) {
+		e->br_ifindex = br->ifindex;
+		e->seen = 0;
+	}
 	ether_addr_copy(in.dmac, eth_hdr(skb)->h_dest);
 	e->dir[dir] = in;
 	e->ifindex[dir] = state->in->ifindex;
@@ -252,7 +277,7 @@ out:
 	spin_unlock_bh(&nss_br_lock);
 
 	if (kick)
-		mod_delayed_work(system_percpu_wq, &nss_br_work, 0);
+		nss_br_kick();
 
 	return NF_ACCEPT;
 }
@@ -293,7 +318,7 @@ static int nss_br_fdb_event(struct notifier_block *nb, unsigned long event,
 	spin_unlock_bh(&nss_br_lock);
 
 	if (kick)
-		mod_delayed_work(system_percpu_wq, &nss_br_work, 0);
+		nss_br_kick();
 
 	return NOTIFY_DONE;
 }
@@ -301,6 +326,59 @@ static int nss_br_fdb_event(struct notifier_block *nb, unsigned long event,
 static struct notifier_block nss_br_nb = {
 	.notifier_call = nss_br_fdb_event,
 };
+
+/* A port can leave and rejoin the same bridge between two GC passes.
+ * Mark even half-learned entries. Only the worker talks to firmware.
+ */
+static int nss_br_netdev_event(struct notifier_block *nb, unsigned long event,
+			       void *ptr)
+{
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+	struct netdev_notifier_changeupper_info *info = ptr;
+	struct nss_br_conn *e;
+	bool kick = false;
+	int bkt, d;
+
+	if (!net_eq(dev_net(dev), &init_net))
+		return NOTIFY_DONE;
+	if (event == NETDEV_CHANGEUPPER) {
+		if (info->linking || !netif_is_bridge_master(info->upper_dev))
+			return NOTIFY_DONE;
+	} else if (event != NETDEV_DOWN && event != NETDEV_CHANGEMTU &&
+		   event != NETDEV_UNREGISTER) {
+		return NOTIFY_DONE;
+	}
+
+	spin_lock_bh(&nss_br_lock);
+	hash_for_each(nss_br_tbl, bkt, e, hnode) {
+		for (d = 0; d < IP_CT_DIR_MAX; d++) {
+			if ((e->seen & BIT(d)) && e->ifindex[d] == dev->ifindex) {
+				WRITE_ONCE(e->gone, true);
+				kick = true;
+				break;
+			}
+		}
+	}
+	spin_unlock_bh(&nss_br_lock);
+	if (kick)
+		nss_br_kick();
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block nss_br_netdev_nb = {
+	.notifier_call = nss_br_netdev_event,
+};
+
+int nss_bridge_init(void)
+{
+	return register_netdevice_notifier(&nss_br_netdev_nb);
+}
+
+void nss_bridge_exit(void)
+{
+	unregister_netdevice_notifier(&nss_br_netdev_nb);
+}
 
 static void nss_br_free(struct nss_br_conn *e)
 {
@@ -336,14 +414,15 @@ static void nss_br_push(struct nss_br_conn *e)
 	WRITE_ONCE(e->state, NSS_BR_PUSHED);
 }
 
-/* A deferred create must still name the same live firmware ports. */
+/* Check both before a deferred create and while refreshing a live rule. */
 static int nss_br_ports(struct nss_br_conn *e)
 {
+	bool isolated = false;
 	u32 mtu;
 	int d;
 
 	for (d = 0; d < IP_CT_DIR_MAX; d++) {
-		struct net_device *dev, *real;
+		struct net_device *dev, *real, *br;
 		u16 vid, vtpid;
 		guard(rcu)();
 
@@ -351,11 +430,26 @@ static int nss_br_ports(struct nss_br_conn *e)
 		 * its VLAN exactly as at creation before checking the NSS node.
 		 */
 		dev = dev_get_by_index_rcu(&init_net, e->ifindex[d]);
-		real = dev ? nss_br_real(dev, &vid, &vtpid) : NULL;
+		if (!dev || !netif_is_bridge_port(dev))
+			return NSS_BR_GONE;
+		br = netdev_master_upper_dev_get_rcu(dev);
+		if (!br || br->ifindex != e->br_ifindex ||
+		    !netif_running(dev) || !netif_carrier_ok(dev) ||
+		    br_port_get_stp_state(dev) != BR_STATE_FORWARDING ||
+		    br_port_flag_is_set(dev, BR_PORT_LOCKED))
+			return NSS_BR_GONE;
+		if (br_port_flag_is_set(dev, BR_ISOLATED)) {
+			if (isolated)
+				return NSS_BR_GONE;
+			isolated = true;
+		}
+
+		real = nss_br_real(dev, &vid, &vtpid);
 		if (!real || vid != e->dir[d].vid ||
 		    vtpid != e->dir[d].vtpid ||
 		    nss_flow_ifnum(nss_br_core, real->ifindex, &mtu) !=
-		    e->dir[d].ifnum)
+		    e->dir[d].ifnum ||
+		    min(mtu, READ_ONCE(dev->mtu)) != e->dir[d].mtu)
 			return NSS_BR_GONE;
 	}
 
@@ -398,12 +492,13 @@ static void nss_br_tend(struct nss_br_conn *e)
 		why = NSS_BR_CT;
 	else if (READ_ONCE(e->moved))
 		why = NSS_BR_MOVED;
+	else if (READ_ONCE(e->gone))
+		why = NSS_BR_GONE;
 	else if (state == NSS_BR_READY) {
 		why = nss_br_ports(e);
 		if (why == NSS_BR_WHY_MAX)
 			nss_br_push(e);
-	}
-	else if (state == NSS_BR_PUSHED)
+	} else if (state == NSS_BR_PUSHED)
 		why = nss_br_keep(e);
 
 	if (why == NSS_BR_WHY_MAX)
@@ -454,19 +549,22 @@ void nss_bridge_start(struct nss_core *core)
 	}
 
 	nss_br_core = core;
-	ret = nf_register_net_hook(&init_net, &nss_br_ops);
-	if (ret)
-		goto put;
 	ret = register_switchdev_notifier(&nss_br_nb);
 	if (ret)
-		goto unhook;
+		goto put;
+	ret = nf_register_net_hook(&init_net, &nss_br_ops);
+	if (ret)
+		goto unregister;
 
-	schedule_delayed_work(&nss_br_work, HZ);
+	spin_lock_bh(&nss_br_lock);
+	nss_br_live = true;
+	spin_unlock_bh(&nss_br_lock);
+	nss_br_kick();
 
 	return;
 
-unhook:
-	nf_unregister_net_hook(&init_net, &nss_br_ops);
+unregister:
+	unregister_switchdev_notifier(&nss_br_nb);
 put:
 	nss_br_core = NULL;
 	nf_ct_netns_put(&init_net, NFPROTO_BRIDGE);
@@ -476,8 +574,9 @@ put:
 /* The core is down, so its rules are already gone with it. */
 void nss_bridge_stop(void)
 {
-	struct nss_br_conn *e;
+	struct nss_br_conn *e, *n;
 	struct hlist_node *tmp;
+	LIST_HEAD(dead);
 	int bkt;
 
 	if (!nss_br_core)
@@ -485,14 +584,22 @@ void nss_bridge_stop(void)
 
 	nf_unregister_net_hook(&init_net, &nss_br_ops);
 	unregister_switchdev_notifier(&nss_br_nb);
+	spin_lock_bh(&nss_br_lock);
+	nss_br_live = false;
+	spin_unlock_bh(&nss_br_lock);
 	cancel_delayed_work_sync(&nss_br_work);
 
+	spin_lock_bh(&nss_br_lock);
 	hash_for_each_safe(nss_br_tbl, bkt, tmp, e, hnode) {
-		hash_del(&e->hnode);
-		nf_ct_put(e->ct);
-		kfree(e);
+		hash_del_rcu(&e->hnode);
+		list_add_tail(&e->todo, &dead);
 	}
 	nss_br_n = 0;
+	spin_unlock_bh(&nss_br_lock);
+	list_for_each_entry_safe(e, n, &dead, todo) {
+		nf_ct_put(e->ct);
+		kfree_rcu(e, rcu);
+	}
 
 	nss_br_core = NULL;
 	nf_ct_netns_put(&init_net, NFPROTO_BRIDGE);

@@ -596,6 +596,8 @@ int nss_flow_br_add(struct nf_conn *ct, const struct nss_flow_br_dir *dir,
 		    u32 priority);
 void nss_flow_br_del(const struct nf_conn *ct);
 unsigned long nss_flow_br_used(const struct nf_conn *ct);
+int nss_bridge_init(void);
+void nss_bridge_exit(void);
 void nss_bridge_start(struct nss_core *core);
 void nss_bridge_stop(void);
 void nss_bridge_print(struct seq_file *s);

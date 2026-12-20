@@ -1932,12 +1932,18 @@ static int __init nss_module_init(void)
 	if (ret)
 		goto mc;
 
-	ret = platform_driver_register(&nss_driver);
+	ret = nss_bridge_init();
 	if (ret)
 		goto redir;
 
+	ret = platform_driver_register(&nss_driver);
+	if (ret)
+		goto bridge;
+
 	return 0;
 
+bridge:
+	nss_bridge_exit();
 redir:
 	nss_redir_exit();
 mc:
@@ -1952,6 +1958,7 @@ module_init(nss_module_init);
 static void __exit nss_module_exit(void)
 {
 	platform_driver_unregister(&nss_driver);
+	nss_bridge_exit();
 	nss_redir_exit();
 	nss_wifili_me_exit();
 	nss_mesh_exit();
