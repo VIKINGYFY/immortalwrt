@@ -1,0 +1,36 @@
+From: Julius Bairaktaris <julius@bairaktaris.de>
+Date: Sun, 20 Dec 2026 22:26:58 +0800
+Subject: [PATCH] wifi: ath11k: stop RX retry before CE cleanup
+
+Cancel the refill timer in the common cleanup path so PCI, AHB and
+firmware recovery all stop it before emptying the receive rings.
+Keep the shadow timer shutdown in the same path.
+
+Fixes: 7f4beda2ba03 ("ath11k: pci: add HAL, CE and core initialisation")
+Fixes: d455e805de70 ("wifi: ath11k: rearrange IRQ enable/disable in reset path")
+Link: https://lore.kernel.org/all/20261219055956.3803827-4-julius@bairaktaris.de/
+Original-commit: ecf7551fee9d0927b7c5f3a9d6b3ad8fd5e3fffb
+
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath11k/ahb.c
++++ b/drivers/net/wireless/ath/ath11k/ahb.c
+@@ -415,7 +415,6 @@
+ static void ath11k_ahb_stop(struct ath11k_base *ab)
+ {
+ 	ath11k_ahb_ce_irq_disable_sync(ab);
+-	timer_delete_sync(&ab->rx_replenish_retry);
+ 	ath11k_ce_cleanup_pipes(ab);
+ }
+ 
+--- a/drivers/net/wireless/ath/ath11k/ce.c
++++ b/drivers/net/wireless/ath/ath11k/ce.c
+@@ -874,6 +874,7 @@
+ 	struct ath11k_ce_pipe *pipe;
+ 	int pipe_num;
+ 
++	timer_delete_sync(&ab->rx_replenish_retry);
+ 	ath11k_ce_stop_shadow_timers(ab);
+ 
+ 	for (pipe_num = 0; pipe_num < ab->hw_params.ce_count; pipe_num++) {

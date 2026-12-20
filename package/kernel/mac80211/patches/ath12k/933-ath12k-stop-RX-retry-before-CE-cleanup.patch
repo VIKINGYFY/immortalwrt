@@ -1,0 +1,35 @@
+From: Julius Bairaktaris <julius@bairaktaris.de>
+Date: Sun, 20 Dec 2026 22:26:58 +0800
+Subject: [PATCH] wifi: ath12k: stop RX retry before CE cleanup
+
+Drain the retry timer before the common CE cleanup releases any
+buffers. This covers PCI and recovery as well as AHB. Keep the final
+timer cancellation in core_free for partial initialization.
+
+Fixes: d889913205cf ("wifi: ath12k: driver for Qualcomm Wi-Fi 7 devices")
+Original-commit: ea7811b4f6fda0a82bee7fafe22101a87397c75b
+
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/ahb.c
++++ b/drivers/net/wireless/ath/ath12k/ahb.c
+@@ -333,7 +333,6 @@
+ 		ath12k_ahb_ce_irqs_disable(ab);
+ 	ath12k_ahb_sync_ce_irqs(ab);
+ 	ath12k_ahb_cancel_workqueue(ab);
+-	timer_delete_sync(&ab->rx_replenish_retry);
+ 	ath12k_ce_cleanup_pipes(ab);
+ }
+ 
+--- a/drivers/net/wireless/ath/ath12k/ce.c
++++ b/drivers/net/wireless/ath/ath12k/ce.c
+@@ -556,6 +556,8 @@
+ 	struct ath12k_ce_pipe *pipe;
+ 	int pipe_num;
+ 
++	timer_delete_sync(&ab->rx_replenish_retry);
++
+ 	for (pipe_num = 0; pipe_num < ab->hw_params->ce_count; pipe_num++) {
+ 		pipe = &ab->ce.ce_pipe[pipe_num];
+ 		ath12k_ce_rx_pipe_cleanup(pipe);
