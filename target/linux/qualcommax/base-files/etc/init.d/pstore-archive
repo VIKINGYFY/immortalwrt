@@ -10,24 +10,46 @@
 # one boot regardless of clock state.
 START=11
 
+# A sysupgrade can give all directories the same mtime. Sort by the
+# timestamp in the name and reserve a slot for this boot even before NTP.
+rotate_archives() {
+	local dir="$1" d normal=0 crashes=0
+
+	{
+		printf '%s\n' "$dir"
+		printf '%s\n' /root/pstore/* |
+			grep -E '^/root/pstore/[0-9]{8}-[0-9]{6}(-[0-9a-f]{8})?$' |
+			grep -Fvx "$dir" | LC_ALL=C sort -r
+	} | while IFS= read -r d; do
+		[ -d "$d" ] && [ ! -L "$d" ] || continue
+		set -- "$d"/dmesg-ramoops-*
+		if [ -f "$1" ]; then
+			crashes=$((crashes + 1))
+			[ "$crashes" -le 50 ] && continue
+		else
+			normal=$((normal + 1))
+			[ "$normal" -le 20 ] && continue
+		fi
+		rm -rf "$d"
+	done
+}
+
 boot() {
-	local boot_id dir d
+	local boot_id dir
 
 	grep -q pstore /proc/filesystems || return 0
 	mkdir -p /sys/fs/pstore
 	grep -q ' /sys/fs/pstore pstore ' /proc/mounts || \
 		mount -t pstore pstore /sys/fs/pstore 2>/dev/null
-	ls /sys/fs/pstore/ 2>/dev/null | grep -q . || return 0
+	set -- /sys/fs/pstore/*
+	[ -f "$1" ] || return 0
 
 	boot_id="$(cut -c1-8 /proc/sys/kernel/random/boot_id 2>/dev/null)"
 	dir="/root/pstore/$(date +%Y%m%d-%H%M%S)${boot_id:+-$boot_id}"
-	mkdir -p "$dir"
-	cp /sys/fs/pstore/* "$dir/" 2>/dev/null
-	rm -f /sys/fs/pstore/*
+	mkdir -p /root/pstore && mkdir "$dir" || return 1
+	cp "$@" "$dir/" || return 1
+	rm -f "$@"
 	logger -t pstore-archive "crash dumps archived to $dir"
 
-	# keep the newest 20 archives - flash space over unbounded history
-	for d in $(ls -dt /root/pstore/*/ 2>/dev/null | tail -n +21); do
-		rm -rf "$d"
-	done
+	rotate_archives "$dir"
 }
