@@ -5,7 +5,9 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=cpufreq
+PKG_VERSION:=20261220
 PKG_RELEASE:=1
+PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -18,13 +20,17 @@ endef
 define Build/Compile
 endef
 
+define Package/cpufreq/conffiles
+/etc/config/cpufreq
+endef
+
 define Package/cpufreq/install
 	$(INSTALL_DIR) $(1)/etc/config
-	$(INSTALL_CONF) $(CURDIR)/files/cpufreq.config $(1)/etc/config/cpufreq
+	$(INSTALL_CONF) ./files/cpufreq.config $(1)/etc/config/cpufreq
 	$(INSTALL_DIR) $(1)/etc/init.d
-	$(INSTALL_BIN) $(CURDIR)/files/cpufreq.init $(1)/etc/init.d/cpufreq
+	$(INSTALL_BIN) ./files/cpufreq.init $(1)/etc/init.d/cpufreq
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
-	$(INSTALL_BIN) $(CURDIR)/files/cpufreq.uci $(1)/etc/uci-defaults/10-cpufreq
+	$(INSTALL_BIN) ./files/cpufreq.uci $(1)/etc/uci-defaults/10-cpufreq
 endef
 
 $(eval $(call BuildPackage,cpufreq))
