@@ -1,0 +1,137 @@
+From: Enceka <enceka@yeah.net>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] wifi: mac80211: notify drivers about intra-BSS forwarding
+
+Report authorized intra-BSS unicast traffic and BSS isolation changes to
+drivers that implement these callbacks. Keep skb ownership with
+mac80211.
+
+Merged from:
+  601-wifi-mac80211-add-intra-bss-offload-hooks.patch
+  pbs05/ponwrt 181100b18220f01e50eee3b9de1a668db76a4396
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -4866,6 +4866,12 @@
+ 				  u32 value);
+ 	int (*set_rts_threshold)(struct ieee80211_hw *hw, int radio_idx,
+ 				 u32 value);
++	void (*intra_bss_offload)(struct ieee80211_hw *hw,
++				  struct ieee80211_vif *vif, struct sk_buff *skb,
++				  struct ieee80211_sta *ssta,
++				  struct ieee80211_sta *dsta);
++	void (*bss_isolate_changed)(struct ieee80211_hw *hw,
++				    struct ieee80211_vif *vif, bool isolate);
+ 	int (*sta_add)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 		       struct ieee80211_sta *sta);
+ 	int (*sta_remove)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+--- a/net/mac80211/cfg.c
++++ b/net/mac80211/cfg.c
+@@ -3537,10 +3537,15 @@
+ 	}
+ 
+ 	if (params->ap_isolate >= 0) {
++		bool was_isolated;
++
++		was_isolated = sdata->flags & IEEE80211_SDATA_DONT_BRIDGE_PACKETS;
+ 		if (params->ap_isolate)
+ 			sdata->flags |= IEEE80211_SDATA_DONT_BRIDGE_PACKETS;
+ 		else
+ 			sdata->flags &= ~IEEE80211_SDATA_DONT_BRIDGE_PACKETS;
++		if (was_isolated != !!params->ap_isolate)
++			drv_bss_isolate_changed(sdata->local, sdata, params->ap_isolate);
+ 		ieee80211_check_fast_rx_iface(sdata);
+ 	}
+ 
+--- a/net/mac80211/driver-ops.h
++++ b/net/mac80211/driver-ops.h
+@@ -38,6 +38,35 @@
+ 	local->ops->tx(&local->hw, control, skb);
+ }
+ 
++static inline void
++drv_intra_bss_offload(struct ieee80211_local *local,
++		      struct ieee80211_sub_if_data *sdata, struct sk_buff *skb,
++		      struct sta_info *ssta, struct sta_info *dsta)
++{
++	if (!local->ops->intra_bss_offload || !ssta || !dsta ||
++	    !test_sta_flag(ssta, WLAN_STA_AUTHORIZED) ||
++	    !test_sta_flag(dsta, WLAN_STA_AUTHORIZED) ||
++	    (sdata->flags & IEEE80211_SDATA_DONT_BRIDGE_PACKETS))
++		return;
++
++	trace_drv_intra_bss_offload(local, sdata);
++	local->ops->intra_bss_offload(&local->hw, &sdata->vif, skb,
++				     &ssta->sta, &dsta->sta);
++	trace_drv_return_void(local);
++}
++
++static inline void
++drv_bss_isolate_changed(struct ieee80211_local *local,
++			struct ieee80211_sub_if_data *sdata, bool isolate)
++{
++	if (!local->ops->bss_isolate_changed)
++		return;
++
++	trace_drv_bss_isolate_changed(local, sdata);
++	local->ops->bss_isolate_changed(&local->hw, &sdata->vif, isolate);
++	trace_drv_return_void(local);
++}
++
+ static inline void drv_sync_rx_queues(struct ieee80211_local *local,
+ 				      struct sta_info *sta)
+ {
+--- a/net/mac80211/rx.c
++++ b/net/mac80211/rx.c
+@@ -2938,6 +2938,8 @@
+ 			   !ether_addr_equal(ehdr->h_dest, ehdr->h_source)) {
+ 			dsta = sta_info_get(sdata, ehdr->h_dest);
+ 			if (dsta) {
++				drv_intra_bss_offload(rx->local, sdata, skb, rx->sta,
++						      dsta);
+ 				/*
+ 				 * The destination station is associated to
+ 				 * this AP (in this VLAN), so send the frame
+@@ -5107,10 +5109,15 @@
+ 		struct sk_buff *xmit_skb = NULL;
+ 		if (is_multicast_ether_addr(da)) {
+ 			xmit_skb = skb_copy(skb, GFP_ATOMIC);
+-		} else if (!ether_addr_equal(da, sa) &&
+-			   sta_info_get(rx->sdata, da)) {
+-			xmit_skb = skb;
+-			skb = NULL;
++		} else if (!ether_addr_equal(da, sa)) {
++			struct sta_info *dsta = sta_info_get(rx->sdata, da);
++
++			if (dsta) {
++				drv_intra_bss_offload(rx->local, rx->sdata, skb,
++						      rx->sta, dsta);
++				xmit_skb = skb;
++				skb = NULL;
++			}
+ 		}
+ 
+ 		if (xmit_skb) {
+--- a/net/mac80211/trace.h
++++ b/net/mac80211/trace.h
+@@ -709,6 +709,18 @@
+ 	)
+ );
+ 
++DEFINE_EVENT(local_sdata_evt, drv_intra_bss_offload,
++	     TP_PROTO(struct ieee80211_local *local,
++		      struct ieee80211_sub_if_data *sdata),
++	     TP_ARGS(local, sdata)
++);
++
++DEFINE_EVENT(local_sdata_evt, drv_bss_isolate_changed,
++	     TP_PROTO(struct ieee80211_local *local,
++		      struct ieee80211_sub_if_data *sdata),
++	     TP_ARGS(local, sdata)
++);
++
+ DEFINE_EVENT(local_sdata_evt, drv_hw_scan,
+ 	TP_PROTO(struct ieee80211_local *local,
+ 		 struct ieee80211_sub_if_data *sdata),
