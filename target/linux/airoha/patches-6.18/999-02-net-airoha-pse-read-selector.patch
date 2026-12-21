@@ -1,0 +1,30 @@
+From: Huajin Wang <7976028+excelwang@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] net: airoha: issue a fresh PSE reservation read command
+
+Write only the port and queue selectors when reading reserved pages so
+stale command bits cannot affect the next read.
+
+Merged from:
+  999-02-net-airoha-pse-read-selector.patch
+  pbs05/ponwrt 1505da9df2dc9ba69364d0589bfbe36668fecd91
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -269,10 +269,10 @@
+ static u32 airoha_fe_get_pse_queue_rsv_pages(struct airoha_eth *eth,
+ 					     u32 port, u32 queue)
+ {
+-	airoha_fe_rmw(eth, REG_FE_PSE_QUEUE_CFG_WR,
+-		      PSE_CFG_PORT_ID_MASK | PSE_CFG_QUEUE_ID_MASK,
+-		      FIELD_PREP(PSE_CFG_PORT_ID_MASK, port) |
+-		      FIELD_PREP(PSE_CFG_QUEUE_ID_MASK, queue));
++	/* A read command contains only the port and queue selectors. */
++	airoha_fe_wr(eth, REG_FE_PSE_QUEUE_CFG_WR,
++		     FIELD_PREP(PSE_CFG_PORT_ID_MASK, port) |
++		     FIELD_PREP(PSE_CFG_QUEUE_ID_MASK, queue));
+ 
+ 	return airoha_fe_get(eth, REG_FE_PSE_QUEUE_CFG_VAL,
+ 			     PSE_CFG_OQ_RSV_MASK);

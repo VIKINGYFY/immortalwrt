@@ -1,0 +1,163 @@
+From: Huajin Wang <7976028+excelwang@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] net: airoha: preserve busy TX frames and count software drops
+
+Check ring capacity before modifying a frame. Keep ownership with the
+caller when the queue is busy and charge dropped frames to the sending
+device.
+
+Merged from:
+  999-01-net-airoha-preserve-busy-tx-frames.patch
+  pbs05/ponwrt dae62bd6939b0aa4832e619b6e0de08f5409b27f
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -2897,7 +2897,7 @@
+ 	return queue < netdev->num_tx_queues ? queue : 0;
+ }
+ 
+-static u32 airoha_get_dsa_tag(struct sk_buff *skb, struct net_device *dev)
++static int airoha_get_dsa_tag(struct sk_buff *skb, struct net_device *dev)
+ {
+ #if IS_ENABLED(CONFIG_NET_DSA)
+ 	struct ethhdr *ehdr;
+@@ -2910,8 +2910,10 @@
+ 	if (dev->dsa_ptr->tag_ops->proto != DSA_TAG_PROTO_MTK)
+ 		return 0;
+ 
++	if (!pskb_may_pull(skb, ETH_HLEN + MTK_HDR_LEN))
++		return -EINVAL;
+ 	if (skb_cow_head(skb, 0))
+-		return 0;
++		return -ENOMEM;
+ 
+ 	ehdr = (struct ethhdr *)skb->data;
+ 	tag = be16_to_cpu(ehdr->h_proto);
+@@ -3031,7 +3033,7 @@
+ 	const struct airoha_pon_ctrl_tx_info *ctrl)
+ {
+ 	bool pon = test_bit(AIROHA_DEV_F_PON, &dev->flags);
+-	u32 nr_frags, pon_tag, tag, msg0, msg1, len;
++	u32 nr_frags, pon_tag, msg0, msg1, len;
+ 	/* QDMA maps every buffer, including PON control frames, on eth->dev. */
+ 	struct device *dma_dev = dev->eth->dev;
+ 	bool pon_data = !ctrl && pon;
+@@ -3049,6 +3051,30 @@
+ 	qdma = rcu_dereference(dev->qdma);
+ 	qid = airoha_qdma_get_txq(qdma, skb_get_queue_mapping(skb));
+ 
++	q = &qdma->q_tx[qid];
++	if (WARN_ON_ONCE(!q->ndesc))
++		goto error;
++
++	spin_lock_bh(&q->lock);
++
++	if (q->flushing)
++		goto error_unlock;
++
++	/* A busy ring returns the original frame to the qdisc for retry. */
++	txq = skb_get_tx_queue(owner_netdev, skb);
++	nr_frags = 1 + skb_shinfo(skb)->nr_frags;
++
++	if (q->queued + nr_frags >= q->ndesc) {
++		if (pon_data)
++			atomic64_inc(&dev->pon_stats.tx_busy);
++		netif_tx_stop_queue(txq);
++		q->txq_stopped = true;
++		spin_unlock_bh(&q->lock);
++		rcu_read_unlock();
++
++		return NETDEV_TX_BUSY;
++	}
++
+ 	pon_tag = READ_ONCE(dev->pon_qdma_tag);
+ 	if (ctrl) {
+ 		/* Control frames use dedicated OAM and OMCC descriptor mappings. */
+@@ -3073,7 +3099,7 @@
+ 			pon_tag = airoha_pon_select_flow(dev, skb);
+ 		if (!(pon_tag & AIROHA_PON_QDMA_VALID)) {
+ 			atomic64_inc(&dev->pon_stats.tx_no_mapping);
+-			goto error;
++			goto error_unlock;
+ 		}
+ 		channel = FIELD_GET(AIROHA_PON_QDMA_TCONT_MASK, pon_tag);
+ 		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
+@@ -3091,7 +3117,10 @@
+ 		 */
+ 		nboq = channel;
+ 	} else {
+-		tag = airoha_get_dsa_tag(skb, owner_netdev);
++		int tag = airoha_get_dsa_tag(skb, owner_netdev);
++
++		if (tag < 0)
++			goto error_unlock;
+ 		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
+ 				  qid / AIROHA_NUM_QOS_QUEUES) |
+ 		       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
+@@ -3107,7 +3136,7 @@
+ 	/* TSO: fill MSS info in tcp checksum field */
+ 	if (!ctrl && skb_is_gso(skb)) {
+ 		if (skb_cow_head(skb, 0))
+-			goto error;
++			goto error_unlock;
+ 
+ 		if (skb_shinfo(skb)->gso_type & (SKB_GSO_TCPV4 |
+ 						 SKB_GSO_TCPV6)) {
+@@ -3130,42 +3159,13 @@
+ 	if (ctrl)
+ 		msg1 |= QDMA_ETH_TXMSG_NO_DROP;
+ 
+-	/* Pad PON data frames to ETH_ZLEN before entering QDMA. */
+-	if (pon_data && unlikely(skb->len < ETH_ZLEN)) {
+-		if (skb_put_padto(skb, ETH_ZLEN)) {
+-			atomic64_inc(&dev->pon_stats.tx_dropped);
+-			owner_netdev->stats.tx_dropped++;
+-			rcu_read_unlock();
+-			return NETDEV_TX_OK;
+-		}
+-	}
+-
+-	q = &qdma->q_tx[qid];
+-	if (WARN_ON_ONCE(!q->ndesc))
+-		goto error;
+-
+-	spin_lock_bh(&q->lock);
+-
+-	if (q->flushing)
++	if (pon_data && unlikely(skb->len < ETH_ZLEN) &&
++	    __skb_put_padto(skb, ETH_ZLEN, false))
+ 		goto error_unlock;
+ 
+-	/* skb->dev identifies the pon, omci, or oam netdev owning the BQL queue. */
+-	skb->dev = owner_netdev;
+-	txq = skb_get_tx_queue(owner_netdev, skb);
++	/* Header pulls and padding can reduce the fragment count. */
+ 	nr_frags = 1 + skb_shinfo(skb)->nr_frags;
+-
+-	if (q->queued + nr_frags >= q->ndesc) {
+-		/* not enough space in the queue */
+-		if (pon_data)
+-			atomic64_inc(&dev->pon_stats.tx_busy);
+-		netif_tx_stop_queue(txq);
+-		q->txq_stopped = true;
+-		spin_unlock_bh(&q->lock);
+-		rcu_read_unlock();
+-
+-		return NETDEV_TX_BUSY;
+-	}
+-
++	skb->dev = owner_netdev;
+ 	e = list_first_entry(&q->tx_list, struct airoha_queue_entry,
+ 			     list);
+ 	len = skb_headlen(skb);
+@@ -3254,7 +3254,7 @@
+ 	if (pon_data)
+ 		atomic64_inc(&dev->pon_stats.tx_dropped);
+ 	dev_kfree_skb_any(skb);
+-	owner_netdev->stats.tx_dropped++;
++	dev_core_stats_tx_dropped_inc(owner_netdev);
+ 	rcu_read_unlock();
+ 
+ 	return NETDEV_TX_OK;

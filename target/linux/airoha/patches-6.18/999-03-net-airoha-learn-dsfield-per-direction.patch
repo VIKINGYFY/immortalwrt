@@ -1,0 +1,110 @@
+From: pbs05 <27010143+pbs05@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] net: airoha: learn the DS field when each direction binds
+
+Read the IPv4 or IPv6 DS field from the packet that binds each PPE
+direction. Account for VLAN and PPPoE headers and preserve the wireless
+queue metadata.
+
+Merged from:
+  999-03-net-airoha-learn-dsfield-per-direction.patch
+  pbs05/ponwrt d7e801c2e00ff07f141c836a46bd71fe1cbb3fdb
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -5,7 +5,10 @@
+  */
+ 
+ #include <linux/airoha-eth.h>
++#include <linux/if_pppox.h>
++#include <linux/if_vlan.h>
+ #include <linux/ip.h>
++#include <linux/ppp_defs.h>
+ #include <linux/jhash.h>
+ #include <linux/seq_file.h>
+ #include <linux/ipv6.h>
+@@ -1194,6 +1197,73 @@
+ static bool airoha_ppe_fin_data_skb(struct sk_buff *skb,
+ 				    const struct airoha_foe_entry *hwe);
+ 
++/* Each direction reaches the PPE bind threshold on its own RX packet.
++ * Ethernet RX has pulled the MAC header, while WED still includes it.
++ */
++static int airoha_ppe_dsfield(const struct sk_buff *skb)
++{
++	int offset = skb_mac_offset(skb) + ETH_HLEN;
++	__be16 proto = eth_hdr(skb)->h_proto;
++	u8 ip[2];
++	int i;
++
++	for (i = 0; i < 2 && eth_type_vlan(proto); i++) {
++		struct vlan_hdr vlan;
++
++		if (skb_copy_bits(skb, offset, &vlan, sizeof(vlan)))
++			return -EINVAL;
++		proto = vlan.h_vlan_encapsulated_proto;
++		offset += VLAN_HLEN;
++	}
++
++	if (proto == htons(ETH_P_PPP_SES)) {
++		__be16 ppp;
++
++		offset += PPPOE_SES_HLEN;
++		if (skb_copy_bits(skb, offset - sizeof(ppp), &ppp, sizeof(ppp)))
++			return -EINVAL;
++		if (ppp == htons(PPP_IP))
++			proto = htons(ETH_P_IP);
++		else if (ppp == htons(PPP_IPV6))
++			proto = htons(ETH_P_IPV6);
++	}
++
++	if (skb_copy_bits(skb, offset, ip, sizeof(ip)))
++		return -EINVAL;
++	if (proto == htons(ETH_P_IP) && ip[0] >> 4 == 4)
++		return ip[1];
++	if (proto == htons(ETH_P_IPV6) && ip[0] >> 4 == 6)
++		return ((ip[0] & 0xf) << 4) | (ip[1] >> 4);
++
++	return -EINVAL;
++}
++
++static bool airoha_ppe_bind_qos(struct airoha_flow_table_entry *e,
++				const struct sk_buff *skb)
++{
++	struct airoha_foe_entry *entry = &e->data;
++	u32 type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1);
++	int dsfield = airoha_ppe_dsfield(skb);
++	u32 *ib2, *data;
++
++	if (dsfield < 0)
++		return false;
++
++	if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
++		ib2 = &entry->ipv6.ib2;
++		data = &entry->ipv6.data;
++	} else {
++		ib2 = &entry->ipv4.ib2;
++		data = &entry->ipv4.data;
++	}
++	u32p_replace_bits(ib2, dsfield, AIROHA_FOE_IB2_DSCP);
++	/* Wireless destinations encode their own queue and station metadata. */
++	if (e->egress_dev)
++		u32p_replace_bits(data, rt_tos2priority(dsfield) % AIROHA_NUM_QOS_QUEUES,
++				  AIROHA_FOE_QID);
++	return true;
++}
++
+ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 					struct sk_buff *skb,
+ 					u32 hash, bool rx_wlan,
+@@ -1245,6 +1315,8 @@
+ 			continue;
+ 		if (!airoha_ppe_foe_compare_entry(e, hwe))
+ 			continue;
++		if (!airoha_ppe_bind_qos(e, skb))
++			continue;
+ 
+ 		e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+ 		e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
