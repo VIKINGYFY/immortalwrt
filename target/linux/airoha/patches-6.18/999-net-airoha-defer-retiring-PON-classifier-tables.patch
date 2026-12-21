@@ -1,0 +1,73 @@
+From: rayniel <a109101894@yeah.net>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] net: airoha: defer PON classifier release for retained paths
+
+Retire the old classifier with RCU when the next table retains every
+bearer. Drain network readers before returning when hardware paths can
+disappear.
+
+Merged from:
+  999-net-airoha-defer-retiring-PON-classifier-tables.patch
+  pbs05/ponwrt 1f94fa3b57e9075f42e68d3ba41d6ca15e09fe0a
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -4300,26 +4300,53 @@
+ }
+ EXPORT_SYMBOL_GPL(airoha_eth_pon_xmit_control);
+ 
++static bool airoha_pon_paths_retained(const struct airoha_pon_flow_table *old,
++				      const struct airoha_pon_flow_table *next)
++{
++	unsigned int i, j;
++
++	if (!next)
++		return false;
++
++	/* VLAN and priority changes can share the same GEM and T-CONT. */
++	for (i = 0; i < old->count; i++) {
++		for (j = 0; j < next->count; j++)
++			if (!((old->entries[i].tag ^ next->entries[j].tag) &
++			      ~AIROHA_PON_QDMA_PBIT_MASK))
++				break;
++		if (j == next->count)
++			return false;
++	}
++	return true;
++}
++
+ static void
+ airoha_eth_pon_commit_config(struct airoha_gdm_dev *dev,
+ 			     struct airoha_pon_flow_table *table, u32 qdma_tag)
+ {
+ 	struct airoha_pon_flow_table *old;
++	bool drain;
+ 
+ 	/* PPE resolves mappings and builds FOEs under flow_offload_mutex.
+ 	 * Mapping replacement and FOE removal share one critical section.
+ 	 * Concurrent FLOW_CLS_REPLACE observes the current bearer metadata.
+-	 * synchronize_net() later drains software readers of the old table.
+ 	 */
+ 	mutex_lock(&flow_offload_mutex);
++	drain = READ_ONCE(dev->pon_qdma_tag) != 0;
+ 	old = rcu_replace_pointer(dev->pon_flow_table, table,
+ 				  lockdep_is_held(&flow_offload_mutex));
++	drain |= old && !airoha_pon_paths_retained(old, table);
+ 	WRITE_ONCE(dev->pon_qdma_tag, qdma_tag);
+ 	airoha_ppe_remove_egress_flows(dev);
+ 	mutex_unlock(&flow_offload_mutex);
+ 
+-	synchronize_net();
+-	kfree(old);
++	/* Hardware paths can be retired as soon as this call returns. */
++	if (drain) {
++		synchronize_net();
++		kfree(old);
++	} else if (old) {
++		kfree_rcu(old, rcu);
++	}
+ }
+ 
+ int airoha_eth_pon_replace_flows(
