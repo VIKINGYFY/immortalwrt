@@ -1,0 +1,50 @@
+From: Li-tian-suo <Li-tian-suo@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] mtd: spinand: support the FORESEE F35SQB002G on AN7583
+
+Register the NAND geometry and convert the three-bit ECC status to a
+corrected bit count or an uncorrectable read error.
+
+Merged from:
+  488-mtd-spinand-foresee-add-F35SQB002G.patch
+  pbs05/ponwrt 508a4731e4537ee664413480cc1dd66b762d50d8
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/mtd/nand/spi/foresee.c
++++ b/drivers/mtd/nand/spi/foresee.c
+@@ -78,6 +78,17 @@
+ 		SPINAND_PAGE_READ_FROM_CACHE_FAST_1S_1S_1S_OP(0, 1, NULL, 0, 0),
+ 		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_1S_OP(0, 1, NULL, 0, 0));
+ 
++static int f35sqb002g_ecc_get_status(struct spinand_device *spinand, u8 status)
++{
++	unsigned int code = (status >> 4) & 7;
++
++	/* Status 1 covers one to three corrected bits. Codes 2..6 report 4..8. */
++	if (code == 7)
++		return -EBADMSG;
++
++	return code ? code + 2 : 0;
++}
++
+ static const struct spinand_info foresee_spinand_table[] = {
+ 	SPINAND_INFO("F35SQA002G",
+ 		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x72, 0x72),
+@@ -99,6 +110,16 @@
+ 		     SPINAND_HAS_QE_BIT,
+ 		     SPINAND_ECCINFO(&f35sqa002g_ooblayout,
+ 				     f35sqa002g_ecc_get_status)),
++	SPINAND_INFO("F35SQB002G",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x52, 0x52),
++		     NAND_MEMORG(1, 2048, 128, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(8, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_HAS_QE_BIT,
++		     SPINAND_ECCINFO(&f35sqa002g_ooblayout,
++				     f35sqb002g_ecc_get_status)),
+ 	SPINAND_INFO("FS35ND01G-S1Y2",
+ 		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xea, 0x11),
+ 		     NAND_MEMORG(1, 2048, 64, 64, 1024, 20, 1, 1, 1),

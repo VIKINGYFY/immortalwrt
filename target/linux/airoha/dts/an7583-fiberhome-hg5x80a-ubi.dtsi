@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/dts-v1/;
+/memreserve/ 0x80000000 0x200000;
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include "an7583.dtsi"
+
+/ {
+	aliases {
+		serial0 = &uart1;
+	};
+
+	chosen {
+		rootdisk = <&ubi_fit>;
+		bootargs = "console=ttyS0,115200 earlycon swiotlb=noforce rootwait";
+		stdout-path = "serial0:115200n8";
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x20000000>;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+		led_los: los {
+			label = "green:los";
+			function = LED_FUNCTION_WAN;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&an7583_pinctrl 33 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "pon0-los";
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		button-reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&an7583_pinctrl 35 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+	};
+};
+
+&an7583_pinctrl {
+	gpio-ranges = <&an7583_pinctrl 0 2 53>;
+	pon_pins: pon-pins {
+		mux {
+			function = "pon";
+			groups = "pon_tx_disable_gpio";
+		};
+	};
+
+	mdio0_pins: mdio0-pins {
+		mux {
+			function = "mdio";
+			groups = "mdio";
+		};
+
+		conf {
+			pins = "mdio_0";
+			output-high;
+		};
+	};
+
+	i2c0_pins: i2c0-pins {
+		mux {
+			function = "i2c";
+			groups = "i2c0";
+		};
+	};
+
+	spi_pins: spi-pins {
+		mux {
+			function = "spi";
+			groups = "spi";
+		};
+	};
+};
+
+&snfi {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&spi_pins>;
+};
+
+&spi_nand {
+	status = "okay";
+	partitions: partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		partition@0 {
+			label = "bl2";
+			reg = <0x0 0x20000>;
+			read-only;
+		};
+
+		partition@20000 {
+			label = "ubi";
+			reg = <0x20000 0xe6e0000>;
+			compatible = "linux,ubi";
+			volumes {
+				ubi-volume-bosa {
+					volname = "bosa";
+					nvmem-layout {
+						compatible = "fixed-layout";
+						#address-cells = <1>;
+						#size-cells = <1>;
+						bosa_calibration: calibration@0 {
+							reg = <0x0 0x800>;
+						};
+					};
+
+				};
+
+				ubi-volume-ri {
+					volname = "ri";
+					nvmem-layout {
+						compatible = "fixed-layout";
+						#address-cells = <1>;
+						#size-cells = <1>;
+						fh_base_mac: mac-address@0 {
+							reg = <0x0 0x6>;
+						};
+
+						fh_lan_mac: mac-address@6 {
+							reg = <0x6 0x6>;
+						};
+
+						fh_pon_serial: pon-serial@c {
+							reg = <0xc 0x8>;
+						};
+
+						fh_pon_mac: mac-address@14 {
+							reg = <0x14 0x6>;
+						};
+					};
+
+				};
+
+				ubi_fit: ubi-volume-fit {
+					volname = "fit";
+				};
+			};
+
+		};
+
+		partition@e700000 {
+			label = "factory";
+			reg = <0xe700000 0x500000>;
+			read-only;
+		};
+
+		partition@ec00000 {
+			label = "bosacal";
+			reg = <0xec00000 0x20000>;
+			read-only;
+		};
+
+		partition@ec20000 {
+			label = "identity";
+			reg = <0xec20000 0x20000>;
+			read-only;
+		};
+	};
+};
+
+&i2c0 {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c0_pins>;
+	bosa: optical-front-end@51 {
+		compatible = "fiberhome,hg5x-bosa", "airoha,paged-bosa";
+		reg = <0x51>;
+		fiberhome,ben-active-high;
+		tx-disable-gpios = <&an7583_pinctrl 15 GPIO_ACTIVE_HIGH>;
+		nvmem-cells = <&bosa_calibration>;
+		nvmem-cell-names = "calibration";
+		status = "okay";
+	};
+};
+
+&i2c1 {
+	status = "disabled";
+};
+
+&usb_phy {
+	status = "okay";
+};
+
+&usb0 {
+	status = "okay";
+};
+
+&mdio_0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mdio0_pins>;
+	yt8821: ethernet-phy@7 {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0x7>;
+	};
+};
+
+&switch {
+	status = "okay";
+};
+
+&gsw_port2 {
+	status = "okay";
+	label = "lan2";
+};
+
+&gsw_phy2 {
+	status = "okay";
+	interrupts = <2>;
+};
+
+&gsw_port3 {
+	status = "okay";
+	label = "lan3";
+};
+
+&gsw_phy3 {
+	status = "okay";
+	interrupts = <3>;
+};
+
+&gsw_port4 {
+	status = "okay";
+	label = "lan4";
+};
+
+&gsw_phy4 {
+	status = "okay";
+	interrupts = <4>;
+};
+
+&gdm3 {
+	status = "okay";
+	openwrt,netdev-name = "lan1";
+	phy-handle = <&yt8821>;
+	phy-mode = "2500base-x";
+	nvmem-cells = <&fh_lan_mac>;
+	nvmem-cell-names = "mac-address";
+};
+
+&gdm1 {
+	status = "okay";
+	nvmem-cells = <&fh_base_mac>;
+	nvmem-cell-names = "mac-address";
+};
+
+&eth {
+	status = "okay";
+};
+
+&npu {
+	firmware-name = "airoha/an7583_npu_rv32_clanker.bin",
+			"airoha/an7583_npu_data_clanker.bin";
+	status = "okay";
+};
+
+&pon_pcs {
+	status = "okay";
+};
+
+&eth_pcs {
+	status = "okay";
+};
+
+&xpon_mac {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pon_pins>;
+	optical-front-end = <&bosa>;
+	data-path = <&gdm2>;
+	nvmem-cells = <&fh_pon_serial>;
+	nvmem-cell-names = "pon-serial";
+	status = "okay";
+};
+
+&gdm2 {
+	airoha,pon-data-path;
+	status = "okay";
+	nvmem-cells = <&fh_pon_mac>;
+	nvmem-cell-names = "mac-address";
+};
+
+&cpu0 {
+	/delete-property/ operating-points-v2;
+};
+
+&cpu1 {
+	/delete-property/ operating-points-v2;
+};
+
+&cpufreq {
+	/delete-property/ operating-points-v2;
+	status = "disabled";
+};
