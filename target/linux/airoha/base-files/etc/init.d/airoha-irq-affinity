@@ -1,0 +1,29 @@
+#!/bin/sh /etc/rc.common
+
+# Packet steering reads the IRQ placement at START=25.
+START=24
+
+start() {
+	local irq bank cpu first targets
+	[ "$(cat /sys/devices/system/cpu/cpu1/online)" = 1 ] || return 0
+
+	# The driver assigns four consecutive interrupt banks to each QDMA.
+	targets="$(awk '$NF ~ /^airoha_eth\.[0-7]$/ {
+		sub(/:$/, "", $1)
+		sub(/^airoha_eth\./, "", $NF)
+		print $1, int($NF / 4)
+	}' /proc/interrupts)"
+	[ -n "$targets" ] || return 0
+
+	# Preserve an existing split across CPUs.
+	while read -r irq bank; do
+		read -r cpu < "/proc/irq/$irq/effective_affinity_list" || return 0
+		[ "$cpu" = "${first:=$cpu}" ] || return 0
+	done <<-IRQS
+	$targets
+	IRQS
+
+	echo "$targets" | while read -r irq bank; do
+		echo "$bank" > "/proc/irq/$irq/smp_affinity_list"
+	done
+}

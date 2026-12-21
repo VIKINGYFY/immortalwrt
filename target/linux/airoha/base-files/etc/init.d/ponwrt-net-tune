@@ -1,0 +1,23 @@
+#!/bin/sh /etc/rc.common
+
+# Apply memory-based defaults before sysctl loads local overrides.
+START=10
+
+start() {
+	local mem tier
+	mem="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)"
+	if [ "$mem" -lt 358400 ]; then
+		tier=1
+	elif [ "$mem" -lt 786432 ]; then
+		tier=2
+	else
+		tier=4
+	fi
+
+	local max=$((tier * 1048576)) tcp=$((tier * 4194304))
+	[ "$tcp" -le 12582912 ] || tcp=12582912
+	sysctl -qw "net.core.netdev_max_backlog=$((tier * 2048))" \
+		"net.core.rmem_max=$max" "net.core.wmem_max=$max" \
+		"net.ipv4.tcp_rmem=4096 131072 $tcp" \
+		"net.ipv4.tcp_wmem=4096 16384 $tcp"
+}
