@@ -135,7 +135,7 @@ airoha_require_ubi_layout()
 	}
 
 	for volume in fip ubootenv ubootenv2 "$@"; do
-		if ! nand_find_volume "$ubidev" "$volume" >/dev/null; then
+		if [ -z "$(nand_find_volume "$ubidev" "$volume")" ]; then
 			echo "UBI base volume $volume is missing; repair the layout from U-Boot recovery."
 			return 1
 		fi
@@ -155,7 +155,9 @@ platform_check_image() {
 
 	case "$board" in
 	gemtek,xg2010g|\
+	fiberhome,an4475-g2|\
 	fiberhome,hg5382a|\
+	fiberhome,hg5385f-ct|\
 	fiberhome,hg5585f-ct|\
 	fiberhome,hg5585f-cu|\
 	unionman,ung00a|\
@@ -187,7 +189,9 @@ platform_do_upgrade() {
 			fit_do_upgrade "$1"
 			;;
 		gemtek,xg2010g|\
+		fiberhome,an4475-g2|\
 		fiberhome,hg5382a|\
+		fiberhome,hg5385f-ct|\
 		fiberhome,hg5585f-ct|\
 		fiberhome,hg5585f-cu|\
 		unionman,ung00a|\
