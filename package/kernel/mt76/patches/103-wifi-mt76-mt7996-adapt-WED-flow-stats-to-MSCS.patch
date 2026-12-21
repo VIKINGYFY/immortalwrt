@@ -1,12 +1,14 @@
 From: Felix Fietkau <nbd@nbd.name>
-Date: Mon, 14 Dec 2026 06:53:21 +0800
-Subject: [PATCH] wifi: mt76: mt7996: adapt WED flow stats to MSCS
+Date: Mon, 21 Dec 2026 21:19:01 +0800
+Subject: [PATCH] wifi: mt76: mt7996: report WED activity to MSCS
 
-The WED callback returns the last-use timestamp and accepts a const
-match argument. Use the more recent matching timestamp from TX or RX.
-Convert it to seconds of inactivity for the local mac80211 callback.
+Refresh the flow callbacks for mt76 ddead0a7. Compare the last use of
+both WED directions and report the shorter idle period to mac80211.
+Keep the const match argument expected by the local WED provider.
 
 Merged from:
+  103-wifi-mt76-mt7996-adapt-WED-flow-stats-to-MSCS.patch
+    wifi: mt76: mt7996: adapt WED flow stats to MSCS
   2086e7be1dd
   103-wifi-mt76-mt7996-follow-the-flow-stats-callback-of-W.patch
     wifi: mt76: mt7996: follow the flow stats callback of WED
@@ -16,7 +18,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -3147,9 +3147,10 @@
+@@ -3282,9 +3282,10 @@
   * so the comparison skips the fields that the entry does not carry.
   */
  static bool
@@ -29,7 +31,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	struct cfg80211_flow_info ref = {
  		.key = *m->key,
  		.present = m->fields,
-@@ -3210,24 +3211,30 @@
+@@ -3345,24 +3346,30 @@
  	struct mt7996_dev *dev = mt7996_hw_dev(hw);
  	struct mtk_wed_device *rx_wed = &dev->mt76.mmio.wed;
  	struct mtk_wed_device *wed;
