@@ -31,9 +31,9 @@ mgmt() {
 # this unit's BLE MAC, as six hex bytes
 ble_mac() {
 	local mtd addr
-	mtd=$(grep -i '"0:art"' /proc/mtd | cut -d: -f1)
+	mtd=$(find_mtd_chardev 0:art)
 	[ -n "$mtd" ] || return 1
-	addr=$(hexdump -s 0x40 -n 6 -e '6/1 "%02x "' "/dev/$mtd" 2>/dev/null)
+	addr=$(hexdump -s 0x40 -n 6 -e '6/1 "%02x "' "$mtd" 2>/dev/null)
 	case "$addr" in
 	""|"ff ff ff ff ff ff"*|"00 00 00 00 00 00"*) return 1 ;;
 	esac
@@ -186,10 +186,7 @@ if [ ! -s "$PSR" ]; then
 fi
 
 # The BD address as its PS key wants it: 00:LAP-hi, LAP-lo, 00:UAP, NAP.
-# ART: "0:ART" in 25.12's device tree, "0:art" in main's
-art=0:ART
-grep -q '"0:art"' /proc/mtd && art=0:art
-base=$(mtd_get_mac_binary "$art" "$MAC_OFFSET")
+base=$(mtd_get_mac_binary 0:art "$MAC_OFFSET")
 bd=$(macaddr_add "$base" -2)
 set -- $(echo "$bd" | tr ':' ' ')
 bdwords="00$4 $5$6 00$3 $1$2"
