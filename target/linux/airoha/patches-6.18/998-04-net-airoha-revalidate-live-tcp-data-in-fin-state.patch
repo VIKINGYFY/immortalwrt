@@ -1,0 +1,195 @@
+From: Enceka <enceka@yeah.net>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] net: airoha: revalidate TCP data in PPE FIN entries
+
+Recognize new data on TCP entries in FIN state and revalidate the cached
+flow before reusing a hardware entry.
+
+Merged from:
+  998-04-net-airoha-revalidate-live-tcp-data-in-fin-state.patch
+  pbs05/ponwrt 181100b18220f01e50eee3b9de1a668db76a4396
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -10,6 +10,8 @@
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/rhashtable.h>
++#include <linux/tcp.h>
++#include <net/ip.h>
+ #include <net/ipv6.h>
+ #include <net/pkt_cls.h>
+ #include <net/route.h>
+@@ -1152,9 +1154,13 @@
+ 	return 0;
+ }
+ 
++static bool airoha_ppe_fin_data_skb(struct sk_buff *skb,
++				    const struct airoha_foe_entry *hwe);
++
+ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 					struct sk_buff *skb,
+-					u32 hash, bool rx_wlan)
++					u32 hash, bool rx_wlan,
++					bool fin_relearn)
+ {
+ 	struct airoha_flow_table_entry *e;
+ 	struct airoha_foe_bridge br = {};
+@@ -1172,6 +1178,8 @@
+ 	state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
+ 	if (state == AIROHA_FOE_STATE_BIND)
+ 		goto unlock;
++	if (fin_relearn && !airoha_ppe_fin_data_skb(skb, hwe))
++		goto unlock;
+ 
+ 	/* Native L2B uses its learned key, not an IPv4/L4 software hash bucket. */
+ 	if (airoha_is_7581(ppe->eth) &&
+@@ -1182,6 +1190,8 @@
+ 	index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
+ 	hlist_for_each_entry_safe(e, n, &ppe->foe_flow[index], list) {
+ 		if (e->type == FLOW_TYPE_L2_SUBFLOW) {
++			if (fin_relearn)
++				continue;
+ 			state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
+ 			if (state != AIROHA_FOE_STATE_BIND) {
+ 				e->hash = 0xffff;
+@@ -1190,6 +1200,9 @@
+ 			continue;
+ 		}
+ 
++		if (fin_relearn && ((hwe->ib1 ^ e->data.ib1) &
++				    AIROHA_FOE_IB1_BIND_PACKET_TYPE))
++			continue;
+ 		if (!airoha_ppe_foe_compare_entry(e, hwe))
+ 			continue;
+ 
+@@ -1203,6 +1216,8 @@
+ 
+ 	if (commit_done)
+ 		goto unlock;
++	if (fin_relearn)
++		goto unlock;
+ 
+ 	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) != PPE_PKT_TYPE_BRIDGE)
+ 		goto unlock;
+@@ -2103,8 +2118,80 @@
+ 	}
+ }
+ 
+-void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+-			  u16 hash, bool rx_wlan)
++static bool airoha_ppe_fin_data_skb(struct sk_buff *skb,
++				    const struct airoha_foe_entry *hwe)
++{
++	struct ethhdr ethernet_buffer, *ethernet;
++	struct ipv6hdr ipv6_buffer, *ipv6;
++	struct tcphdr tcp_buffer, *tcp;
++	struct iphdr ipv4_buffer, *ipv4;
++	unsigned int offset = ETH_HLEN;
++	unsigned int length, header_length;
++	u32 type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1);
++	u16 source_port, destination_port;
++	unsigned int index;
++
++	if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1) != AIROHA_FOE_STATE_FIN ||
++	    hwe->ib1 & AIROHA_FOE_IB1_BIND_UDP)
++		return false;
++
++	ethernet = skb_header_pointer(skb, 0, sizeof(ethernet_buffer),
++				      &ethernet_buffer);
++	if (!ethernet)
++		return false;
++	if (ethernet->h_proto == htons(ETH_P_IP)) {
++		ipv4 = skb_header_pointer(skb, offset, sizeof(ipv4_buffer),
++					  &ipv4_buffer);
++		if (type != PPE_PKT_TYPE_IPV4_HNAPT ||
++		    !ipv4 || ipv4->version != 4 || ipv4->ihl < 5 ||
++		    ipv4->protocol != IPPROTO_TCP || ip_is_fragment(ipv4))
++			return false;
++		if (ntohl(ipv4->saddr) != hwe->ipv4.orig_tuple.src_ip ||
++		    ntohl(ipv4->daddr) != hwe->ipv4.orig_tuple.dest_ip)
++			return false;
++		source_port = hwe->ipv4.orig_tuple.src_port;
++		destination_port = hwe->ipv4.orig_tuple.dest_port;
++		header_length = ipv4->ihl * 4;
++		length = ntohs(ipv4->tot_len);
++		if (length < header_length || length > skb->len - offset)
++			return false;
++		offset += header_length;
++		length -= header_length;
++	} else if (ethernet->h_proto == htons(ETH_P_IPV6)) {
++		ipv6 = skb_header_pointer(skb, offset, sizeof(ipv6_buffer),
++					  &ipv6_buffer);
++		if (type != PPE_PKT_TYPE_IPV6_ROUTE_5T ||
++		    !ipv6 || ipv6->version != 6 ||
++		    ipv6->nexthdr != IPPROTO_TCP)
++			return false;
++		for (index = 0; index < 4; index++)
++			if (ntohl(ipv6->saddr.s6_addr32[index]) != hwe->ipv6.src_ip[index] ||
++			    ntohl(ipv6->daddr.s6_addr32[index]) != hwe->ipv6.dest_ip[index])
++				return false;
++		source_port = hwe->ipv6.src_port;
++		destination_port = hwe->ipv6.dest_port;
++		offset += sizeof(*ipv6);
++		length = ntohs(ipv6->payload_len);
++		if (!length || length > skb->len - offset)
++			return false;
++	} else {
++		return false;
++	}
++	if (length < sizeof(tcp_buffer))
++		return false;
++	tcp = skb_header_pointer(skb, offset, sizeof(tcp_buffer), &tcp_buffer);
++	if (!tcp || tcp->doff < 5 || !tcp->ack || tcp->syn || tcp->fin || tcp->rst)
++		return false;
++	if (ntohs(tcp->source) != source_port ||
++	    ntohs(tcp->dest) != destination_port)
++		return false;
++
++	return length > tcp->doff * 4;
++}
++
++static void airoha_ppe_check_skb_internal(struct airoha_ppe_dev *dev,
++					  struct sk_buff *skb, u16 hash,
++					  bool rx_wlan, bool fin_relearn)
+ {
+ 	struct airoha_ppe *ppe = dev->priv;
+ 	u32 ppe_hash_mask = airoha_ppe_get_total_num_entries(ppe) - 1;
+@@ -2119,7 +2206,26 @@
+ 		return;
+ 
+ 	ppe->foe_check_time[hash] = now;
+-	airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan);
++	airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan, fin_relearn);
++}
++
++void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++			  u16 hash, bool rx_wlan)
++{
++	airoha_ppe_check_skb_internal(dev, skb, hash, rx_wlan, false);
++}
++
++static void airoha_ppe_check_skb_reason(struct airoha_ppe_dev *dev,
++					struct sk_buff *skb, u16 hash,
++					u8 reason, u16 ingress_gem)
++{
++	struct airoha_ppe *ppe = dev->priv;
++
++	if (reason != 0x10 || ingress_gem != AIROHA_PPE_RX_GEM_NONE ||
++	    !airoha_is_7581(ppe->eth))
++		return;
++
++	airoha_ppe_check_skb_internal(dev, skb, hash, true, true);
+ }
+ 
+ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr)
+@@ -2209,6 +2315,7 @@
+ 
+ 	ppe->dev.ops.setup_tc_block_cb = airoha_ppe_setup_tc_block_cb;
+ 	ppe->dev.ops.check_skb = airoha_ppe_check_skb;
++	ppe->dev.ops.check_skb_reason = airoha_ppe_check_skb_reason;
+ 	ppe->dev.priv = ppe;
+ 	ppe->eth = eth;
+ 	eth->ppe = ppe;

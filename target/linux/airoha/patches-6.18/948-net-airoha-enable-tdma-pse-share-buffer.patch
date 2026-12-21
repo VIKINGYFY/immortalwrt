@@ -1,0 +1,43 @@
+From: PonWrt build <build@localhost>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] net: airoha: share PSE buffers for TDMA flow control
+
+Use the PSE shared buffer on EN7581 for TDMA bursts. Preserve unrelated
+packet switch settings.
+
+Source: lotusmomo/airoha_sdk@32b5aa356c2406edef8806aaf75451ff0a5286f2,
+private/fe/{fe.c,fe_reg_en7512.h,fe_ic_dis.h}.
+
+Merged from:
+  948-net-airoha-enable-tdma-pse-share-buffer.patch
+  pbs05/ponwrt 181100b18220f01e50eee3b9de1a668db76a4396
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -627,6 +627,12 @@
+ 	airoha_fe_wr(eth, REG_FE_CDM1_OQ_MAP3, BIT(28));
+ 
+ 	airoha_fe_vip_setup(eth);
++
++	/* Allow EN7581 PSE Port 7 (CDM4/TDMA) to borrow from the shared pool. */
++	if (airoha_is_7581(eth))
++		airoha_fe_clear(eth, REG_FE_PSE_FC_CFG,
++				PSE_FC_TDMA_SHARE_DIS_MASK);
++
+ 	airoha_fe_pse_ports_init(eth);
+ 
+ 	airoha_fe_set(eth, REG_GDM_MISC_CFG,
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -82,6 +82,9 @@
+ #define PSE_SHARE_USED_MTHD_MASK	GENMASK(31, 16)
+ #define PSE_SHARE_USED_HTHD_MASK	GENMASK(15, 0)
+ 
++#define REG_FE_PSE_FC_CFG		0x0098
++#define PSE_FC_TDMA_SHARE_DIS_MASK	BIT(23)
++
+ #define REG_GDM_MISC_CFG		0x0148
+ #define GDM2_RDM_ACK_WAIT_PREF_MASK	BIT(9)
+ #define GDM2_CHN_VLD_MODE_MASK		BIT(5)

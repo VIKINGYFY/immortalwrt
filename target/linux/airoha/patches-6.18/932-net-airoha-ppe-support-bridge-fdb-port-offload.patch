@@ -1,0 +1,116 @@
+From: Ziwei Wu <wuziwei518@gmail.com>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] net: airoha: resolve bridge ports for PPE egress
+
+Resolve the hardware path of a bridged destination under RCU. Hold a
+reference to the egress device while preparing DSA, GDM or wireless
+forwarding.
+
+Merged from:
+  932-net-airoha-ppe-support-bridge-fdb-port-offload.patch
+  pbs05/ponwrt 181100b18220f01e50eee3b9de1a668db76a4396
+
+Signed-off-by: Ziwei Wu <wuziwei518@gmail.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -415,6 +415,43 @@
+ 	return 0;
+ }
+ 
++static struct net_device *
++airoha_ppe_resolve_bridge_port(struct net_device *netdev,
++			       const struct airoha_flow_data *data)
++{
++	struct net_device_path_stack stack;
++	struct net_device_path_ctx ctx = {
++		.dev = netdev,
++		.num_vlans = min_t(u8, data->vlan.num, ARRAY_SIZE(ctx.vlan)),
++	};
++	struct net_device *slave_dev = NULL;
++	int i;
++
++	if (!netdev || !netif_is_bridge_master(netdev))
++		return NULL;
++
++	ether_addr_copy(ctx.daddr, data->eth.h_dest);
++	for (i = 0; i < ctx.num_vlans; i++) {
++		ctx.vlan[i].id = data->vlan.hdr[i].id;
++		ctx.vlan[i].proto = data->vlan.hdr[i].proto;
++	}
++
++	rcu_read_lock();
++	if (!dev_fill_forward_path(&ctx, &stack)) {
++		for (i = 0; i < stack.num_paths; i++) {
++			if (stack.path[i].type == DEV_PATH_BRIDGE &&
++			    i + 1 < stack.num_paths && stack.path[i + 1].dev) {
++				slave_dev = (struct net_device *)stack.path[i + 1].dev;
++				dev_hold(slave_dev);
++				break;
++			}
++		}
++	}
++	rcu_read_unlock();
++
++	return slave_dev;
++}
++
+ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 					struct airoha_foe_entry *hwe,
+ 					struct net_device *netdev, int type,
+@@ -423,11 +460,17 @@
+ 					struct airoha_gdm_dev **egress_dev)
+ {
+ 	u32 qdata = FIELD_PREP(AIROHA_FOE_SHAPER_ID, 0x7f), ports_pad, val;
+-	u32 pon_tag = 0;
+-	int wlan_etype = -EINVAL, dsa_port = airoha_get_dsa_port(&netdev);
++	struct net_device *slave_dev;
+ 	struct airoha_foe_mac_info_common *l2;
++	int wlan_etype = -EINVAL, dsa_port;
++	u32 pon_tag = 0;
+ 	u8 smac_id = 0xf;
+ 
++	slave_dev = airoha_ppe_resolve_bridge_port(netdev, data);
++	if (slave_dev)
++		netdev = slave_dev;
++	dsa_port = airoha_get_dsa_port(&netdev);
++
+ 	memset(hwe, 0, sizeof(*hwe));
+ 	*egress_dev = NULL;
+ 
+@@ -460,8 +503,11 @@
+ 			int err;
+ 			u8 pse_port, channel, priority;
+ 
+-			if (!airoha_is_valid_gdm_dev(eth, dev))
++			if (!airoha_is_valid_gdm_dev(eth, dev)) {
++				if (slave_dev)
++					dev_put(slave_dev);
+ 				return -EINVAL;
++			}
+ 			*egress_dev = dev;
+ 
+ 			port = dev->port;
+@@ -480,8 +526,11 @@
+ 			if (test_bit(AIROHA_DEV_F_PON, &dev->flags)) {
+ 				err = airoha_ppe_pon_select_flow(dev, data,
+ 								 &pon_tag);
+-				if (err)
++				if (err) {
++					if (slave_dev)
++						dev_put(slave_dev);
+ 					return err;
++				}
+ 				channel = FIELD_GET(AIROHA_PON_QDMA_TCONT_MASK,
+ 						    pon_tag);
+ 			} else {
+@@ -515,6 +564,8 @@
+ 			smac_id = port->id;
+ 		}
+ 	}
++	if (slave_dev)
++		dev_put(slave_dev);
+ 
+ 	if (is_multicast_ether_addr(data->eth.h_dest))
+ 		val |= AIROHA_FOE_IB2_MULTICAST;

@@ -1,0 +1,193 @@
+From: Enceka <enceka@yeah.net>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] net: airoha: support IPv6 intra-BSS PPE flows
+
+Handle IPv6 addresses and transport offsets when learning and committing
+direct station forwarding entries.
+
+Merged from:
+  998-11-net-airoha-extend-direct-intra-bss-offload-to-ipv6.patch
+  pbs05/ponwrt 181100b18220f01e50eee3b9de1a668db76a4396
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1520,6 +1520,7 @@
+ 
+ struct airoha_intra_key {
+ 	u32 addr[2];
++	struct in6_addr addr6[2];
+ 	u16 port[2];
+ 	u8 family;
+ 	u8 protocol;
+@@ -1550,24 +1551,51 @@
+ 	unsigned long active_jiffies;
+ };
+ 
++static bool airoha_intra_ipv6_unicast(const struct in6_addr *addr)
++{
++	return !ipv6_addr_any(addr) && !ipv6_addr_loopback(addr) &&
++	       !ipv6_addr_v4mapped(addr) && !ipv6_addr_is_multicast(addr);
++}
++
+ static bool airoha_intra_parse(struct sk_buff *skb,
+ 			       struct airoha_intra_packet *packet)
+ {
+ 	struct ethhdr ethbuf, *eth;
+ 	struct iphdr ipbuf, *ip;
++	struct ipv6hdr ip6buf, *ip6;
+ 	struct tcphdr tcpbuf, *tcp;
+ 	unsigned int offset, length, header;
+-	u32 source, dest;
++	u32 source = 0, dest = 0;
+ 	u16 sport, dport;
+ 	u8 dir;
+ 
+ 	memset(packet, 0, sizeof(*packet));
+ 	eth = skb_header_pointer(skb, 0, sizeof(ethbuf), &ethbuf);
+-	if (!eth || eth->h_proto != htons(ETH_P_IP) ||
++	if (!eth ||
+ 	    !is_valid_ether_addr(eth->h_source) ||
+ 	    !is_valid_ether_addr(eth->h_dest) ||
+ 	    ether_addr_equal(eth->h_source, eth->h_dest))
+ 		return false;
++	if (eth->h_proto == htons(ETH_P_IPV6)) {
++		ip6 = skb_header_pointer(skb, ETH_HLEN, sizeof(ip6buf), &ip6buf);
++		if (!ip6 || ip6->version != 6 || ip6->nexthdr != IPPROTO_TCP ||
++		    !airoha_intra_ipv6_unicast(&ip6->saddr) ||
++		    !airoha_intra_ipv6_unicast(&ip6->daddr) ||
++		    ipv6_addr_equal(&ip6->saddr, &ip6->daddr))
++			return false;
++		length = sizeof(*ip6) + ntohs(ip6->payload_len);
++		offset = ETH_HLEN + sizeof(*ip6);
++		if (length < sizeof(*ip6) + sizeof(*tcp) ||
++		    length > skb->len - ETH_HLEN)
++			return false;
++		dir = memcmp(&ip6->saddr, &ip6->daddr, sizeof(ip6->saddr)) > 0;
++		packet->key.addr6[dir] = ip6->saddr;
++		packet->key.addr6[dir ^ 1] = ip6->daddr;
++		packet->key.family = AF_INET6;
++		goto tcp_header;
++	}
++	if (eth->h_proto != htons(ETH_P_IP))
++		return false;
+ 	ip = skb_header_pointer(skb, ETH_HLEN, sizeof(ipbuf), &ipbuf);
+ 	if (!ip || ip->version != 4 || ip->ihl != 5 ||
+ 	    ip->protocol != IPPROTO_TCP || ip_is_fragment(ip))
+@@ -1589,23 +1617,25 @@
+ 	if (length < sizeof(*ip) + sizeof(*tcp) ||
+ 	    length > skb->len - ETH_HLEN)
+ 		return false;
++	dir = source > dest;
++	packet->key.addr[dir] = source;
++	packet->key.addr[dir ^ 1] = dest;
++	packet->key.family = AF_INET;
++tcp_header:
+ 	tcp = skb_header_pointer(skb, offset, sizeof(tcpbuf), &tcpbuf);
+ 	if (!tcp || tcp->doff < 5)
+ 		return false;
+-	header = sizeof(*ip) + tcp->doff * 4;
++	header = offset - ETH_HLEN + tcp->doff * 4;
+ 	if (header > length)
+ 		return false;
+ 	sport = ntohs(tcp->source);
+ 	dport = ntohs(tcp->dest);
+ 	if (!sport || !dport || sport == 67 || sport == 68 || sport == 5353 ||
+-	    dport == 67 || dport == 68 || dport == 5353)
++	    dport == 67 || dport == 68 || dport == 5353 ||
++	    sport == 546 || sport == 547 || dport == 546 || dport == 547)
+ 		return false;
+-	dir = source > dest || (source == dest && sport > dport);
+-	packet->key.addr[dir] = source;
+-	packet->key.addr[dir ^ 1] = dest;
+ 	packet->key.port[dir] = sport;
+ 	packet->key.port[dir ^ 1] = dport;
+-	packet->key.family = AF_INET;
+ 	packet->key.protocol = IPPROTO_TCP;
+ 	ether_addr_copy(packet->mac[dir], eth->h_source);
+ 	ether_addr_copy(packet->mac[dir ^ 1], eth->h_dest);
+@@ -1637,6 +1667,15 @@
+ 			       unsigned int dir,
+ 			       const struct airoha_foe_entry *entry)
+ {
++	if (flow->key.family == AF_INET6)
++		return FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1) ==
++			PPE_PKT_TYPE_IPV6_ROUTE_5T &&
++		       !(entry->ib1 & AIROHA_FOE_IB1_BIND_UDP) &&
++		       !memcmp(entry->ipv6.src_ip, flow->template[dir].ipv6.src_ip,
++			       sizeof(entry->ipv6.src_ip)) &&
++		       !memcmp(entry->ipv6.dest_ip, flow->template[dir].ipv6.dest_ip,
++			       sizeof(entry->ipv6.dest_ip)) &&
++		       entry->ipv6.ports == flow->template[dir].ipv6.ports;
+ 	return FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1) ==
+ 		PPE_PKT_TYPE_IPV4_HNAPT &&
+ 	       !(entry->ib1 & AIROHA_FOE_IB1_BIND_UDP) &&
+@@ -1755,6 +1794,7 @@
+ 	struct airoha_gdm_dev *egress;
+ 	struct airoha_flow_data data = {};
+ 	unsigned int peer = dir ^ 1;
++	bool ipv6 = flow->key.family == AF_INET6;
+ 	int err;
+ 
+ 	ether_addr_copy(data.eth.h_source, flow->meta.mac[dir]);
+@@ -1766,11 +1806,25 @@
+ 	    !airoha_wed_is_active(ppe->eth, info.idx))
+ 		return -EINVAL;
+ 	err = airoha_ppe_foe_entry_prepare(ppe->eth, entry, skb->dev,
++					   ipv6 ? PPE_PKT_TYPE_IPV6_ROUTE_5T :
+ 					   PPE_PKT_TYPE_IPV4_HNAPT, &data,
+ 					   IPPROTO_TCP, 0, &egress);
+ 	if (err)
+ 		return err;
+ 	entry->ib1 &= ~AIROHA_FOE_IB1_BIND_TTL;
++	if (ipv6) {
++		entry->ipv6.ib2 &= ~AIROHA_FOE_IB2_FAST_PATH;
++		ipv6_addr_be32_to_cpu(entry->ipv6.src_ip,
++				      flow->key.addr6[dir].s6_addr32);
++		ipv6_addr_be32_to_cpu(entry->ipv6.dest_ip,
++				      flow->key.addr6[peer].s6_addr32);
++		entry->ipv6.src_port = flow->key.port[dir];
++		entry->ipv6.dest_port = flow->key.port[peer];
++		if (FIELD_GET(AIROHA_FOE_MAC_SMAC_ID,
++			      entry->ipv6.l2.src_mac_hi) != 0xf)
++			return -EINVAL;
++		return 0;
++	}
+ 	entry->ipv4.ib2 &= ~AIROHA_FOE_IB2_FAST_PATH;
+ 	entry->ipv4.orig_tuple.src_ip = flow->key.addr[dir];
+ 	entry->ipv4.orig_tuple.dest_ip = flow->key.addr[peer];
+@@ -1834,8 +1888,10 @@
+ 		goto unlock;
+ 	}
+ 	flow = kzalloc(sizeof(*flow), GFP_ATOMIC);
+-	if (!flow)
++	if (!flow) {
++		ppe->intra_rejected_full++;
+ 		goto unlock;
++	}
+ 	flow->key = packet.key;
+ 	flow->meta = normalized;
+ 	flow->slot[0] = AIROHA_INTRA_NO_SLOT;
+@@ -2046,8 +2102,19 @@
+ 			__be32 source = htonl(flow->key.addr[0]);
+ 			__be32 dest = htonl(flow->key.addr[1]);
+ 
+-			seq_printf(seq, "%pI4:%u %pI4:%u state=%u slots=%04x/%04x gen=%llu/%llu wcid=%u/%u bss=%u wed=%u ib1=%08x/%08x\n",
+-				   &source, flow->key.port[0], &dest, flow->key.port[1],
++			if (flow->key.family == AF_INET6)
++				seq_printf(seq, "[%pI6c]:%u [%pI6c]:%u smac_id=%u/%u ",
++					   &flow->key.addr6[0], flow->key.port[0],
++					   &flow->key.addr6[1], flow->key.port[1],
++					   (u32)FIELD_GET(AIROHA_FOE_MAC_SMAC_ID,
++							 flow->template[0].ipv6.l2.src_mac_hi),
++					   (u32)FIELD_GET(AIROHA_FOE_MAC_SMAC_ID,
++							 flow->template[1].ipv6.l2.src_mac_hi));
++			else
++				seq_printf(seq, "%pI4:%u %pI4:%u ",
++					   &source, flow->key.port[0],
++					   &dest, flow->key.port[1]);
++			seq_printf(seq, "state=%u slots=%04x/%04x gen=%llu/%llu wcid=%u/%u bss=%u wed=%u ib1=%08x/%08x\n",
+ 				   flow->tcp.state, flow->slot[0], flow->slot[1],
+ 				   flow->slot_gen[0], flow->slot_gen[1],
+ 				   flow->meta.wcid[0], flow->meta.wcid[1],

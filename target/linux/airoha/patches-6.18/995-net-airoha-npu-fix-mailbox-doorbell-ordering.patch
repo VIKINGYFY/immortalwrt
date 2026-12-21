@@ -1,0 +1,45 @@
+From: czghzh <czghzh@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] net: airoha: publish mailbox data before notifying the NPU
+
+Publish control word 3 and the DMA payload before ringing the doorbell.
+Order the reply read after completion.
+
+Merged from:
+  995-net-airoha-npu-fix-mailbox-doorbell-ordering.patch
+  pbs05/ponwrt 19d0673ca743c8fb39a192c958c3b23c194b630a
+
+Signed-off-by: czghzh <czghzh@users.noreply.github.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -196,13 +196,14 @@
+ 	spin_lock_bh(&core->lock);
+ 
+ 	memcpy(core->buf, data, len);
++	dma_wmb();
+ 
+ 	regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(0) + offset, core->addr);
+ 	regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(1) + offset, len);
+-	regmap_read(npu->regmap, REG_CR_MBQ0_CTRL(2) + offset, &val);
+-	regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(2) + offset, val + 1);
+ 	val = FIELD_PREP(MBOX_MSG_FUNC_ID, func_id) | MBOX_MSG_WAIT_RSP;
+ 	regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(3) + offset, val);
++	regmap_read(npu->regmap, REG_CR_MBQ0_CTRL(2) + offset, &val);
++	regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(2) + offset, val + 1);
+ 
+ 	ret = regmap_read_poll_timeout_atomic(npu->regmap,
+ 					      REG_CR_MBQ0_CTRL(3) + offset,
+@@ -212,8 +213,10 @@
+ 		ret = -EINVAL;
+ 
+ 	/* Copy the trailing reply_len bytes of the response. */
+-	if (!ret && reply)
++	if (!ret && reply) {
++		dma_rmb();
+ 		memcpy(reply, core->buf + len - reply_len, reply_len);
++	}
+ 
+ 	spin_unlock_bh(&core->lock);
+ 

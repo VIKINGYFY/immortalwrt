@@ -1,0 +1,139 @@
+From: ZN515XG Port <dev@ponwrt.local>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] net: airoha: align WLAN forwarding with QDMA buffer capacity
+
+Handle NPU receive traffic on the PPE path and set congestion thresholds
+for the configured SRAM descriptor count.
+
+Merged from:
+  996-net-airoha-fix-an7581-wlan-rx-ppe-fastpath-and-qdma-cngst.patch
+  pbs05/ponwrt 181100b18220f01e50eee3b9de1a668db76a4396
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -593,8 +593,9 @@
+ 		      FIELD_PREP(PSE_IQ_RES2_P5_MASK, 0x40) |
+ 		      FIELD_PREP(PSE_IQ_RES2_P4_MASK, 0x34));
+ 
+-	/* enable FE copy engine for KA/DPI */
+-	airoha_fe_wr(eth, REG_FE_PCE_CFG, PCE_DPI_EN_MASK | PCE_KA_EN_MASK);
++	/* enable FE copy engine for MC/KA/DPI */
++	airoha_fe_wr(eth, REG_FE_PCE_CFG,
++		     PCE_DPI_EN_MASK | PCE_KA_EN_MASK | PCE_MC_EN_MASK);
+ 	/* set vip queue selection to ring 1 */
+ 	airoha_fe_rmw(eth, REG_CDM_FWD_CFG(1), CDM_VIP_QSEL_MASK,
+ 		      FIELD_PREP(CDM_VIP_QSEL_MASK, 0x4));
+@@ -1731,7 +1732,7 @@
+ 
+ static void airoha_qdma_init_lan_sram_congestion(struct airoha_qdma *qdma)
+ {
+-	static const struct {
++	struct {
+ 		u32 normal_reg;
+ 		u32 dei_reg;
+ 		u16 max;
+@@ -1741,19 +1742,30 @@
+ 		{ REG_TXQ_DYN_CHAN_THR, REG_TXQ_DEI_CHAN_THR, 0x3ff0, 0x0400 },
+ 		{ REG_TXQ_DYN_QUEUE_THR, REG_TXQ_DEI_QUEUE_THR, 0x2000, 0x0020 },
+ 	};
+-	u32 cfg, mask;
++	u32 cfg, mask, num_desc;
+ 	int i;
+ 
+-	/* These are the AN7581 SDK LAN defaults for the 16K SRAM pool. */
++	/* Initialize AN7581 LAN SRAM dynamic thresholds for all pool sizes. */
+ 	if (!airoha_is_7581(qdma->eth) || qdma != &qdma->eth->qdma[0])
+ 		return;
+ 
+ 	cfg = airoha_qdma_rr(qdma, REG_LMGR_INIT_CFG);
+-	mask = LMGR_SRAM_MODE_MASK | HW_FWD_DESC_NUM_MASK;
+-	if ((cfg & mask) != (LMGR_SRAM_MODE_MASK |
+-			    FIELD_PREP(HW_FWD_DESC_NUM_MASK, 0x4000)))
++	if (!(cfg & LMGR_SRAM_MODE_MASK))
+ 		return;
+ 
++	num_desc = FIELD_GET(HW_FWD_DESC_NUM_MASK, cfg);
++	if (num_desc < 0x200)
++		return;
++
++	if (num_desc != 0x4000) {
++		thresholds[0].max = (num_desc * 9) / 10;
++		thresholds[0].min = num_desc >> 1;
++		thresholds[1].max = num_desc >> 1;
++		thresholds[1].min = min_t(u32, 0x0400,
++					  max_t(u32, 0x0080, num_desc >> 4));
++		thresholds[2].max = num_desc >> 1;
++	}
++
+ 	/* Small inherited channel thresholds drop 2.5G-to-1G bursts early.
+ 	 * Program the matching total/channel/queue bounds together, including
+ 	 * the SDK's separate DEI bounds at half the normal values.
+@@ -1779,7 +1791,7 @@
+ 
+ static void airoha_qdma_init_wan_sram_congestion(struct airoha_qdma *qdma)
+ {
+-	static const struct {
++	struct {
+ 		u32 normal_reg;
+ 		u32 dei_reg;
+ 		u16 max;
+@@ -1789,19 +1801,30 @@
+ 		{ REG_TXQ_DYN_CHAN_THR, REG_TXQ_DEI_CHAN_THR, 0x3999, 0x0400 },
+ 		{ REG_TXQ_DYN_QUEUE_THR, REG_TXQ_DEI_QUEUE_THR, 0x2000, 0x0020 },
+ 	};
+-	u32 cfg, mask;
++	u32 cfg, mask, num_desc;
+ 	int i;
+ 
+-	/* These are the AN7581 SDK WAN defaults for the 16K SRAM pool. */
++	/* Initialize AN7581 WAN SRAM dynamic thresholds for all pool sizes. */
+ 	if (!airoha_is_7581(qdma->eth) || qdma != &qdma->eth->qdma[1])
+ 		return;
+ 
+ 	cfg = airoha_qdma_rr(qdma, REG_LMGR_INIT_CFG);
+-	mask = LMGR_SRAM_MODE_MASK | HW_FWD_DESC_NUM_MASK;
+-	if ((cfg & mask) != (LMGR_SRAM_MODE_MASK |
+-			    FIELD_PREP(HW_FWD_DESC_NUM_MASK, 0x4000)))
++	if (!(cfg & LMGR_SRAM_MODE_MASK))
+ 		return;
+ 
++	num_desc = FIELD_GET(HW_FWD_DESC_NUM_MASK, cfg);
++	if (num_desc < 0x200)
++		return;
++
++	if (num_desc != 0x4000) {
++		thresholds[0].max = (num_desc * 9) / 10;
++		thresholds[0].min = num_desc >> 1;
++		thresholds[1].max = num_desc >> 1;
++		thresholds[1].min = min_t(u32, 0x0400,
++					  max_t(u32, 0x0080, num_desc >> 4));
++		thresholds[2].max = num_desc >> 1;
++	}
++
+ 	/* WAN has its own total/channel limits; do not reuse the LAN profile.
+ 	 * The SDK initializes DEI bounds to half the normal values, rounded down.
+ 	 */
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -590,7 +590,7 @@
+ 			/* For downlink traffic consume SRAM memory for hw
+ 			 * forwarding descriptors queue.
+ 			 */
+-			if (airoha_is_lan_gdm_dev(dev))
++			if (!airoha_is_7581(eth) && airoha_is_lan_gdm_dev(dev))
+ 				val |= AIROHA_FOE_IB2_FAST_PATH;
+ 			/* GDM3/GDM4 select their external SerDes through NBQ. */
+ 			if (pse_port == FE_PSE_PORT_GDM3 ||
+--- a/drivers/net/ethernet/airoha/airoha_wed.c
++++ b/drivers/net/ethernet/airoha/airoha_wed.c
+@@ -132,7 +132,7 @@
+ static u32
+ mtk_wed_wlan_irq_mask(struct mtk_wed_device *dev, u32 mask)
+ {
+-	return mask | BIT(dev->wlan.rx_tbit[0]);
++	return mask | BIT(dev->wlan.txfree_tbit);
+ }
+ 
+ static u32

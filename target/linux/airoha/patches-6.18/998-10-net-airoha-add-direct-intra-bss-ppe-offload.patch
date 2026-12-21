@@ -1,0 +1,1068 @@
+From: Enceka <enceka@yeah.net>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] net: airoha: offload intra-BSS forwarding through the PPE
+
+Track the source and destination wireless stations for intra-BSS
+forwarding. Invalidate affected hardware entries when station or
+isolation state changes.
+
+Merged from:
+  998-10-net-airoha-add-direct-intra-bss-ppe-offload.patch
+  pbs05/ponwrt 181100b18220f01e50eee3b9de1a668db76a4396
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -565,6 +565,7 @@
+ 
+ 	struct hlist_node l2_subflow_node; /* PPE L2 subflow entry */
+ 	u32 hash;
++	u64 slot_gen;
+ 
+ 	struct airoha_foe_stats64 stats;
+ 	enum airoha_flow_entry_type type;
+@@ -722,6 +723,20 @@
+ #define AIROHA_RXD4_PPE_CPU_REASON	GENMASK(20, 16)
+ #define AIROHA_RXD4_FOE_ENTRY		GENMASK(15, 0)
+ 
++enum airoha_ppe_slot_owner {
++	AIROHA_PPE_SLOT_OWNER_NONE,
++	AIROHA_PPE_SLOT_OWNER_NF,
++	AIROHA_PPE_SLOT_OWNER_INTRA,
++};
++
++struct airoha_intra_flow;
++
++struct airoha_ppe_slot {
++	struct airoha_intra_flow *intra;
++	u64 generation;
++	u8 owner;
++};
++
+ struct airoha_ppe {
+ 	struct airoha_ppe_dev dev;
+ 	struct airoha_eth *eth;
+@@ -734,6 +749,24 @@
+ 
+ 	struct hlist_head *foe_flow;
+ 	u16 *foe_check_time;
++	struct airoha_ppe_slot *slots;
++	struct hlist_head intra_flows[256];
++	struct delayed_work intra_gc;
++	unsigned int intra_count;
++	bool intra_stopping;
++	u64 intra_observed;
++	u64 intra_installed;
++	u64 intra_nf_evicted;
++	u64 intra_fin_removed;
++	u64 intra_flush_sta;
++	u64 intra_flush_bss;
++	u64 intra_flush_wed;
++	u64 intra_gc_expired;
++	u64 intra_rejected_packet;
++	u64 intra_rejected_meta;
++	u64 intra_rejected_full;
++	u64 intra_rejected_slot;
++	u64 intra_hw_errors;
+ 
+ 	struct airoha_foe_stats *foe_stats;
+ 	dma_addr_t foe_stats_dma;
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -6,6 +6,8 @@
+ 
+ #include <linux/airoha-eth.h>
+ #include <linux/ip.h>
++#include <linux/jhash.h>
++#include <linux/seq_file.h>
+ #include <linux/ipv6.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+@@ -26,6 +28,12 @@
+ DEFINE_MUTEX(flow_offload_mutex);
+ static DEFINE_SPINLOCK(ppe_lock);
+ 
++static void airoha_intra_evict(struct airoha_ppe *ppe, u32 hash);
++static void airoha_intra_nf_replace(struct airoha_ppe *ppe,
++				    struct airoha_foe_entry *entry);
++static bool airoha_intra_check(struct airoha_ppe *ppe, struct sk_buff *skb,
++			       u16 hash, bool fin);
++
+ static const struct rhashtable_params airoha_flow_table_params = {
+ 	.head_offset = offsetof(struct airoha_flow_table_entry, node),
+ 	.key_offset = offsetof(struct airoha_flow_table_entry, cookie),
+@@ -944,7 +952,8 @@
+ 	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, e->data.ib1);
+ 	int len;
+ 
+-	if ((hwe->ib1 ^ e->data.ib1) & AIROHA_FOE_IB1_BIND_UDP)
++	if ((hwe->ib1 ^ e->data.ib1) &
++	    (AIROHA_FOE_IB1_BIND_UDP | AIROHA_FOE_IB1_BIND_PACKET_TYPE))
+ 		return false;
+ 
+ 	if (type > PPE_PKT_TYPE_IPV4_DSLITE)
+@@ -976,9 +985,9 @@
+ 					REG_PPE_RAM_CTRL(ppe2));
+ }
+ 
+-static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
+-				       struct airoha_foe_entry *e,
+-				       u32 hash, bool rx_wlan)
++static int airoha_ppe_foe_write_entry(struct airoha_ppe *ppe,
++				      struct airoha_foe_entry *e,
++				      u32 hash, bool rx_wlan)
+ {
+ 	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
+ 	struct airoha_foe_entry *hwe = ppe->foe + hash * sizeof(*hwe);
+@@ -1011,19 +1020,44 @@
+ 	return err;
+ }
+ 
++static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
++				       struct airoha_foe_entry *entry,
++				       u32 hash, bool rx_wlan)
++{
++	struct airoha_ppe_slot *slot = &ppe->slots[hash];
++	int err;
++
++	lockdep_assert_held(&ppe_lock);
++	airoha_intra_evict(ppe, hash);
++	err = airoha_ppe_foe_write_entry(ppe, entry, hash, rx_wlan);
++	slot->owner = AIROHA_PPE_SLOT_OWNER_NF;
++	slot->generation++;
++	slot->intra = NULL;
++	return err;
++}
++
+ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
+ 				       struct airoha_flow_table_entry *e)
+ {
++	struct airoha_foe_entry *hwe;
++
+ 	lockdep_assert_held(&ppe_lock);
+ 
+ 	hlist_del_init(&e->list);
+-	if (e->hash != 0xffff) {
+-		e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+-		e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
+-					  AIROHA_FOE_STATE_INVALID);
+-		airoha_ppe_foe_commit_entry(ppe, &e->data, e->hash, false);
+-		e->hash = 0xffff;
++	if (e->hash != 0xffff &&
++	    ppe->slots[e->hash].owner == AIROHA_PPE_SLOT_OWNER_NF &&
++	    ppe->slots[e->hash].generation == e->slot_gen) {
++		hwe = airoha_ppe_foe_get_entry_locked(ppe, e->hash);
++		if (hwe && airoha_ppe_foe_compare_entry(e, hwe)) {
++			e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
++			e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
++						  AIROHA_FOE_STATE_INVALID);
++			airoha_ppe_foe_commit_entry(ppe, &e->data, e->hash, false);
++		}
++		ppe->slots[e->hash].owner = AIROHA_PPE_SLOT_OWNER_NONE;
++		ppe->slots[e->hash].generation++;
+ 	}
++	e->hash = 0xffff;
+ 	if (e->type == FLOW_TYPE_L2_SUBFLOW) {
+ 		hlist_del_init(&e->l2_subflow_node);
+ 		kfree(e);
+@@ -1150,6 +1184,8 @@
+ 	hwe.bridge.data = e->data.bridge.data;
+ commit:
+ 	airoha_ppe_foe_commit_entry(ppe, &hwe, hash, rx_wlan);
++	f->slot_gen = ppe->slots[hash].generation;
++	f->data = hwe;
+ 
+ 	return 0;
+ }
+@@ -1175,8 +1211,11 @@
+ 	if (!hwe)
+ 		goto unlock;
+ 
++	if (fin_relearn && airoha_intra_check(ppe, skb, hash, true))
++		goto unlock;
+ 	state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
+-	if (state == AIROHA_FOE_STATE_BIND)
++	if (state == AIROHA_FOE_STATE_BIND &&
++	    ppe->slots[hash].owner != AIROHA_PPE_SLOT_OWNER_INTRA)
+ 		goto unlock;
+ 	if (fin_relearn && !airoha_ppe_fin_data_skb(skb, hwe))
+ 		goto unlock;
+@@ -1212,6 +1251,7 @@
+ 		airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan);
+ 		commit_done = true;
+ 		e->hash = hash;
++		e->slot_gen = ppe->slots[hash].generation;
+ 	}
+ 
+ 	if (commit_done)
+@@ -1219,8 +1259,10 @@
+ 	if (fin_relearn)
+ 		goto unlock;
+ 
+-	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) != PPE_PKT_TYPE_BRIDGE)
++	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) != PPE_PKT_TYPE_BRIDGE) {
++		airoha_intra_check(ppe, skb, hash, false);
+ 		goto unlock;
++	}
+ 
+ l2_lookup:
+ 	airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
+@@ -1266,6 +1308,7 @@
+ 	e->hash = 0xffff;
+ 
+ 	spin_lock_bh(&ppe_lock);
++	airoha_intra_nf_replace(ppe, &e->data);
+ 	hlist_add_head(&e->list, &ppe->foe_flow[hash]);
+ 	spin_unlock_bh(&ppe_lock);
+ 
+@@ -1306,14 +1349,21 @@
+ 		u32 ib1, state;
+ 		int idle;
+ 
++		if (iter->hash == 0xffff ||
++		    ppe->slots[iter->hash].owner != AIROHA_PPE_SLOT_OWNER_NF ||
++		    ppe->slots[iter->hash].generation != iter->slot_gen) {
++			iter->hash = 0xffff;
++			airoha_ppe_foe_remove_flow(ppe, iter);
++			continue;
++		}
+ 		hwe = airoha_ppe_foe_get_entry_locked(ppe, iter->hash);
+ 		if (!hwe)
+ 			continue;
+ 
+ 		ib1 = READ_ONCE(hwe->ib1);
+ 		state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, ib1);
+-		if (state != AIROHA_FOE_STATE_BIND) {
+-			iter->hash = 0xffff;
++		if (state != AIROHA_FOE_STATE_BIND ||
++		    !airoha_ppe_foe_compare_entry(iter, hwe)) {
+ 			airoha_ppe_foe_remove_flow(ppe, iter);
+ 			continue;
+ 		}
+@@ -1342,6 +1392,11 @@
+ 
+ 	if (e->hash == 0xffff)
+ 		goto unlock;
++	if (ppe->slots[e->hash].owner != AIROHA_PPE_SLOT_OWNER_NF ||
++	    ppe->slots[e->hash].generation != e->slot_gen) {
++		e->hash = 0xffff;
++		goto unlock;
++	}
+ 
+ 	hwe_p = airoha_ppe_foe_get_entry_locked(ppe, e->hash);
+ 	if (!hwe_p)
+@@ -1349,6 +1404,8 @@
+ 
+ 	memcpy(&hwe, hwe_p, sizeof(*hwe_p));
+ 	if (!airoha_ppe_foe_compare_entry(e, &hwe)) {
++		ppe->slots[e->hash].owner = AIROHA_PPE_SLOT_OWNER_NONE;
++		ppe->slots[e->hash].generation++;
+ 		e->hash = 0xffff;
+ 		goto unlock;
+ 	}
+@@ -1366,6 +1423,645 @@
+ 	return airoha_ppe_get_entry_idle_time(ppe, e->data.ib1);
+ }
+ 
++#ifndef AIROHA_INTRA_H
++#define AIROHA_INTRA_H
++
++#ifndef AIROHA_INTRA_TCP_H
++#define AIROHA_INTRA_TCP_H
++
++enum airoha_intra_state {
++	AIROHA_INTRA_NEW,
++	AIROHA_INTRA_SYN_SEEN,
++	AIROHA_INTRA_SYNACK_SEEN,
++	AIROHA_INTRA_ESTAB,
++	AIROHA_INTRA_CLOSING,
++};
++
++struct airoha_intra_tcp {
++	enum airoha_intra_state state;
++	u32 end[2];
++	u32 ack[2];
++	u8 initiator;
++	u8 progress;
++	bool handshake;
++	bool data;
++};
++
++static inline bool airoha_intra_after(u32 first, u32 second)
++{
++	return (s32)(first - second) > 0;
++}
++
++static inline bool
++airoha_intra_tcp_step(struct airoha_intra_tcp *tcp, unsigned int dir,
++		      u32 seq, u32 ack, u32 len, u8 flags)
++{
++	unsigned int peer = dir ^ 1;
++
++	if (flags & (0x01 | 0x04)) {
++		tcp->state = AIROHA_INTRA_CLOSING;
++		return false;
++	}
++	if (tcp->state == AIROHA_INTRA_CLOSING)
++		return false;
++	if (tcp->state == AIROHA_INTRA_NEW) {
++		if ((flags & 0x12) != 0x02 || len)
++			return false;
++		tcp->initiator = dir;
++		tcp->end[dir] = seq + 1;
++		tcp->state = AIROHA_INTRA_SYN_SEEN;
++		return false;
++	}
++	if (tcp->state == AIROHA_INTRA_SYN_SEEN) {
++		if (dir == tcp->initiator || (flags & 0x12) != 0x12 ||
++		    ack != tcp->end[peer] || len)
++			return false;
++		tcp->end[dir] = seq + 1;
++		tcp->ack[dir] = ack;
++		tcp->state = AIROHA_INTRA_SYNACK_SEEN;
++		return false;
++	}
++	if (flags & 0x02 || !(flags & 0x10))
++		return false;
++	if (!tcp->handshake) {
++		if (dir != tcp->initiator || seq != tcp->end[dir] ||
++		    ack != tcp->end[peer])
++			return false;
++		tcp->ack[dir] = ack;
++		tcp->handshake = true;
++	}
++	if (airoha_intra_after(ack, tcp->end[peer]) ||
++	    airoha_intra_after(seq, tcp->end[dir]))
++		return false;
++	if (len && airoha_intra_after(seq + len, tcp->end[dir])) {
++		tcp->end[dir] = seq + len;
++		tcp->progress |= 1 << dir;
++		tcp->data = true;
++	}
++	if (airoha_intra_after(ack, tcp->ack[dir])) {
++		tcp->ack[dir] = ack;
++		tcp->progress |= 1 << dir;
++	}
++	if (tcp->data && tcp->progress == 3)
++		tcp->state = AIROHA_INTRA_ESTAB;
++	return tcp->state == AIROHA_INTRA_ESTAB;
++}
++
++static inline bool airoha_intra_slot_matches(u8 owner, u64 generation,
++					     u64 expected)
++{
++	return owner == AIROHA_PPE_SLOT_OWNER_INTRA && generation == expected;
++}
++
++#endif
++
++#define AIROHA_INTRA_LIMIT 1024
++#define AIROHA_INTRA_NO_SLOT 0xffff
++
++struct airoha_intra_key {
++	u32 addr[2];
++	u16 port[2];
++	u8 family;
++	u8 protocol;
++};
++
++struct airoha_intra_packet {
++	struct airoha_intra_key key;
++	u8 mac[2][ETH_ALEN];
++	u32 seq;
++	u32 ack;
++	u32 len;
++	u8 flags;
++	u8 dir;
++};
++
++struct airoha_intra_flow {
++	struct hlist_node node;
++	struct airoha_intra_key key;
++	struct airoha_intra_meta meta;
++	struct airoha_intra_tcp tcp;
++	struct airoha_foe_entry template[2];
++	u64 slot_gen[2];
++	u64 packets[2];
++	u64 bytes[2];
++	u16 slot[2];
++	u32 ib1[2];
++	unsigned long last_jiffies;
++	unsigned long active_jiffies;
++};
++
++static bool airoha_intra_parse(struct sk_buff *skb,
++			       struct airoha_intra_packet *packet)
++{
++	struct ethhdr ethbuf, *eth;
++	struct iphdr ipbuf, *ip;
++	struct tcphdr tcpbuf, *tcp;
++	unsigned int offset, length, header;
++	u32 source, dest;
++	u16 sport, dport;
++	u8 dir;
++
++	memset(packet, 0, sizeof(*packet));
++	eth = skb_header_pointer(skb, 0, sizeof(ethbuf), &ethbuf);
++	if (!eth || eth->h_proto != htons(ETH_P_IP) ||
++	    !is_valid_ether_addr(eth->h_source) ||
++	    !is_valid_ether_addr(eth->h_dest) ||
++	    ether_addr_equal(eth->h_source, eth->h_dest))
++		return false;
++	ip = skb_header_pointer(skb, ETH_HLEN, sizeof(ipbuf), &ipbuf);
++	if (!ip || ip->version != 4 || ip->ihl != 5 ||
++	    ip->protocol != IPPROTO_TCP || ip_is_fragment(ip))
++		return false;
++	source = ntohl(ip->saddr);
++	dest = ntohl(ip->daddr);
++	if (!source || !dest || source == dest ||
++	    ipv4_is_multicast(ip->saddr) || ipv4_is_multicast(ip->daddr) ||
++	    ipv4_is_loopback(ip->saddr) || ipv4_is_loopback(ip->daddr) ||
++	    ipv4_is_lbcast(ip->saddr) || ipv4_is_lbcast(ip->daddr) ||
++	    (source >> 28) == 15 || (dest >> 28) == 15)
++		return false;
++	if (skb->dev &&
++	    (inet_addr_type(dev_net(skb->dev), ip->saddr) == RTN_BROADCAST ||
++	     inet_addr_type(dev_net(skb->dev), ip->daddr) == RTN_BROADCAST))
++		return false;
++	length = ntohs(ip->tot_len);
++	offset = ETH_HLEN + sizeof(*ip);
++	if (length < sizeof(*ip) + sizeof(*tcp) ||
++	    length > skb->len - ETH_HLEN)
++		return false;
++	tcp = skb_header_pointer(skb, offset, sizeof(tcpbuf), &tcpbuf);
++	if (!tcp || tcp->doff < 5)
++		return false;
++	header = sizeof(*ip) + tcp->doff * 4;
++	if (header > length)
++		return false;
++	sport = ntohs(tcp->source);
++	dport = ntohs(tcp->dest);
++	if (!sport || !dport || sport == 67 || sport == 68 || sport == 5353 ||
++	    dport == 67 || dport == 68 || dport == 5353)
++		return false;
++	dir = source > dest || (source == dest && sport > dport);
++	packet->key.addr[dir] = source;
++	packet->key.addr[dir ^ 1] = dest;
++	packet->key.port[dir] = sport;
++	packet->key.port[dir ^ 1] = dport;
++	packet->key.family = AF_INET;
++	packet->key.protocol = IPPROTO_TCP;
++	ether_addr_copy(packet->mac[dir], eth->h_source);
++	ether_addr_copy(packet->mac[dir ^ 1], eth->h_dest);
++	packet->seq = ntohl(tcp->seq);
++	packet->ack = ntohl(tcp->ack_seq);
++	packet->flags = *((u8 *)tcp + 13);
++	packet->len = length - header;
++	packet->dir = dir;
++	return true;
++}
++
++static u32 airoha_intra_bucket(const struct airoha_intra_key *key)
++{
++	return jhash(key, sizeof(*key), 0) & 255;
++}
++
++static bool airoha_intra_meta_equal(const struct airoha_intra_meta *first,
++				    const struct airoha_intra_meta *second)
++{
++	return first->policy_epoch == second->policy_epoch &&
++	       first->wed_id == second->wed_id &&
++	       first->bss_idx == second->bss_idx && first->band == second->band &&
++	       !memcmp(first->sta_gen, second->sta_gen, sizeof(first->sta_gen)) &&
++	       !memcmp(first->wcid, second->wcid, sizeof(first->wcid)) &&
++	       !memcmp(first->mac, second->mac, sizeof(first->mac));
++}
++
++static bool airoha_intra_tuple(const struct airoha_intra_flow *flow,
++			       unsigned int dir,
++			       const struct airoha_foe_entry *entry)
++{
++	return FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1) ==
++		PPE_PKT_TYPE_IPV4_HNAPT &&
++	       !(entry->ib1 & AIROHA_FOE_IB1_BIND_UDP) &&
++	       !memcmp(&entry->ipv4.orig_tuple,
++		       &flow->template[dir].ipv4.orig_tuple,
++		       sizeof(entry->ipv4.orig_tuple));
++}
++
++static bool airoha_intra_owned(struct airoha_ppe *ppe,
++			       struct airoha_intra_flow *flow, unsigned int dir)
++{
++	u16 hash = flow->slot[dir];
++
++	if (hash == AIROHA_INTRA_NO_SLOT)
++		return false;
++	return airoha_intra_slot_matches(ppe->slots[hash].owner,
++					 ppe->slots[hash].generation,
++					 flow->slot_gen[dir]) &&
++	       ppe->slots[hash].intra == flow;
++}
++
++static bool airoha_intra_unbind(struct airoha_ppe *ppe,
++				struct airoha_intra_flow *flow)
++{
++	unsigned int dir;
++	bool complete = true;
++
++	lockdep_assert_held(&ppe_lock);
++	for (dir = 0; dir < 2; dir++) {
++		struct airoha_foe_entry *entry, invalid;
++		struct airoha_ppe_slot *slot;
++		u16 hash = flow->slot[dir];
++
++		if (!airoha_intra_owned(ppe, flow, dir))
++			continue;
++		slot = &ppe->slots[hash];
++		entry = airoha_ppe_foe_get_entry_locked(ppe, hash);
++		if (!entry) {
++			ppe->intra_hw_errors++;
++			complete = false;
++			continue;
++		}
++		if (airoha_intra_tuple(flow, dir, entry)) {
++			invalid = *entry;
++			invalid.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
++			if (airoha_ppe_foe_write_entry(ppe, &invalid, hash, true)) {
++				ppe->intra_hw_errors++;
++				complete = false;
++				continue;
++			}
++		}
++		slot->owner = AIROHA_PPE_SLOT_OWNER_NONE;
++		slot->intra = NULL;
++		slot->generation++;
++		flow->slot[dir] = AIROHA_INTRA_NO_SLOT;
++	}
++	return complete;
++}
++
++static void airoha_intra_close(struct airoha_ppe *ppe,
++			       struct airoha_intra_flow *flow)
++{
++	airoha_intra_unbind(ppe, flow);
++	flow->tcp.state = AIROHA_INTRA_CLOSING;
++	flow->last_jiffies = jiffies;
++}
++
++static void airoha_intra_evict(struct airoha_ppe *ppe, u32 hash)
++{
++	struct airoha_ppe_slot *slot = &ppe->slots[hash];
++
++	lockdep_assert_held(&ppe_lock);
++	if (slot->owner == AIROHA_PPE_SLOT_OWNER_INTRA && slot->intra) {
++		airoha_intra_close(ppe, slot->intra);
++		ppe->intra_nf_evicted++;
++	}
++}
++
++static void airoha_intra_nf_replace(struct airoha_ppe *ppe,
++				    struct airoha_foe_entry *entry)
++{
++	struct airoha_intra_flow *flow;
++	unsigned int bucket;
++
++	lockdep_assert_held(&ppe_lock);
++	for (bucket = 0; bucket < ARRAY_SIZE(ppe->intra_flows); bucket++) {
++		hlist_for_each_entry(flow, &ppe->intra_flows[bucket], node) {
++			if (flow->tcp.state != AIROHA_INTRA_CLOSING &&
++			    (airoha_intra_tuple(flow, 0, entry) ||
++			     airoha_intra_tuple(flow, 1, entry))) {
++				airoha_intra_close(ppe, flow);
++				ppe->intra_nf_evicted++;
++			}
++		}
++	}
++}
++
++static bool airoha_intra_free(struct airoha_ppe *ppe,
++			      struct airoha_intra_flow *flow)
++{
++	if (!airoha_intra_unbind(ppe, flow))
++		return false;
++	hlist_del(&flow->node);
++	ppe->intra_count--;
++	kfree(flow);
++	return true;
++}
++
++static int airoha_intra_template(struct airoha_ppe *ppe,
++				 struct sk_buff *skb,
++				 struct airoha_intra_flow *flow,
++				 unsigned int dir)
++{
++	struct airoha_foe_entry *entry = &flow->template[dir];
++	struct airoha_wdma_info info = {};
++	struct airoha_gdm_dev *egress;
++	struct airoha_flow_data data = {};
++	unsigned int peer = dir ^ 1;
++	int err;
++
++	ether_addr_copy(data.eth.h_source, flow->meta.mac[dir]);
++	ether_addr_copy(data.eth.h_dest, flow->meta.mac[peer]);
++	if (!skb->dev || airoha_ppe_get_wdma_info(skb->dev, data.eth.h_dest,
++						  &info) ||
++	    info.idx != flow->meta.wed_id || info.wcid != flow->meta.wcid[peer] ||
++	    info.bss != flow->meta.bss_idx ||
++	    !airoha_wed_is_active(ppe->eth, info.idx))
++		return -EINVAL;
++	err = airoha_ppe_foe_entry_prepare(ppe->eth, entry, skb->dev,
++					   PPE_PKT_TYPE_IPV4_HNAPT, &data,
++					   IPPROTO_TCP, 0, &egress);
++	if (err)
++		return err;
++	entry->ib1 &= ~AIROHA_FOE_IB1_BIND_TTL;
++	entry->ipv4.ib2 &= ~AIROHA_FOE_IB2_FAST_PATH;
++	entry->ipv4.orig_tuple.src_ip = flow->key.addr[dir];
++	entry->ipv4.orig_tuple.dest_ip = flow->key.addr[peer];
++	entry->ipv4.orig_tuple.src_port = flow->key.port[dir];
++	entry->ipv4.orig_tuple.dest_port = flow->key.port[peer];
++	entry->ipv4.new_tuple = entry->ipv4.orig_tuple;
++	return 0;
++}
++
++static void airoha_intra_observe(struct airoha_ppe_dev *dev,
++				 struct sk_buff *skb,
++				 const struct airoha_intra_meta *meta)
++{
++	struct airoha_ppe *ppe = dev->priv;
++	struct airoha_intra_packet packet;
++	struct airoha_intra_flow *flow;
++	struct airoha_intra_meta normalized = *meta;
++	u32 bucket;
++	u8 dir;
++
++	spin_lock_bh(&ppe_lock);
++	ppe->intra_observed++;
++	if (ppe->intra_stopping || !ppe->hw_initialized ||
++	    !airoha_is_7581(ppe->eth))
++		goto unlock;
++	if (!airoha_intra_parse(skb, &packet)) {
++		ppe->intra_rejected_packet++;
++		goto unlock;
++	}
++	dir = packet.dir;
++	if (meta->wed_id > 1 || meta->band > 1 || meta->bss_idx > 63 ||
++	    meta->wcid[0] > 255 || meta->wcid[1] > 255 ||
++	    meta->wcid[0] == meta->wcid[1] ||
++	    !ether_addr_equal(meta->mac[0], packet.mac[dir]) ||
++	    !ether_addr_equal(meta->mac[1], packet.mac[dir ^ 1])) {
++		ppe->intra_rejected_meta++;
++		goto unlock;
++	}
++	if (dir) {
++		swap(normalized.wcid[0], normalized.wcid[1]);
++		swap(normalized.sta_gen[0], normalized.sta_gen[1]);
++		ether_addr_copy(normalized.mac[0], meta->mac[1]);
++		ether_addr_copy(normalized.mac[1], meta->mac[0]);
++	}
++	bucket = airoha_intra_bucket(&packet.key);
++	hlist_for_each_entry(flow, &ppe->intra_flows[bucket], node) {
++		if (memcmp(&flow->key, &packet.key, sizeof(packet.key)))
++			continue;
++		if (!airoha_intra_meta_equal(&flow->meta, &normalized)) {
++			if (flow->tcp.state != AIROHA_INTRA_CLOSING)
++				airoha_intra_close(ppe, flow);
++			ppe->intra_rejected_meta++;
++			goto unlock;
++		}
++		goto observe;
++	}
++	if ((packet.flags & ~0xc0) != 0x02 || packet.len)
++		goto unlock;
++	if (ppe->intra_count >= AIROHA_INTRA_LIMIT) {
++		ppe->intra_rejected_full++;
++		goto unlock;
++	}
++	flow = kzalloc(sizeof(*flow), GFP_ATOMIC);
++	if (!flow)
++		goto unlock;
++	flow->key = packet.key;
++	flow->meta = normalized;
++	flow->slot[0] = AIROHA_INTRA_NO_SLOT;
++	flow->slot[1] = AIROHA_INTRA_NO_SLOT;
++	if (airoha_intra_template(ppe, skb, flow, 0) ||
++	    airoha_intra_template(ppe, skb, flow, 1)) {
++		ppe->intra_rejected_meta++;
++		kfree(flow);
++		goto unlock;
++	}
++	hlist_add_head(&flow->node, &ppe->intra_flows[bucket]);
++	ppe->intra_count++;
++observe:
++	flow->packets[dir]++;
++	flow->bytes[dir] += packet.len;
++	if (flow->tcp.state == AIROHA_INTRA_CLOSING)
++		goto unlock;
++	flow->last_jiffies = jiffies;
++	airoha_intra_tcp_step(&flow->tcp, dir, packet.seq, packet.ack,
++			      packet.len, packet.flags);
++	if (flow->tcp.state == AIROHA_INTRA_CLOSING) {
++		airoha_intra_close(ppe, flow);
++		ppe->intra_fin_removed++;
++	}
++unlock:
++	spin_unlock_bh(&ppe_lock);
++}
++
++static void airoha_intra_flush(struct airoha_ppe_dev *dev, u8 wed_id,
++			       int bss_idx, int wcid, const u8 *mac)
++{
++	struct airoha_ppe *ppe = dev->priv;
++	struct airoha_intra_flow *flow;
++	unsigned int bucket;
++
++	spin_lock_bh(&ppe_lock);
++	if (wcid >= 0)
++		ppe->intra_flush_sta++;
++	else if (bss_idx >= 0)
++		ppe->intra_flush_bss++;
++	else
++		ppe->intra_flush_wed++;
++	for (bucket = 0; bucket < ARRAY_SIZE(ppe->intra_flows); bucket++) {
++		hlist_for_each_entry(flow, &ppe->intra_flows[bucket], node) {
++			if (flow->meta.wed_id != wed_id ||
++			    (bss_idx >= 0 && flow->meta.bss_idx != bss_idx))
++				continue;
++			if (wcid >= 0 &&
++			    !((flow->meta.wcid[0] == wcid &&
++			       ether_addr_equal(flow->meta.mac[0], mac)) ||
++			      (flow->meta.wcid[1] == wcid &&
++			       ether_addr_equal(flow->meta.mac[1], mac))))
++				continue;
++			airoha_intra_close(ppe, flow);
++		}
++	}
++	spin_unlock_bh(&ppe_lock);
++}
++
++static bool airoha_intra_check(struct airoha_ppe *ppe, struct sk_buff *skb,
++			       u16 hash, bool fin)
++{
++	struct airoha_ppe_slot *slot = &ppe->slots[hash];
++	struct airoha_intra_packet packet;
++	struct airoha_intra_flow *flow;
++	struct airoha_foe_entry *entry, binding;
++	unsigned int dir;
++
++	lockdep_assert_held(&ppe_lock);
++	if (fin && slot->owner == AIROHA_PPE_SLOT_OWNER_INTRA) {
++		flow = slot->intra;
++		if (!airoha_intra_parse(skb, &packet) ||
++		    memcmp(&flow->key, &packet.key, sizeof(packet.key)) ||
++		    !ether_addr_equal(flow->meta.mac[0], packet.mac[0]) ||
++		    !ether_addr_equal(flow->meta.mac[1], packet.mac[1]))
++			return true;
++		for (dir = 0; dir < 2; dir++) {
++			if (packet.dir != dir || flow->slot[dir] != hash ||
++			    !airoha_intra_owned(ppe, flow, dir))
++				continue;
++			entry = airoha_ppe_foe_get_entry_locked(ppe, hash);
++			if (!entry || airoha_intra_tuple(flow, dir, entry)) {
++				airoha_intra_close(ppe, flow);
++				ppe->intra_fin_removed++;
++			}
++		}
++		return true;
++	}
++	if (fin || ppe->intra_stopping || !airoha_intra_parse(skb, &packet) ||
++	    packet.flags & (0x01 | 0x02 | 0x04))
++		return false;
++	dir = packet.dir;
++	hlist_for_each_entry(flow,
++			     &ppe->intra_flows[airoha_intra_bucket(&packet.key)], node) {
++		if (!memcmp(&flow->key, &packet.key, sizeof(packet.key)) &&
++		    ether_addr_equal(flow->meta.mac[0], packet.mac[0]) &&
++		    ether_addr_equal(flow->meta.mac[1], packet.mac[1]))
++			goto found;
++	}
++	return false;
++found:
++	if (flow->tcp.state != AIROHA_INTRA_ESTAB)
++		return false;
++	entry = airoha_ppe_foe_get_entry_locked(ppe, hash);
++	if (!entry || !airoha_intra_tuple(flow, dir, entry) ||
++	    FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, entry->ib1) !=
++		AIROHA_FOE_STATE_UNBIND ||
++	    slot->owner == AIROHA_PPE_SLOT_OWNER_NF ||
++	    (slot->owner == AIROHA_PPE_SLOT_OWNER_INTRA &&
++	     !airoha_intra_owned(ppe, flow, dir)) ||
++	    (flow->slot[dir] != AIROHA_INTRA_NO_SLOT && flow->slot[dir] != hash)) {
++		ppe->intra_rejected_slot++;
++		return false;
++	}
++	binding = flow->template[dir];
++	slot->owner = AIROHA_PPE_SLOT_OWNER_INTRA;
++	slot->generation++;
++	slot->intra = flow;
++	flow->slot_gen[dir] = slot->generation;
++	flow->slot[dir] = hash;
++	if (airoha_ppe_foe_write_entry(ppe, &binding, hash, true))
++		goto hw_error;
++	flow->ib1[dir] = binding.ib1;
++	flow->active_jiffies = jiffies;
++	ppe->intra_installed++;
++	return true;
++hw_error:
++	ppe->intra_hw_errors++;
++	airoha_intra_close(ppe, flow);
++	return false;
++}
++
++static bool airoha_intra_check_reason(struct airoha_ppe_dev *dev,
++				      struct sk_buff *skb, u16 hash, u8 reason)
++{
++	struct airoha_ppe *ppe = dev->priv;
++	bool handled = false;
++
++	if (reason != 0x10 || hash >= airoha_ppe_get_total_num_entries(ppe))
++		return false;
++	spin_lock_bh(&ppe_lock);
++	if (ppe->slots[hash].owner == AIROHA_PPE_SLOT_OWNER_INTRA)
++		handled = airoha_intra_check(ppe, skb, hash, true);
++	spin_unlock_bh(&ppe_lock);
++	return handled;
++}
++
++static void airoha_intra_gc(struct work_struct *work)
++{
++	struct airoha_ppe *ppe = container_of(to_delayed_work(work),
++					     struct airoha_ppe, intra_gc);
++	struct airoha_intra_flow *flow;
++	struct hlist_node *next;
++	unsigned int bucket, dir;
++
++	spin_lock_bh(&ppe_lock);
++	for (bucket = 0; bucket < ARRAY_SIZE(ppe->intra_flows); bucket++) {
++		hlist_for_each_entry_safe(flow, next, &ppe->intra_flows[bucket], node) {
++			unsigned long active = flow->last_jiffies;
++
++			if (flow->tcp.state == AIROHA_INTRA_CLOSING)
++				airoha_intra_unbind(ppe, flow);
++			for (dir = 0; dir < 2; dir++) {
++				struct airoha_foe_entry *entry;
++
++				if (!airoha_intra_owned(ppe, flow, dir))
++					continue;
++				entry = airoha_ppe_foe_get_entry_locked(ppe, flow->slot[dir]);
++				if (!entry || !airoha_intra_tuple(flow, dir, entry))
++					continue;
++				if (entry->ib1 != flow->ib1[dir]) {
++					flow->ib1[dir] = entry->ib1;
++					flow->active_jiffies = jiffies;
++				}
++				if (time_after(flow->active_jiffies, active))
++					active = flow->active_jiffies;
++			}
++			if (time_after(jiffies, active + 30 * HZ)) {
++				if (airoha_intra_free(ppe, flow))
++					ppe->intra_gc_expired++;
++			}
++		}
++	}
++	if (!ppe->intra_stopping)
++		schedule_delayed_work(&ppe->intra_gc, 2 * HZ);
++	spin_unlock_bh(&ppe_lock);
++}
++
++static int airoha_intra_show(struct seq_file *seq, void *unused)
++{
++	struct airoha_ppe *ppe = seq->private;
++	struct airoha_intra_flow *flow;
++	unsigned int bucket;
++
++	spin_lock_bh(&ppe_lock);
++	seq_printf(seq, "observed=%llu installed=%llu nf_evicted=%llu fin_removed=%llu\n",
++		   ppe->intra_observed, ppe->intra_installed,
++		   ppe->intra_nf_evicted, ppe->intra_fin_removed);
++	seq_printf(seq, "flush_sta=%llu flush_bss=%llu flush_wed=%llu gc_expired=%llu\n",
++		   ppe->intra_flush_sta, ppe->intra_flush_bss,
++		   ppe->intra_flush_wed, ppe->intra_gc_expired);
++	seq_printf(seq, "rejected_packet=%llu rejected_meta=%llu rejected_full=%llu rejected_slot=%llu\n",
++		   ppe->intra_rejected_packet, ppe->intra_rejected_meta,
++		   ppe->intra_rejected_full, ppe->intra_rejected_slot);
++	seq_printf(seq, "hw_errors=%llu\n", ppe->intra_hw_errors);
++	for (bucket = 0; bucket < ARRAY_SIZE(ppe->intra_flows); bucket++) {
++		hlist_for_each_entry(flow, &ppe->intra_flows[bucket], node) {
++			__be32 source = htonl(flow->key.addr[0]);
++			__be32 dest = htonl(flow->key.addr[1]);
++
++			seq_printf(seq, "%pI4:%u %pI4:%u state=%u slots=%04x/%04x gen=%llu/%llu wcid=%u/%u bss=%u wed=%u ib1=%08x/%08x\n",
++				   &source, flow->key.port[0], &dest, flow->key.port[1],
++				   flow->tcp.state, flow->slot[0], flow->slot[1],
++				   flow->slot_gen[0], flow->slot_gen[1],
++				   flow->meta.wcid[0], flow->meta.wcid[1],
++				   flow->meta.bss_idx, flow->meta.wed_id,
++				   flow->ib1[0], flow->ib1[1]);
++		}
++	}
++	spin_unlock_bh(&ppe_lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_intra);
++
++#endif
++
+ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 					   struct flow_cls_offload *f)
+ {
+@@ -2315,6 +3011,9 @@
+ 
+ 	ppe->dev.ops.setup_tc_block_cb = airoha_ppe_setup_tc_block_cb;
+ 	ppe->dev.ops.check_skb = airoha_ppe_check_skb;
++	ppe->dev.ops.intra_observe = airoha_intra_observe;
++	ppe->dev.ops.intra_check = airoha_intra_check_reason;
++	ppe->dev.ops.intra_flush = airoha_intra_flush;
+ 	ppe->dev.ops.check_skb_reason = airoha_ppe_check_skb_reason;
+ 	ppe->dev.priv = ppe;
+ 	ppe->eth = eth;
+@@ -2322,6 +3021,11 @@
+ 	INIT_LIST_HEAD(&ppe->wed_block_cb_list);
+ 
+ 	ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
++	ppe->slots = devm_kcalloc(eth->dev, ppe_num_entries,
++				  sizeof(*ppe->slots), GFP_KERNEL);
++	if (!ppe->slots)
++		return -ENOMEM;
++	INIT_DELAYED_WORK(&ppe->intra_gc, airoha_intra_gc);
+ 	foe_size = ppe_num_entries * sizeof(struct airoha_foe_entry);
+ 	ppe->foe = dmam_alloc_coherent(eth->dev, foe_size, &ppe->foe_dma,
+ 				       GFP_KERNEL);
+@@ -2365,6 +3069,9 @@
+ 	err = airoha_ppe_debugfs_init(ppe);
+ 	if (err)
+ 		goto error_l2_flow_table_destroy;
++	debugfs_create_file("intra_flows", 0400, ppe->debugfs_dir, ppe,
++			    &airoha_intra_fops);
++	schedule_delayed_work(&ppe->intra_gc, 2 * HZ);
+ 
+ 	return 0;
+ 
+@@ -2380,8 +3087,21 @@
+ {
+ 	struct airoha_ppe *ppe = eth->ppe;
+ 	struct airoha_npu *npu;
++	struct airoha_intra_flow *flow;
++	struct hlist_node *next;
++	unsigned int bucket;
+ 	bool was_initialized;
+ 
++	spin_lock_bh(&ppe_lock);
++	ppe->intra_stopping = true;
++	spin_unlock_bh(&ppe_lock);
++	cancel_delayed_work_sync(&ppe->intra_gc);
++	spin_lock_bh(&ppe_lock);
++	for (bucket = 0; bucket < ARRAY_SIZE(ppe->intra_flows); bucket++)
++		hlist_for_each_entry_safe(flow, next, &ppe->intra_flows[bucket], node)
++			airoha_intra_free(ppe, flow);
++	spin_unlock_bh(&ppe_lock);
++
+ 	mutex_lock(&flow_offload_mutex);
+ 
+ 	spin_lock_bh(&ppe_lock);
+@@ -2403,6 +3123,16 @@
+ 
+ 	mutex_unlock(&flow_offload_mutex);
+ 
++	spin_lock_bh(&ppe_lock);
++	for (bucket = 0; bucket < ARRAY_SIZE(ppe->intra_flows); bucket++) {
++		hlist_for_each_entry_safe(flow, next, &ppe->intra_flows[bucket], node) {
++			hlist_del(&flow->node);
++			kfree(flow);
++		}
++	}
++	ppe->intra_count = 0;
++	spin_unlock_bh(&ppe_lock);
++
+ 	rhashtable_destroy(&eth->ppe->l2_flows);
+ 	rhashtable_destroy(&eth->flow_table);
+ 	debugfs_remove(eth->ppe->debugfs_dir);
+--- a/drivers/net/ethernet/airoha/airoha_wed.c
++++ b/drivers/net/ethernet/airoha/airoha_wed.c
+@@ -573,6 +573,12 @@
+ static void
+ mtk_wed_stop(struct mtk_wed_device *dev)
+ {
++	struct airoha_eth *eth = dev->hw->airoha;
++
++	WRITE_ONCE(dev->running, false);
++	if (eth && eth->ppe)
++		airoha_ppe_intra_flush_wed(&eth->ppe->dev, dev->wdma_idx);
++
+ 	airoha_wed_info(dev, "stop: running=%d irq_mask=%08x int_status=%08x\n",
+ 			dev->running, wed_r32(dev, MTK_WED_INT_MASK),
+ 			wed_r32(dev, MTK_WED_INT_STATUS));
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -16,8 +16,25 @@
+ 
+ #define AIROHA_PPE_RX_GEM_NONE 0xffff
+ 
++struct airoha_intra_meta {
++	u64 sta_gen[2];
++	u64 policy_epoch;
++	u16 wcid[2];
++	u8 mac[2][ETH_ALEN];
++	u8 wed_id;
++	u8 bss_idx;
++	u8 band;
++};
++
+ struct airoha_ppe_dev {
+ 	struct {
++		bool (*intra_check)(struct airoha_ppe_dev *dev,
++				    struct sk_buff *skb, u16 hash, u8 reason);
++		void (*intra_observe)(struct airoha_ppe_dev *dev,
++				      struct sk_buff *skb,
++				      const struct airoha_intra_meta *meta);
++		void (*intra_flush)(struct airoha_ppe_dev *dev, u8 wed_id,
++				    int bss_idx, int wcid, const u8 *mac);
+ 		int (*setup_tc_block_cb)(struct airoha_ppe_dev *dev,
+ 					 void *type_data);
+ 		void (*check_skb)(struct airoha_ppe_dev *dev,
+@@ -31,6 +48,44 @@
+ 	void *priv;
+ };
+ 
++static inline void
++airoha_ppe_intra_observe(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++			 const struct airoha_intra_meta *meta)
++{
++	if (dev && dev->ops.intra_observe)
++		dev->ops.intra_observe(dev, skb, meta);
++}
++
++static inline bool
++airoha_ppe_intra_check_reason(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++			      u16 hash, u8 reason)
++{
++	return dev && dev->ops.intra_check &&
++	       dev->ops.intra_check(dev, skb, hash, reason);
++}
++
++static inline void
++airoha_ppe_intra_flush_sta(struct airoha_ppe_dev *dev, u8 wed_id,
++			   u16 wcid, const u8 *mac)
++{
++	if (dev && dev->ops.intra_flush)
++		dev->ops.intra_flush(dev, wed_id, -1, wcid, mac);
++}
++
++static inline void
++airoha_ppe_intra_flush_bss(struct airoha_ppe_dev *dev, u8 wed_id, u8 bss_idx)
++{
++	if (dev && dev->ops.intra_flush)
++		dev->ops.intra_flush(dev, wed_id, bss_idx, -1, NULL);
++}
++
++static inline void
++airoha_ppe_intra_flush_wed(struct airoha_ppe_dev *dev, u8 wed_id)
++{
++	if (dev && dev->ops.intra_flush)
++		dev->ops.intra_flush(dev, wed_id, -1, -1, NULL);
++}
++
+ #if (IS_BUILTIN(CONFIG_NET_AIROHA) || IS_MODULE(CONFIG_NET_AIROHA))
+ struct airoha_ppe_dev *airoha_ppe_get_dev(struct device *dev);
+ void airoha_ppe_put_dev(struct airoha_ppe_dev *dev);

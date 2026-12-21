@@ -1,0 +1,83 @@
+From: Enceka <enceka@yeah.net>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] net: airoha: tune AN7581 QDMA0 SRAM thresholds and WRED
+
+Apply the AN7581 queue thresholds and weighted drop configuration to
+QDMA0 while retaining the separate WAN settings.
+
+Merged from:
+  998-13-net-airoha-tune-an7581-qdma0-sram-thresholds-and-wred.patch
+  pbs05/ponwrt 181100b18220f01e50eee3b9de1a668db76a4396
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1757,13 +1757,14 @@
+ 	if (num_desc < 0x200)
+ 		return;
+ 
++	/* Hardware thresholds count blocks, not forwarding descriptors. */
+ 	if (num_desc != 0x4000) {
+-		thresholds[0].max = (num_desc * 9) / 10;
+-		thresholds[0].min = num_desc >> 1;
+-		thresholds[1].max = num_desc >> 1;
+-		thresholds[1].min = min_t(u32, 0x0400,
+-					  max_t(u32, 0x0080, num_desc >> 4));
+-		thresholds[2].max = num_desc >> 1;
++		thresholds[0].max = min_t(u32, 0x3ff0, num_desc << 1);
++		thresholds[0].min = min_t(u32, 0x3f00, (num_desc * 11) >> 3);
++		thresholds[1].max = min_t(u32, 0x3ff0, (num_desc * 3) >> 1);
++		thresholds[1].min = clamp_t(u32, num_desc >> 3, 0x0080, 0x0400);
++		thresholds[2].max = min_t(u32, 0x2000, num_desc);
++		thresholds[2].min = clamp_t(u32, num_desc >> 5, 0x0020, 0x0080);
+ 	}
+ 
+ 	/* Small inherited channel thresholds drop 2.5G-to-1G bursts early.
+@@ -1779,11 +1780,17 @@
+ 			       FIELD_PREP(TXQ_CNGST_MIN_THR_MASK, thresholds[i].min >> 1));
+ 	}
+ 
++	/* Stage WRED bands and probabilities before enabling congestion WRED. */
++	airoha_qdma_wr(qdma, REG_TXQ_WRED_NORM_CFG, 0x00c398a4);
++	airoha_qdma_wr(qdma, REG_TXQ_WRED_DEI_CFG, 0x00c398a4);
++	airoha_qdma_wr(qdma, REG_TXQ_WRED_NORM_PROB, 0x260d0502);
++	airoha_qdma_wr(qdma, REG_TXQ_WRED_DEI_PROB, 0x260d0502);
++
+ 	/* Recalculate on configuration, packet arrival and every 250 us. */
+-	mask = TXQ_CNGST_DYN_EN | TXQ_CNGST_CFG_TRIGGER |
++	mask = TXQ_CNGST_DYN_EN | TXQ_CNGST_WRED_EN | TXQ_CNGST_CFG_TRIGGER |
+ 	       TXQ_CNGST_PACKET_TRIGGER | TXQ_CNGST_TIME_TRIGGER |
+ 	       TXQ_CNGST_TICKSEL_MASK;
+-	cfg = TXQ_CNGST_DYN_EN | TXQ_CNGST_CFG_TRIGGER |
++	cfg = TXQ_CNGST_DYN_EN | TXQ_CNGST_WRED_EN | TXQ_CNGST_CFG_TRIGGER |
+ 	      TXQ_CNGST_PACKET_TRIGGER | TXQ_CNGST_TIME_TRIGGER |
+ 	      FIELD_PREP(TXQ_CNGST_TICKSEL_MASK, 250);
+ 	airoha_qdma_rmw(qdma, REG_TXQ_CNGST_CFG, mask, cfg);
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -810,6 +810,9 @@
+ #define INGRESS_SLOW_TICK_RATIO_MASK	GENMASK(29, 16)
+ #define INGRESS_FAST_TICK_MASK		GENMASK(15, 0)
+ 
++#define REG_TXQ_WRED_NORM_PROB		0x0080
++#define REG_TXQ_WRED_DEI_PROB		0x0084
++
+ #define REG_QUEUE_CLOSE_CFG(_n)		(0x00a0 + ((_n) & 0xfc))
+ #define TXQ_DISABLE_CHAN_QUEUE_MASK(_n, _m)	BIT((_m) + (((_n) & 0x3) << 3))
+ 
+@@ -889,10 +892,14 @@
+ #define GLB_SLOW_TICK_RATIO_MASK	GENMASK(29, 16)
+ #define GLB_FAST_TICK_MASK		GENMASK(15, 0)
+ 
++#define REG_TXQ_WRED_NORM_CFG		0x1090
++#define REG_TXQ_WRED_DEI_CFG		0x1094
++
+ #define REG_TXQ_CNGST_CFG		0x10a0
+ #define TXQ_CNGST_DROP_EN		BIT(31)
+ #define TXQ_CNGST_DEI_DROP_EN		BIT(30)
+ #define TXQ_CNGST_DYN_EN		BIT(29)
++#define TXQ_CNGST_WRED_EN		BIT(28)
+ #define TXQ_CNGST_CFG_TRIGGER		BIT(18)
+ #define TXQ_CNGST_PACKET_TRIGGER	BIT(17)
+ #define TXQ_CNGST_TIME_TRIGGER		BIT(16)

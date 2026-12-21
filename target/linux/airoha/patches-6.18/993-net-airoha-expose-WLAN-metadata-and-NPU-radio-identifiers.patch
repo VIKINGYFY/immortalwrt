@@ -1,0 +1,81 @@
+From: Enceka <enceka@yeah.net>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] net: airoha: expose WLAN metadata and NPU radio identifiers
+
+Provide the receive reason and ingress GEM to the PPE and define the NPU
+radio identifiers used by the wireless driver.
+
+Merged from:
+  993-net-airoha-npu-wlan-offload-compat.patch
+  pbs05/ponwrt 181100b18220f01e50eee3b9de1a668db76a4396
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -14,6 +14,8 @@
+ 	PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED = 0x0f,
+ };
+ 
++#define AIROHA_PPE_RX_GEM_NONE 0xffff
++
+ struct airoha_ppe_dev {
+ 	struct {
+ 		int (*setup_tc_block_cb)(struct airoha_ppe_dev *dev,
+@@ -21,6 +23,9 @@
+ 		void (*check_skb)(struct airoha_ppe_dev *dev,
+ 				  struct sk_buff *skb, u16 hash,
+ 				  bool rx_wlan);
++		void (*check_skb_reason)(struct airoha_ppe_dev *dev,
++					 struct sk_buff *skb, u16 hash,
++					 u8 reason, u16 ingress_gem);
+ 	} ops;
+ 
+ 	void *priv;
+@@ -42,6 +47,15 @@
+ {
+ 	dev->ops.check_skb(dev, skb, hash, rx_wlan);
+ }
++
++static inline void
++airoha_ppe_dev_check_skb_reason(struct airoha_ppe_dev *dev,
++				struct sk_buff *skb, u16 hash, u8 reason,
++				u16 ingress_gem)
++{
++	if (dev && dev->ops.check_skb_reason)
++		dev->ops.check_skb_reason(dev, skb, hash, reason, ingress_gem);
++}
+ #else
+ static inline struct airoha_ppe_dev *airoha_ppe_get_dev(struct device *dev)
+ {
+@@ -63,6 +77,13 @@
+ 					    bool rx_wlan)
+ {
+ }
++
++static inline void
++airoha_ppe_dev_check_skb_reason(struct airoha_ppe_dev *dev,
++				struct sk_buff *skb, u16 hash, u8 reason,
++				u16 ingress_gem)
++{
++}
+ #endif
+ 
+ #define NPU_NUM_CORES		8
+@@ -112,6 +133,16 @@
+ 	u8 txwi[NPU_TXWI_LEN];
+ } __packed;
+ 
++enum airoha_npu_wlan_chip {
++	AIROHA_NPU_WLAN_NONE,
++	AIROHA_NPU_WLAN_MT7915,
++	AIROHA_NPU_WLAN_MT7915_DBDC,
++	AIROHA_NPU_WLAN_MT7916,
++	AIROHA_NPU_WLAN_MT7990,
++	AIROHA_NPU_WLAN_MT7992,
++	AIROHA_NPU_WLAN_MT7996,
++};
++
+ enum airoha_npu_wlan_set_cmd {
+ 	WLAN_FUNC_SET_WAIT_PCIE_ADDR,
+ 	WLAN_FUNC_SET_WAIT_DESC,

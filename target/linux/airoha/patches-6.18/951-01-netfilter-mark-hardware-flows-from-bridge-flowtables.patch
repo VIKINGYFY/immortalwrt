@@ -1,0 +1,36 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] netfilter: mark hardware flows from bridge flowtables
+
+The local generic flowtable preserves software hop limits. Pass the
+bridge origin to the PPE so the hardware applies the same policy.
+
+Merged from:
+  951-01-netfilter-preserve-bridge-fastpath-hop-limits.patch
+  pbs05/ponwrt d7e801c2e00ff07f141c836a46bd71fe1cbb3fdb
+  pbs05/ponwrt 181100b18220f01e50eee3b9de1a668db76a4396
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/include/net/flow_offload.h
++++ b/include/net/flow_offload.h
+@@ -446,6 +446,8 @@
+ 
+ struct flow_rule {
+ 	struct flow_match	match;
++	/* A bridge fastpath must preserve the IP TTL and IPv6 hop limit. */
++	bool			is_bridge;
+ 	struct flow_action	action;
+ };
+ 
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -834,6 +834,8 @@
+ 			enum flow_offload_tuple_dir dir,
+ 			struct nf_flow_rule *flow_rule)
+ {
++	flow_rule->rule->is_bridge = true;
++
+ 	if (nf_flow_rule_route_common(net, flow, dir, flow_rule) < 0)
+ 		return -1;
+ 

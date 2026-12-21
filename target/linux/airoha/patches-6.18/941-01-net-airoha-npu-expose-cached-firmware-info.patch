@@ -1,0 +1,118 @@
+From: Huajin Wang <7976028+excelwang@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] net: airoha: expose cached NPU firmware and core information
+
+Publish the probe-time firmware identity and initialized core count
+without mailbox traffic on reads. Return ENODATA when the initial
+firmware query fails.
+
+Merged from:
+  941-01-net-airoha-npu-expose-cached-firmware-info.patch
+  pbs05/ponwrt 181100b18220f01e50eee3b9de1a668db76a4396
+  fd8a1339bae8ec44d64f29337ff341754a6296ca
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- /dev/null
++++ b/Documentation/ABI/testing/sysfs-driver-airoha-npu
+@@ -0,0 +1,20 @@
++What:           /sys/bus/platform/devices/.../fw_version
++Date:           October 2026
++Contact:        netdev@vger.kernel.org
++Description:
++                Read-only firmware version of a device bound to airoha-npu,
++                formatted as unsigned decimal major.minor followed by a newline.
++                The value is cached from the existing firmware query during
++                probe. Reading this file does not access hardware or send a
++                mailbox request. If that query failed, read returns ENODATA;
++                no version is inferred from a firmware file on disk.
++                This is boot-time identity, not a firmware health indicator.
++
++What:           /sys/bus/platform/devices/.../num_cores
++Date:           October 2026
++Contact:        netdev@vger.kernel.org
++Description:
++                Read-only decimal number of NPU cores initialized by the bound
++                driver, followed by a newline. Derived from the driver's core
++                array, not the host CPU count or a userspace SoC assumption.
++                This is not a count of currently busy or healthy cores.
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -12,6 +12,7 @@
+ #include <linux/of_platform.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/regmap.h>
++#include <linux/sysfs.h>
+ 
+ #include "airoha_eth.h"
+ 
+@@ -723,6 +724,35 @@
+ 	.disable_locking	= true,
+ };
+ 
++static ssize_t fw_version_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct airoha_npu *npu = dev_get_drvdata(dev);
++
++	if (!npu->fw_version_valid)
++		return -ENODATA;
++
++	return sysfs_emit(buf, "%u.%u\n", npu->fw_version >> 16,
++			  npu->fw_version & 0xffff);
++}
++static DEVICE_ATTR_RO(fw_version);
++
++static ssize_t num_cores_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct airoha_npu *npu = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%zu\n", ARRAY_SIZE(npu->cores));
++}
++static DEVICE_ATTR_RO(num_cores);
++
++static struct attribute *airoha_npu_attrs[] = {
++	&dev_attr_fw_version.attr,
++	&dev_attr_num_cores.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(airoha_npu);
++
+ static int airoha_npu_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -837,9 +867,12 @@
+ 	msleep(100);
+ 
+ 	if (!airoha_npu_wlan_msg_get(npu, 0, WLAN_FUNC_GET_WAIT_NPU_VERSION,
+-				     &val, sizeof(val), GFP_KERNEL))
++				     &val, sizeof(val), GFP_KERNEL)) {
++		npu->fw_version = val;
++		npu->fw_version_valid = true;
+ 		dev_info(dev, "NPU fw version: %0d.%d\n",
+ 			 (val >> 16) & 0xffff, val & 0xffff);
++	}
+ 
+ 	platform_set_drvdata(pdev, npu);
+ 
+@@ -851,6 +884,7 @@
+ 	.driver = {
+ 		.name = "airoha-npu",
+ 		.of_match_table = of_airoha_npu_match,
++		.dev_groups = airoha_npu_groups,
+ 	},
+ };
+ module_platform_driver(airoha_npu_driver);
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -167,6 +167,9 @@
+ #if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
+ 	struct device *dev;
+ 	struct regmap *regmap;
++	/* Firmware identity sampled once during probe, never by status readers. */
++	u32 fw_version;
++	bool fw_version_valid;
+ 
+ 	struct airoha_npu_core {
+ 		struct airoha_npu *npu;

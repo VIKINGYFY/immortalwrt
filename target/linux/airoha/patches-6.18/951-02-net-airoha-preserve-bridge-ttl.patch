@@ -1,0 +1,26 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Mon, 21 Dec 2026 21:13:07 +0800
+Subject: [PATCH] net: airoha: preserve hop limits for bridged PPE flows
+
+Clear the TTL decrement bit for native L2 entries and IP tuples
+installed by the bridge flowtable. Retain the routed entry behavior.
+
+Merged from:
+  951-02-net-airoha-preserve-bridge-ttl.patch
+  pbs05/ponwrt 181100b18220f01e50eee3b9de1a668db76a4396
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1430,6 +1430,10 @@
+ 		return err;
+ 	}
+ 
++	/* IPv4/IPv6 5-tuples can originate from a bridge flowtable too. */
++	if (rule->is_bridge || offload_type == PPE_PKT_TYPE_BRIDGE)
++		hwe.ib1 &= ~AIROHA_FOE_IB1_BIND_TTL;
++
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
+ 		struct flow_match_ports ports;
+ 
