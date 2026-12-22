@@ -57,7 +57,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #include <uapi/linux/ppp_defs.h>
  
  #include "airoha_regs.h"
-@@ -491,6 +493,88 @@
+@@ -491,6 +493,88 @@ static void airoha_fe_crsn_qsel_init(str
  				 CDM_CRSN_QSEL_Q1));
  }
  
@@ -146,7 +146,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static int airoha_fe_init(struct airoha_eth *eth)
  {
  	airoha_fe_maccr_init(eth);
-@@ -616,6 +700,7 @@
+@@ -616,6 +700,7 @@ static int airoha_qdma_fill_rx_queue(str
  		e->dma_addr = page_pool_get_dma_addr(page) + offset;
  		e->dma_len = SKB_WITH_OVERHEAD(AIROHA_RX_LEN(q->buf_size));
  
@@ -154,7 +154,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		val = FIELD_PREP(QDMA_DESC_LEN_MASK, e->dma_len);
  		WRITE_ONCE(desc->ctrl, cpu_to_le32(val));
  		WRITE_ONCE(desc->addr, cpu_to_le32(e->dma_addr));
-@@ -657,13 +742,146 @@
+@@ -657,13 +742,146 @@ airoha_qdma_get_gdm_dev(struct airoha_et
  	return port->devs[d] ? port->devs[d] : ERR_PTR(-ENODEV);
  }
  
@@ -305,7 +305,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	while (done < budget) {
  		struct airoha_queue_entry *e = &q->entry[q->tail];
-@@ -696,7 +914,9 @@
+@@ -696,7 +914,9 @@ static int airoha_qdma_rx_process(struct
  		if (IS_ERR(dev))
  			goto free_frag;
  
@@ -315,7 +315,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		if (!q->skb) { /* first buffer */
  			q->skb = napi_build_skb(e->buf - AIROHA_RX_HEADROOM,
  						q->buf_size);
-@@ -707,9 +927,17 @@
+@@ -707,9 +927,17 @@ static int airoha_qdma_rx_process(struct
  			__skb_put(q->skb, len);
  			skb_mark_for_recycle(q->skb);
  			q->skb->dev = netdev;
@@ -334,7 +334,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		} else { /* scattered frame */
  			struct skb_shared_info *shinfo = skb_shinfo(q->skb);
  			int nr_frags = shinfo->nr_frags;
-@@ -742,7 +970,6 @@
+@@ -742,7 +970,6 @@ static int airoha_qdma_rx_process(struct
  						  &port->dsa_meta[sptag]->dst);
  		}
  
@@ -342,7 +342,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		hash = FIELD_GET(AIROHA_RXD4_FOE_ENTRY, msg1);
  		if (hash != AIROHA_RXD4_FOE_ENTRY)
  			skb_set_hash(q->skb, jhash_1word(hash, 0),
-@@ -800,12 +1027,10 @@
+@@ -800,12 +1027,10 @@ static int airoha_qdma_rx_napi_poll(stru
  static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
  				     struct airoha_qdma *qdma, int ndesc)
  {
@@ -356,20 +356,19 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		.nid = NUMA_NO_NODE,
  		.dev = qdma->eth->dev,
  		.napi = &q->napi,
-@@ -813,9 +1038,10 @@
+@@ -813,9 +1038,10 @@ static int airoha_qdma_init_rx_queue(str
  	struct airoha_eth *eth = qdma->eth;
  	int qid = q - &qdma->q_rx[0], thr;
  	dma_addr_t dma_addr;
--
--	q->buf_size = PAGE_SIZE / 2;
 +	bool lro_q;
-+
+ 
+-	q->buf_size = PAGE_SIZE / 2;
  	q->qdma = qdma;
 +	lro_q = airoha_qdma_is_lro_queue(q);
  
  	q->entry = devm_kzalloc(eth->dev, ndesc * sizeof(*q->entry),
  				GFP_KERNEL);
-@@ -827,6 +1053,9 @@
+@@ -827,6 +1053,9 @@ static int airoha_qdma_init_rx_queue(str
  	if (!q->desc)
  		return -ENOMEM;
  
@@ -379,7 +378,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	q->page_pool = page_pool_create(&pp_params);
  	if (IS_ERR(q->page_pool)) {
  		int err = PTR_ERR(q->page_pool);
-@@ -835,6 +1064,7 @@
+@@ -835,6 +1064,7 @@ static int airoha_qdma_init_rx_queue(str
  		return err;
  	}
  
@@ -387,7 +386,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	q->ndesc = ndesc;
  	netif_napi_add(eth->napi_dev, &q->napi, airoha_qdma_rx_napi_poll);
  
-@@ -848,7 +1078,12 @@
+@@ -848,7 +1078,12 @@ static int airoha_qdma_init_rx_queue(str
  			FIELD_PREP(RX_RING_THR_MASK, thr));
  	airoha_qdma_rmw(qdma, REG_RX_DMA_IDX(qid), RX_RING_DMA_IDX_MASK,
  			FIELD_PREP(RX_RING_DMA_IDX_MASK, q->head));
@@ -401,7 +400,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	airoha_qdma_fill_rx_queue(q);
  
-@@ -870,6 +1105,7 @@
+@@ -870,6 +1105,7 @@ static void airoha_qdma_cleanup_rx_queue
  					page_pool_get_dma_dir(q->page_pool));
  		page_pool_put_full_page(q->page_pool, page, false);
  		/* Reset DMA descriptor */
@@ -409,7 +408,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		WRITE_ONCE(desc->ctrl, 0);
  		WRITE_ONCE(desc->addr, 0);
  		WRITE_ONCE(desc->data, 0);
-@@ -1896,6 +2132,34 @@
+@@ -1896,6 +2132,34 @@ static void airoha_update_hw_stats(struc
  	spin_unlock(&port->stats_lock);
  }
  
@@ -444,7 +443,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static void airoha_dev_set_xmit_frame_size(struct net_device *netdev)
  {
  	struct airoha_gdm_dev *dev = netdev_priv(netdev);
-@@ -1913,14 +2177,28 @@
+@@ -1913,14 +2177,28 @@ static int airoha_dev_open(struct net_de
  	struct airoha_gdm_port *port = dev->port;
  	u32 pse_port = FE_PSE_PORT_PPE1;
  	struct airoha_qdma *qdma;
@@ -475,7 +474,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (netdev_uses_dsa(netdev))
  		airoha_fe_set(qdma->eth, REG_GDM_INGRESS_CFG(port->id),
  			      GDM_STAG_EN_MASK);
-@@ -1937,6 +2215,9 @@
+@@ -1937,6 +2215,9 @@ static int airoha_dev_open(struct net_de
  	airoha_set_gdm_port_fwd_cfg(qdma->eth, REG_GDM_FWD_CFG(port->id),
  				    pse_port);
  
@@ -485,7 +484,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	return 0;
  }
  
-@@ -1954,6 +2235,10 @@
+@@ -1954,6 +2235,10 @@ static int airoha_dev_stop(struct net_de
  		airoha_set_gdm_port_fwd_cfg(dev->eth,
  					    REG_GDM_FWD_CFG(port->id),
  					    FE_PSE_PORT_DROP);
@@ -496,7 +495,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	return 0;
  }
  
-@@ -2115,11 +2400,14 @@
+@@ -2115,11 +2400,14 @@ static void airoha_dev_set_qdma(struct a
  	qdma = &eth->qdma[!airoha_is_lan_gdm_dev(dev)];
  	cur_qdma = airoha_qdma_deref(dev);
  
@@ -512,7 +511,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	synchronize_rcu();
  
  	ppe_id = !airoha_is_lan_gdm_dev(dev) && airoha_ppe_is_enabled(eth, 1);
-@@ -2136,8 +2424,14 @@
+@@ -2136,8 +2424,14 @@ static void airoha_dev_set_qdma(struct a
  			airoha_qdma_rr(qdma, REG_CNTR_VAL((i << 1) + 1));
  	}
  
@@ -528,7 +527,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  static int airoha_dev_init(struct net_device *netdev)
-@@ -2288,6 +2582,32 @@
+@@ -2288,6 +2582,32 @@ int airoha_get_fe_port(struct airoha_gdm
  	}
  }
  
@@ -561,7 +560,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
  				   struct net_device *netdev)
  {
-@@ -3219,7 +3539,7 @@
+@@ -3219,7 +3539,7 @@ static int airoha_enable_qos_for_gdm34(s
  	struct airoha_gdm_dev *wan_dev, *dev = netdev_priv(netdev);
  	struct airoha_gdm_port *port = dev->port;
  	struct airoha_eth *eth = dev->eth;
@@ -570,7 +569,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	if (port->id != AIROHA_GDM3_IDX &&
  	    port->id != AIROHA_GDM4_IDX) {
-@@ -3238,6 +3558,7 @@
+@@ -3238,6 +3558,7 @@ static int airoha_enable_qos_for_gdm34(s
  		    wan_dev->port->id == AIROHA_GDM2_IDX) {
  			NL_SET_ERR_MSG_MOD(extack,
  					   "QoS configured for WAN device");
@@ -578,7 +577,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			goto error_unlock;
  		}
  		airoha_disable_qos_for_gdm34(netdev_from_priv(wan_dev));
-@@ -3363,6 +3684,8 @@
+@@ -3363,6 +3684,8 @@ static const struct net_device_ops airoh
  	.ndo_stop		= airoha_dev_stop,
  	.ndo_change_mtu		= airoha_dev_change_mtu,
  	.ndo_select_queue	= airoha_dev_select_queue,
@@ -587,7 +586,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	.ndo_start_xmit		= airoha_dev_xmit,
  	.ndo_get_stats64        = airoha_dev_get_stats64,
  	.ndo_set_mac_address	= airoha_dev_set_macaddr,
-@@ -3450,11 +3773,9 @@
+@@ -3450,11 +3773,9 @@ static int airoha_alloc_gdm_device(struc
  	netdev->ethtool_ops = &airoha_ethtool_ops;
  	netdev->max_mtu = AIROHA_MAX_MTU;
  	netdev->watchdog_timeo = 5 * HZ;
@@ -623,7 +622,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #define PSE_RSV_PAGES			128
  #define PSE_QUEUE_RSV_PAGES		64
  
-@@ -563,6 +575,8 @@
+@@ -563,6 +575,8 @@ struct airoha_qdma {
  	struct airoha_eth *eth;
  	void __iomem *regs;
  
@@ -632,12 +631,10 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	struct airoha_irq_bank irq_banks[AIROHA_MAX_NUM_IRQ_BANKS];
  
  	struct airoha_tx_irq_queue q_tx_irq[AIROHA_NUM_TX_IRQ];
-@@ -715,6 +729,18 @@
- static inline bool airoha_is_7583(struct airoha_eth *eth)
- {
+@@ -717,6 +731,18 @@ static inline bool airoha_is_7583(struct
  	return eth->soc->version == 0x7583;
-+}
-+
+ }
+ 
 +static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
 +{
 +	struct airoha_qdma *qdma = q->qdma;
@@ -648,16 +645,17 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +		     AIROHA_MAX_NUM_LRO_QUEUES);
 +
 +	return !!(AIROHA_RXQ_LRO_EN_MASK & BIT(qid));
- }
- 
++}
++
  int airoha_get_fe_port(struct airoha_gdm_dev *dev);
+ bool airoha_is_valid_gdm_dev(struct airoha_eth *eth,
+ 			     struct airoha_gdm_dev *dev);
 --- a/drivers/net/ethernet/airoha/airoha_regs.h
 +++ b/drivers/net/ethernet/airoha/airoha_regs.h
-@@ -121,6 +121,20 @@
- #define REG_CDM_CRSN_QSEL(_n, _m)	(CDM_BASE(_n) + 0x10 + ((_m) << 2))
+@@ -122,6 +122,20 @@
  #define CDM_CRSN_QSEL_REASON_MASK(_n)	\
  	GENMASK(4 + (((_n) % 4) << 3),	(((_n) % 4) << 3))
-+
+ 
 +#define REG_CDM_LRO_RXQ(_n, _m)		(CDM_BASE(_n) + 0x78 + ((_m) & 0x4))
 +#define LRO_RXQ_MASK(_n)		GENMASK(4 + (((_n) & 0x3) << 3), ((_n) & 0x3) << 3)
 +
@@ -671,9 +669,10 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +#define REG_CDM_LRO_AGE_TIME(_n)	(CDM_BASE(_n) + 0x88)
 +#define CDM_LRO_AGE_TIME_MASK		GENMASK(31, 16)
 +#define CDM_LRO_AGG_TIME_MASK		GENMASK(15, 0)
- 
++
  #define REG_GDM_FWD_CFG(_n)		GDM_BASE(_n)
  #define GDM_PAD_EN_MASK			BIT(28)
+ #define GDM_DROP_CRC_ERR_MASK		BIT(23)
 @@ -887,9 +901,16 @@
  #define QDMA_ETH_RXMSG_SPORT_MASK	GENMASK(25, 21)
  #define QDMA_ETH_RXMSG_CRSN_MASK	GENMASK(20, 16)

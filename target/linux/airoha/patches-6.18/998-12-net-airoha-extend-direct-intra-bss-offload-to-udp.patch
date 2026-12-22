@@ -13,7 +13,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/ethernet/airoha/airoha_eth.h
 +++ b/drivers/net/ethernet/airoha/airoha_eth.h
-@@ -753,6 +753,9 @@
+@@ -753,6 +753,9 @@ struct airoha_ppe {
  	struct hlist_head intra_flows[256];
  	struct delayed_work intra_gc;
  	unsigned int intra_count;
@@ -33,7 +33,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #include <net/ip.h>
  #include <net/ipv6.h>
  #include <net/pkt_cls.h>
-@@ -1516,6 +1517,7 @@
+@@ -1516,6 +1517,7 @@ static inline bool airoha_intra_slot_mat
  #endif
  
  #define AIROHA_INTRA_LIMIT 1024
@@ -41,7 +41,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #define AIROHA_INTRA_NO_SLOT 0xffff
  
  struct airoha_intra_key {
-@@ -1549,8 +1551,32 @@
+@@ -1549,8 +1551,32 @@ struct airoha_intra_flow {
  	u32 ib1[2];
  	unsigned long last_jiffies;
  	unsigned long active_jiffies;
@@ -74,7 +74,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static bool airoha_intra_ipv6_unicast(const struct in6_addr *addr)
  {
  	return !ipv6_addr_any(addr) && !ipv6_addr_loopback(addr) &&
-@@ -1564,6 +1590,7 @@
+@@ -1564,6 +1590,7 @@ static bool airoha_intra_parse(struct sk
  	struct iphdr ipbuf, *ip;
  	struct ipv6hdr ip6buf, *ip6;
  	struct tcphdr tcpbuf, *tcp;
@@ -82,7 +82,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	unsigned int offset, length, header;
  	u32 source = 0, dest = 0;
  	u16 sport, dport;
-@@ -1578,27 +1605,30 @@
+@@ -1578,27 +1605,30 @@ static bool airoha_intra_parse(struct sk
  		return false;
  	if (eth->h_proto == htons(ETH_P_IPV6)) {
  		ip6 = skb_header_pointer(skb, ETH_HLEN, sizeof(ip6buf), &ip6buf);
@@ -117,7 +117,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		return false;
  	source = ntohl(ip->saddr);
  	dest = ntohl(ip->daddr);
-@@ -1614,14 +1644,27 @@
+@@ -1614,14 +1644,27 @@ static bool airoha_intra_parse(struct sk
  		return false;
  	length = ntohs(ip->tot_len);
  	offset = ETH_HLEN + sizeof(*ip);
@@ -147,7 +147,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	tcp = skb_header_pointer(skb, offset, sizeof(tcpbuf), &tcpbuf);
  	if (!tcp || tcp->doff < 5)
  		return false;
-@@ -1634,15 +1677,15 @@
+@@ -1634,15 +1677,15 @@ tcp_header:
  	    dport == 67 || dport == 68 || dport == 5353 ||
  	    sport == 546 || sport == 547 || dport == 546 || dport == 547)
  		return false;
@@ -168,7 +168,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	packet->dir = dir;
  	return true;
  }
-@@ -1667,10 +1710,13 @@
+@@ -1667,10 +1710,13 @@ static bool airoha_intra_tuple(const str
  			       unsigned int dir,
  			       const struct airoha_foe_entry *entry)
  {
@@ -183,7 +183,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		       !memcmp(entry->ipv6.src_ip, flow->template[dir].ipv6.src_ip,
  			       sizeof(entry->ipv6.src_ip)) &&
  		       !memcmp(entry->ipv6.dest_ip, flow->template[dir].ipv6.dest_ip,
-@@ -1678,7 +1724,6 @@
+@@ -1678,7 +1724,6 @@ static bool airoha_intra_tuple(const str
  		       entry->ipv6.ports == flow->template[dir].ipv6.ports;
  	return FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1) ==
  		PPE_PKT_TYPE_IPV4_HNAPT &&
@@ -191,7 +191,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	       !memcmp(&entry->ipv4.orig_tuple,
  		       &flow->template[dir].ipv4.orig_tuple,
  		       sizeof(entry->ipv4.orig_tuple));
-@@ -1780,6 +1825,8 @@
+@@ -1780,6 +1825,8 @@ static bool airoha_intra_free(struct air
  		return false;
  	hlist_del(&flow->node);
  	ppe->intra_count--;
@@ -200,7 +200,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	kfree(flow);
  	return true;
  }
-@@ -1808,7 +1855,7 @@
+@@ -1808,7 +1855,7 @@ static int airoha_intra_template(struct
  	err = airoha_ppe_foe_entry_prepare(ppe->eth, entry, skb->dev,
  					   ipv6 ? PPE_PKT_TYPE_IPV6_ROUTE_5T :
  					   PPE_PKT_TYPE_IPV4_HNAPT, &data,
@@ -209,7 +209,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (err)
  		return err;
  	entry->ib1 &= ~AIROHA_FOE_IB1_BIND_TTL;
-@@ -1881,8 +1928,14 @@
+@@ -1881,8 +1928,14 @@ static void airoha_intra_observe(struct
  		}
  		goto observe;
  	}
@@ -225,7 +225,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (ppe->intra_count >= AIROHA_INTRA_LIMIT) {
  		ppe->intra_rejected_full++;
  		goto unlock;
-@@ -1894,6 +1947,7 @@
+@@ -1894,6 +1947,7 @@ static void airoha_intra_observe(struct
  	}
  	flow->key = packet.key;
  	flow->meta = normalized;
@@ -233,7 +233,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	flow->slot[0] = AIROHA_INTRA_NO_SLOT;
  	flow->slot[1] = AIROHA_INTRA_NO_SLOT;
  	if (airoha_intra_template(ppe, skb, flow, 0) ||
-@@ -1904,11 +1958,26 @@
+@@ -1904,11 +1958,26 @@ static void airoha_intra_observe(struct
  	}
  	hlist_add_head(&flow->node, &ppe->intra_flows[bucket]);
  	ppe->intra_count++;
@@ -260,7 +260,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	flow->last_jiffies = jiffies;
  	airoha_intra_tcp_step(&flow->tcp, dir, packet.seq, packet.ack,
  			      packet.len, packet.flags);
-@@ -1963,6 +2032,8 @@
+@@ -1963,6 +2032,8 @@ static bool airoha_intra_check(struct ai
  	lockdep_assert_held(&ppe_lock);
  	if (fin && slot->owner == AIROHA_PPE_SLOT_OWNER_INTRA) {
  		flow = slot->intra;
@@ -269,7 +269,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		if (!airoha_intra_parse(skb, &packet) ||
  		    memcmp(&flow->key, &packet.key, sizeof(packet.key)) ||
  		    !ether_addr_equal(flow->meta.mac[0], packet.mac[0]) ||
-@@ -2051,6 +2122,15 @@
+@@ -2051,6 +2122,15 @@ static void airoha_intra_gc(struct work_
  	for (bucket = 0; bucket < ARRAY_SIZE(ppe->intra_flows); bucket++) {
  		hlist_for_each_entry_safe(flow, next, &ppe->intra_flows[bucket], node) {
  			unsigned long active = flow->last_jiffies;
@@ -285,7 +285,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  			if (flow->tcp.state == AIROHA_INTRA_CLOSING)
  				airoha_intra_unbind(ppe, flow);
-@@ -2069,7 +2149,10 @@
+@@ -2069,7 +2149,10 @@ static void airoha_intra_gc(struct work_
  				if (time_after(flow->active_jiffies, active))
  					active = flow->active_jiffies;
  			}
@@ -297,7 +297,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  				if (airoha_intra_free(ppe, flow))
  					ppe->intra_gc_expired++;
  			}
-@@ -2097,11 +2180,17 @@
+@@ -2097,11 +2180,17 @@ static int airoha_intra_show(struct seq_
  		   ppe->intra_rejected_packet, ppe->intra_rejected_meta,
  		   ppe->intra_rejected_full, ppe->intra_rejected_slot);
  	seq_printf(seq, "hw_errors=%llu\n", ppe->intra_hw_errors);
@@ -315,7 +315,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			if (flow->key.family == AF_INET6)
  				seq_printf(seq, "[%pI6c]:%u [%pI6c]:%u smac_id=%u/%u ",
  					   &flow->key.addr6[0], flow->key.port[0],
-@@ -3198,6 +3287,7 @@
+@@ -3198,6 +3287,7 @@ void airoha_ppe_deinit(struct airoha_eth
  		}
  	}
  	ppe->intra_count = 0;

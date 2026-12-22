@@ -27,7 +27,7 @@ Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
 ---
 --- a/drivers/net/ppp/ppp_generic.c
 +++ b/drivers/net/ppp/ppp_generic.c
-@@ -124,6 +124,7 @@ struct ppp {
+@@ -125,6 +125,7 @@ struct ppp {
  	struct file	*owner;		/* file that owns this unit 48 */
  	struct list_head channels;	/* list of attached channels 4c */
  	int		n_channels;	/* how many channels are attached 54 */
@@ -35,7 +35,7 @@ Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
  	spinlock_t	rlock;		/* lock for receive side 58 */
  	spinlock_t	wlock;		/* lock for transmit side 5c */
  	struct ppp_xmit_recursion __percpu *xmit_recursion; /* xmit recursion detect */
-@@ -1259,6 +1260,7 @@ static int ppp_dev_configure(struct net
+@@ -1260,6 +1261,7 @@ static int ppp_dev_configure(struct net
  	for (indx = 0; indx < NUM_NP; ++indx)
  		ppp->npmode[indx] = NPMODE_PASS;
  	INIT_LIST_HEAD(&ppp->channels);
@@ -43,7 +43,7 @@ Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
  	spin_lock_init(&ppp->rlock);
  	spin_lock_init(&ppp->wlock);
  
-@@ -3491,6 +3493,7 @@ static void ppp_destroy_interface(struct
+@@ -3583,6 +3585,7 @@ static void ppp_destroy_interface(struct
  #endif /* CONFIG_PPP_FILTER */
  
  	free_percpu(ppp->xmit_recursion);
@@ -51,7 +51,7 @@ Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
  
  	free_netdev(ppp->dev);
  }
-@@ -3541,6 +3544,7 @@ ppp_connect_channel(struct channel *pch,
+@@ -3633,6 +3636,7 @@ ppp_connect_channel(struct channel *pch,
  {
  	struct ppp *ppp;
  	struct ppp_net *pn;
@@ -59,7 +59,7 @@ Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
  	int ret = -ENXIO;
  	int hdrlen;
  
-@@ -3550,12 +3554,15 @@ ppp_connect_channel(struct channel *pch,
+@@ -3642,12 +3646,15 @@ ppp_connect_channel(struct channel *pch,
  	ppp = ppp_find_unit(pn, unit);
  	if (!ppp)
  		goto out;
@@ -76,7 +76,7 @@ Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
  	ppp_lock(ppp);
  	spin_lock_bh(&pch->downl);
  	if (!pch->chan) {
-@@ -3577,6 +3584,7 @@ ppp_connect_channel(struct channel *pch,
+@@ -3669,6 +3676,7 @@ ppp_connect_channel(struct channel *pch,
  		ppp->dev->hard_header_len = hdrlen;
  	list_add_tail_rcu(&pch->clist, &ppp->channels);
  	++ppp->n_channels;
@@ -84,7 +84,7 @@ Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
  	rcu_assign_pointer(pch->ppp, ppp);
  	refcount_inc(&ppp->file.refcnt);
  	ppp_unlock(ppp);
-@@ -3584,6 +3592,11 @@ ppp_connect_channel(struct channel *pch,
+@@ -3676,6 +3684,11 @@ ppp_connect_channel(struct channel *pch,
  
   outl:
  	spin_unlock(&pch->upl);
@@ -96,7 +96,7 @@ Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
   out:
  	mutex_unlock(&pn->all_ppp_mutex);
  	return ret;
-@@ -3596,18 +3609,26 @@ static int
+@@ -3688,18 +3701,26 @@ static int
  ppp_disconnect_channel(struct channel *pch)
  {
  	struct ppp *ppp;
@@ -145,7 +145,7 @@ Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
  struct ppp_channel_ops {
  	/* Send a packet (or multilink fragment) on this channel.
  	   Returns 1 if it was accepted, 0 if not. */
-@@ -75,6 +82,13 @@ extern int ppp_unit_number(struct ppp_ch
+@@ -76,6 +83,13 @@ extern int ppp_unit_number(struct ppp_ch
  /* Get the device name associated with a channel, or NULL if none */
  extern char *ppp_dev_name(struct ppp_channel *);
  

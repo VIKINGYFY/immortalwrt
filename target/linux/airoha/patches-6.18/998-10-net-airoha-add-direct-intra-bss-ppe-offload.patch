@@ -14,7 +14,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/ethernet/airoha/airoha_eth.h
 +++ b/drivers/net/ethernet/airoha/airoha_eth.h
-@@ -565,6 +565,7 @@
+@@ -565,6 +565,7 @@ struct airoha_flow_table_entry {
  
  	struct hlist_node l2_subflow_node; /* PPE L2 subflow entry */
  	u32 hash;
@@ -22,7 +22,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	struct airoha_foe_stats64 stats;
  	enum airoha_flow_entry_type type;
-@@ -722,6 +723,20 @@
+@@ -722,6 +723,20 @@ struct airoha_gdm_port {
  #define AIROHA_RXD4_PPE_CPU_REASON	GENMASK(20, 16)
  #define AIROHA_RXD4_FOE_ENTRY		GENMASK(15, 0)
  
@@ -43,7 +43,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  struct airoha_ppe {
  	struct airoha_ppe_dev dev;
  	struct airoha_eth *eth;
-@@ -734,6 +749,24 @@
+@@ -734,6 +749,24 @@ struct airoha_ppe {
  
  	struct hlist_head *foe_flow;
  	u16 *foe_check_time;
@@ -92,7 +92,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static const struct rhashtable_params airoha_flow_table_params = {
  	.head_offset = offsetof(struct airoha_flow_table_entry, node),
  	.key_offset = offsetof(struct airoha_flow_table_entry, cookie),
-@@ -944,7 +952,8 @@
+@@ -944,7 +952,8 @@ static bool airoha_ppe_foe_compare_entry
  	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, e->data.ib1);
  	int len;
  
@@ -102,7 +102,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		return false;
  
  	if (type > PPE_PKT_TYPE_IPV4_DSLITE)
-@@ -976,9 +985,9 @@
+@@ -976,9 +985,9 @@ static int airoha_ppe_foe_commit_sram_en
  					REG_PPE_RAM_CTRL(ppe2));
  }
  
@@ -115,7 +115,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  {
  	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
  	struct airoha_foe_entry *hwe = ppe->foe + hash * sizeof(*hwe);
-@@ -1011,19 +1020,44 @@
+@@ -1011,19 +1020,44 @@ static int airoha_ppe_foe_commit_entry(s
  	return err;
  }
  
@@ -166,7 +166,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (e->type == FLOW_TYPE_L2_SUBFLOW) {
  		hlist_del_init(&e->l2_subflow_node);
  		kfree(e);
-@@ -1150,6 +1184,8 @@
+@@ -1150,6 +1184,8 @@ airoha_ppe_foe_commit_subflow_entry(stru
  	hwe.bridge.data = e->data.bridge.data;
  commit:
  	airoha_ppe_foe_commit_entry(ppe, &hwe, hash, rx_wlan);
@@ -175,7 +175,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	return 0;
  }
-@@ -1175,8 +1211,11 @@
+@@ -1175,8 +1211,11 @@ static void airoha_ppe_foe_insert_entry(
  	if (!hwe)
  		goto unlock;
  
@@ -188,7 +188,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		goto unlock;
  	if (fin_relearn && !airoha_ppe_fin_data_skb(skb, hwe))
  		goto unlock;
-@@ -1212,6 +1251,7 @@
+@@ -1212,6 +1251,7 @@ static void airoha_ppe_foe_insert_entry(
  		airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan);
  		commit_done = true;
  		e->hash = hash;
@@ -196,7 +196,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	}
  
  	if (commit_done)
-@@ -1219,8 +1259,10 @@
+@@ -1219,8 +1259,10 @@ static void airoha_ppe_foe_insert_entry(
  	if (fin_relearn)
  		goto unlock;
  
@@ -208,7 +208,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  l2_lookup:
  	airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
-@@ -1266,6 +1308,7 @@
+@@ -1266,6 +1308,7 @@ static int airoha_ppe_foe_flow_commit_en
  	e->hash = 0xffff;
  
  	spin_lock_bh(&ppe_lock);
@@ -216,7 +216,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	hlist_add_head(&e->list, &ppe->foe_flow[hash]);
  	spin_unlock_bh(&ppe_lock);
  
-@@ -1306,14 +1349,21 @@
+@@ -1306,14 +1349,21 @@ airoha_ppe_foe_flow_l2_entry_update(stru
  		u32 ib1, state;
  		int idle;
  
@@ -240,7 +240,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			airoha_ppe_foe_remove_flow(ppe, iter);
  			continue;
  		}
-@@ -1342,6 +1392,11 @@
+@@ -1342,6 +1392,11 @@ static void airoha_ppe_foe_flow_entry_up
  
  	if (e->hash == 0xffff)
  		goto unlock;
@@ -252,7 +252,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	hwe_p = airoha_ppe_foe_get_entry_locked(ppe, e->hash);
  	if (!hwe_p)
-@@ -1349,6 +1404,8 @@
+@@ -1349,6 +1404,8 @@ static void airoha_ppe_foe_flow_entry_up
  
  	memcpy(&hwe, hwe_p, sizeof(*hwe_p));
  	if (!airoha_ppe_foe_compare_entry(e, &hwe)) {
@@ -261,7 +261,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		e->hash = 0xffff;
  		goto unlock;
  	}
-@@ -1366,6 +1423,645 @@
+@@ -1366,6 +1423,645 @@ static int airoha_ppe_entry_idle_time(st
  	return airoha_ppe_get_entry_idle_time(ppe, e->data.ib1);
  }
  
@@ -907,7 +907,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
  					   struct flow_cls_offload *f)
  {
-@@ -2315,6 +3011,9 @@
+@@ -2315,6 +3011,9 @@ int airoha_ppe_init(struct airoha_eth *e
  
  	ppe->dev.ops.setup_tc_block_cb = airoha_ppe_setup_tc_block_cb;
  	ppe->dev.ops.check_skb = airoha_ppe_check_skb;
@@ -917,7 +917,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	ppe->dev.ops.check_skb_reason = airoha_ppe_check_skb_reason;
  	ppe->dev.priv = ppe;
  	ppe->eth = eth;
-@@ -2322,6 +3021,11 @@
+@@ -2322,6 +3021,11 @@ int airoha_ppe_init(struct airoha_eth *e
  	INIT_LIST_HEAD(&ppe->wed_block_cb_list);
  
  	ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
@@ -929,7 +929,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	foe_size = ppe_num_entries * sizeof(struct airoha_foe_entry);
  	ppe->foe = dmam_alloc_coherent(eth->dev, foe_size, &ppe->foe_dma,
  				       GFP_KERNEL);
-@@ -2365,6 +3069,9 @@
+@@ -2365,6 +3069,9 @@ int airoha_ppe_init(struct airoha_eth *e
  	err = airoha_ppe_debugfs_init(ppe);
  	if (err)
  		goto error_l2_flow_table_destroy;
@@ -939,7 +939,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	return 0;
  
-@@ -2380,8 +3087,21 @@
+@@ -2380,8 +3087,21 @@ void airoha_ppe_deinit(struct airoha_eth
  {
  	struct airoha_ppe *ppe = eth->ppe;
  	struct airoha_npu *npu;
@@ -961,7 +961,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	mutex_lock(&flow_offload_mutex);
  
  	spin_lock_bh(&ppe_lock);
-@@ -2403,6 +3123,16 @@
+@@ -2403,6 +3123,16 @@ void airoha_ppe_deinit(struct airoha_eth
  
  	mutex_unlock(&flow_offload_mutex);
  
@@ -980,7 +980,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	debugfs_remove(eth->ppe->debugfs_dir);
 --- a/drivers/net/ethernet/airoha/airoha_wed.c
 +++ b/drivers/net/ethernet/airoha/airoha_wed.c
-@@ -573,6 +573,12 @@
+@@ -573,6 +573,12 @@ mtk_wed_dma_disable(struct mtk_wed_devic
  static void
  mtk_wed_stop(struct mtk_wed_device *dev)
  {
@@ -995,7 +995,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			wed_r32(dev, MTK_WED_INT_STATUS));
 --- a/include/linux/soc/airoha/airoha_offload.h
 +++ b/include/linux/soc/airoha/airoha_offload.h
-@@ -16,8 +16,25 @@
+@@ -16,8 +16,25 @@ enum {
  
  #define AIROHA_PPE_RX_GEM_NONE 0xffff
  
@@ -1021,7 +1021,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		int (*setup_tc_block_cb)(struct airoha_ppe_dev *dev,
  					 void *type_data);
  		void (*check_skb)(struct airoha_ppe_dev *dev,
-@@ -31,6 +48,44 @@
+@@ -31,6 +48,44 @@ struct airoha_ppe_dev {
  	void *priv;
  };
  

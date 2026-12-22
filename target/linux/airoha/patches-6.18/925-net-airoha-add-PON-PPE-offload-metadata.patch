@@ -22,7 +22,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/ethernet/airoha/airoha_eth.c
 +++ b/drivers/net/ethernet/airoha/airoha_eth.c
-@@ -4161,11 +4161,33 @@
+@@ -4161,11 +4161,33 @@ drop:
  }
  EXPORT_SYMBOL_GPL(airoha_eth_pon_xmit_control);
  
@@ -57,7 +57,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	struct airoha_gdm_dev *dev;
  	unsigned int i, j;
  
-@@ -4211,10 +4233,7 @@
+@@ -4211,10 +4233,7 @@ int airoha_eth_pon_replace_flows(
  		}
  	}
  
@@ -69,7 +69,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	return 0;
  }
  EXPORT_SYMBOL_GPL(airoha_eth_pon_replace_flows);
-@@ -4247,12 +4266,11 @@
+@@ -4247,12 +4266,11 @@ int airoha_eth_pon_configure_epon(struct
  		return -EOPNOTSUPP;
  	if (valid && channel >= 32)
  		return -ERANGE;
@@ -85,7 +85,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  EXPORT_SYMBOL_GPL(airoha_eth_pon_configure_epon);
 --- a/drivers/net/ethernet/airoha/airoha_eth.h
 +++ b/drivers/net/ethernet/airoha/airoha_eth.h
-@@ -540,6 +540,12 @@
+@@ -540,6 +540,12 @@ struct airoha_flow_table_entry {
  
  	struct rhash_head node;
  	unsigned long cookie;
@@ -98,7 +98,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	/* Must be last --ends in a flexible-array member. */
  	struct airoha_foe_entry data;
-@@ -816,6 +822,7 @@
+@@ -816,6 +822,7 @@ airoha_qdma_deref(struct airoha_gdm_dev
  
  void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev);
  void airoha_ppe_set_cpu_port(struct airoha_gdm_dev *dev, u8 ppe_id, u8 fport);
@@ -116,7 +116,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #include <linux/ip.h>
  #include <linux/ipv6.h>
  #include <linux/of_platform.h>
-@@ -336,18 +337,99 @@
+@@ -336,18 +337,99 @@ static void airoha_ppe_foe_set_bridge_ad
  	br->src_mac_lo = get_unaligned_be32(eh->h_source + 2);
  }
  
@@ -217,7 +217,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	val = FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE, AIROHA_FOE_STATE_BIND) |
  	      FIELD_PREP(AIROHA_FOE_IB1_BIND_PACKET_TYPE, type) |
-@@ -375,10 +457,12 @@
+@@ -375,10 +457,12 @@ static int airoha_ppe_foe_entry_prepare(
  		} else {
  			struct airoha_gdm_dev *dev = netdev_priv(netdev);
  			struct airoha_gdm_port *port;
@@ -230,7 +230,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  			port = dev->port;
  			if (dsa_port >= 0 || airoha_is_lan_gdm_dev(dev))
-@@ -393,8 +477,17 @@
+@@ -393,8 +477,17 @@ static int airoha_ppe_foe_entry_prepare(
  			 * channel according to the DSA user port index, rely
  			 * on port id otherwise.
  			 */
@@ -250,7 +250,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			priority = rt_tos2priority(dsfield);
  			priority = priority % AIROHA_NUM_QOS_QUEUES;
  			qdata |= FIELD_PREP(AIROHA_FOE_CHANNEL, channel) |
-@@ -411,6 +504,9 @@
+@@ -411,6 +504,9 @@ static int airoha_ppe_foe_entry_prepare(
  			if (dsa_port >= 0)
  				val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ,
  						  dsa_port);
@@ -260,7 +260,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  			smac_id = port->id;
  		}
-@@ -470,6 +566,13 @@
+@@ -470,6 +566,13 @@ static int airoha_ppe_foe_entry_prepare(
  	} else if (dsa_port >= 0) {
  		l2->etype = BIT(dsa_port);
  		l2->etype |= !data->vlan.num ? BIT(15) : 0;
@@ -274,12 +274,10 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	} else if (data->pppoe.num) {
  		l2->etype = ETH_P_PPP_SES;
  	}
-@@ -847,6 +950,43 @@
- 		airoha_ppe_foe_remove_flow(ppe, e);
- 
+@@ -849,6 +952,43 @@ static void airoha_ppe_foe_flow_remove_e
  	spin_unlock_bh(&ppe_lock);
-+}
-+
+ }
+ 
 +void airoha_ppe_remove_egress_flows(struct airoha_gdm_dev *dev)
 +{
 +	struct airoha_eth *eth = dev->eth;
@@ -315,10 +313,12 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +				       airoha_flow_table_params);
 +		kfree(e);
 +	}
- }
- 
++}
++
  static int
-@@ -1089,6 +1229,7 @@
+ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
+ 				    struct airoha_flow_table_entry *e,
+@@ -1089,6 +1229,7 @@ static int airoha_ppe_flow_offload_repla
  {
  	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
  	struct airoha_flow_table_entry *e;
@@ -326,7 +326,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	struct airoha_flow_data data = {};
  	struct net_device *odev = NULL;
  	struct flow_action_entry *act;
-@@ -1198,9 +1339,15 @@
+@@ -1198,9 +1339,15 @@ static int airoha_ppe_flow_offload_repla
  		return -EINVAL;
  
  	err = airoha_ppe_foe_entry_prepare(eth, &hwe, odev, offload_type,
@@ -344,7 +344,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
  		struct flow_match_ports ports;
-@@ -1270,7 +1417,9 @@
+@@ -1270,7 +1417,9 @@ static int airoha_ppe_flow_offload_repla
  	if (!e)
  		return -ENOMEM;
  
@@ -364,7 +364,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #include "airoha_eth.h"
  
  static void airoha_debugfs_ppe_print_tuple(struct seq_file *m,
-@@ -173,9 +174,47 @@
+@@ -173,9 +174,47 @@ static int airoha_ppe_debugfs_foe_bind_s
  }
  DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_foe_bind);
  

@@ -26,20 +26,14 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/ethernet/airoha/airoha_eth.c
 +++ b/drivers/net/ethernet/airoha/airoha_eth.c
-@@ -2672,14 +2672,34 @@
+@@ -2672,14 +2672,34 @@ static int airoha_qdma_set_trtcm_param(s
  		     FIELD_PREP(TRTCM_METER_GROUP_MASK, group) |
  		     FIELD_PREP(TRTCM_PARAM_INDEX_MASK, idx) |
  		     FIELD_PREP(TRTCM_PARAM_RATE_TYPE_MASK, mode);
--
++	int i;
+ 
 -	airoha_qdma_wr(qdma, REG_TRTCM_DATA_LOW(addr), val);
 -	airoha_qdma_wr(qdma, REG_TRTCM_CFG_PARAM(addr), config);
--
--	return read_poll_timeout(airoha_qdma_rr, val,
--				 val & TRTCM_PARAM_RW_DONE_MASK,
--				 USEC_PER_MSEC, 10 * USEC_PER_MSEC, true,
--				 qdma, REG_TRTCM_CFG_PARAM(addr));
-+	int i;
-+
 +	/*
 +	 * HW might be in the middle of bucket handling and might
 +	 * require an additional try to actually apply the new TRTCM
@@ -47,7 +41,11 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	 */
 +	for (i = 0; i < TRTCM_CONFIG_RETRY_MAX; i++) {
 +		u32 data = 0;
-+
+ 
+-	return read_poll_timeout(airoha_qdma_rr, val,
+-				 val & TRTCM_PARAM_RW_DONE_MASK,
+-				 USEC_PER_MSEC, 10 * USEC_PER_MSEC, true,
+-				 qdma, REG_TRTCM_CFG_PARAM(addr));
 +		airoha_qdma_wr(qdma, REG_TRTCM_DATA_LOW(addr), val);
 +		airoha_qdma_wr(qdma, REG_TRTCM_CFG_PARAM(addr), config);
 +
@@ -71,7 +69,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static int airoha_qdma_set_trtcm_config(struct airoha_qdma *qdma, int channel,
 --- a/drivers/net/ethernet/airoha/airoha_eth.h
 +++ b/drivers/net/ethernet/airoha/airoha_eth.h
-@@ -171,6 +171,8 @@
+@@ -171,6 +171,8 @@ enum trtcm_param {
  #define TRTCM_TOKEN_RATE_MASK			GENMASK(23, 6)
  #define TRTCM_TOKEN_RATE_FRACTION_MASK		GENMASK(5, 0)
  
