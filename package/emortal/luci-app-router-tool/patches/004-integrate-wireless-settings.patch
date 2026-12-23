@@ -1,11 +1,13 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Mon, 23 Nov 2026 16:49:00 +0800
-Subject: [PATCH] luci: protect wireless drafts and avoid writing implicit defaults
+Date: Thu, 24 Dec 2026 02:29:24 +0800
+Subject: [PATCH] luci-app-router-tool: render wireless drafts and status with ui.itemlist
 
 Track wireless form saves through the existing UCI baseline. Display the
 radio and network status once below the channel. Show current standard,
 region, and transmit power beneath the BSSID after the interface is up.
 Check ACS syntax in the form and keep an absent cell density implicit.
+
+Use ui.itemlist for wireless status and draft previews.
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
@@ -31,7 +33,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  function render_radio_badge(radioDev) {
  	return E('span', { 'class': 'ifacebadge' }, [
  		E('img', { 'src': L.resource('icons/wifi%s.svg').format(radioDev.isUp() ? '' : '_disabled') }),
-@@ -120,9 +114,10 @@ function render_network_badge(radioNet)
+@@ -120,9 +114,10 @@
  		radioNet.getSignal(), radioNet.getNoise(), false, radioNet.getMode());
  }
  
@@ -43,18 +45,18 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	let channel, frequency, bitrate;
  
  	wifiNets.forEach(wifiNet => {
-@@ -131,42 +126,33 @@ function render_radio_status(radioDev, w
+@@ -131,42 +126,33 @@
  		bitrate   = bitrate   ?? wifiNet.getBitRate();
  	});
  
 -	if (radioDev.isUp())
--		L.itemlist(node.lastElementChild, [
+-		ui.itemlist(node.lastElementChild, [
 -			_('Channel'), `${channel || '?'} (${frequency || '?'} ${_('GHz')})`,
 -			_('Bitrate'), `${bitrate || '?'} ${_('Mbit/s')}`
 -		], ' | ');
 -	else
 -		node.lastElementChild.appendChild(E('em', _('Device is not active')));
-+	L.itemlist(node.lastElementChild, [
++	ui.itemlist(node.lastElementChild, [
 +		_('Channel'), up ? `${channel || '?'} (${frequency || '?'} ${_('GHz')})` : '—',
 +		_('Bitrate'), up ? `${bitrate || '?'} ${_('Mbit/s')}` : null
 +	], up ? ' | ' : '');
@@ -84,7 +86,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 -	else if (!is_assoc)
 -		status_text = E('em', disabled ? _('Wireless is disabled') : _('Wireless is not associated'));
 -
--	return L.itemlist(E('div'), [
+-	return ui.itemlist(E('div'), [
 -		is_mesh ? _('Mesh ID') : _('SSID'), (is_mesh ? radioNet.getMeshID() : radioNet.getSSID()) ?? '?',
 -		_('Mode'),       mode,
 -		_('BSSID'),      (!changecount && is_assoc) ? bssid : null,
@@ -92,12 +94,12 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 -		'',            status_text
 -	], [ ' | ', E('br') ]);
 +	const name = is_mesh ? radioNet.getMeshID() : radioNet.getSSID();
-+	const node = L.itemlist(E('div'), [
++	const node = ui.itemlist(E('div'), [
 +		is_mesh ? _('Mesh ID') : _('SSID'), name ?? '?',
 +		_('Mode'), mode
 +	], ' | ');
 +	if (!pending && associated) {
-+		node.appendChild(L.itemlist(E('div'), [
++		node.appendChild(ui.itemlist(E('div'), [
 +			_('BSSID'), bssid,
 +			_('Encryption'), radioNet.getActiveEncryption() ?? _('None')
 +		], ' | '));
@@ -108,7 +110,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  function render_modal_status(node, radioNet) {
-@@ -644,6 +630,10 @@ var CBIWifiFrequencyValue = form.Value.e
+@@ -644,6 +630,10 @@
  	},
  
  	write: function(section_id, value) {
@@ -119,7 +121,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		uci.set('wireless', section_id, 'htmode', value[0] || null);
  
  		this.useBandOption ?
-@@ -741,11 +731,12 @@ return view.extend({
+@@ -741,11 +731,12 @@
  
  			if (radioDev) {
  				dom.content(badge, render_radio_badge(radioDev));
@@ -134,7 +136,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			}
  
  			if (stat.hasAttribute('restart'))
-@@ -919,6 +910,7 @@ return view.extend({
+@@ -919,6 +910,7 @@
  		let m, s, o;
  
  		m = new form.Map('wireless');
@@ -142,7 +144,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		m.chain('network');
  		m.chain('firewall');
  
-@@ -1030,6 +1022,7 @@ return view.extend({
+@@ -1030,6 +1022,7 @@
  		};
  
  		s.addModalOptions = function(s) {
@@ -150,7 +152,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			return network.getWifiNetwork(s.section).then(function(radioNet) {
  				const hwtype = uci.get('wireless', radioNet.getWifiDeviceName(), 'type');
  				const have_mesh = L.hasSystemFeature('hostapd', 'mesh') || L.hasSystemFeature('wpasupplicant', 'mesh');
-@@ -1072,11 +1065,14 @@ return view.extend({
+@@ -1072,11 +1065,14 @@
  					o = ss.taboption('general', CBIWifiCountryValue, 'country', _('Country Code'));
  					o.wifiNetwork = radioNet;
  
@@ -165,7 +167,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  					o = ss.taboption('advanced', form.Value, 'distance', _('Distance Optimization'), _('Distance to farthest network member in meters. Set only for distances above one kilometer; otherwise it is harmful.'));
  					o.datatype = 'or(range(0,114750),"auto")';
-@@ -2545,6 +2541,7 @@ return view.extend({
+@@ -2545,6 +2541,7 @@
  			if (this.pollFn)
  				poll.remove(this.pollFn);
  			const m2 = new form.Map('wireless');
@@ -173,7 +175,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			const s2 = m2.section(form.NamedSection, '_new_');
  			const enc = L.isObject(bss.encryption) ? bss.encryption : null;
  			const is_wep = (enc && Array.isArray(enc.wep));
-@@ -2724,6 +2721,10 @@ return view.extend({
+@@ -2724,6 +2721,10 @@
  						data.push(zones);
  						return data;
  					}, network, zones))
