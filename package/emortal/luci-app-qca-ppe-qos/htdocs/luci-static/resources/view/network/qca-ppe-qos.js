@@ -1,467 +1,344 @@
 'use strict';
 'require view';
 'require form';
-'require network';
 'require uci';
 'require rpc';
 'require poll';
 'require ui';
-'require tools.widgets as widgets';
 
+const CONFIG = 'qca-ppe-qos';
 const callStatus = rpc.declare({
 	object: 'luci.qca-ppe-qos',
 	method: 'status',
 	expect: { '': {} }
 });
 
-function updateShaperStatus(table, warnings, status) {
-	const errors = {
-		'invalid-flow-rule': _('Invalid flow priority rule. The previous flow rules were kept.'),
-		'flow-update-failed': _('Unable to apply the flow priority rules. Check the system log.'),
-		'invalid-configuration': _('Invalid or duplicate port configuration; existing limits were kept.'),
-		'hardware-status-unavailable': _('Hardware status is unavailable; no limit was applied.'),
-		'sqm-conflict': _('SQM manages this port. Disable its queue before enabling port limiting.'),
-		'qdisc-conflict': _('Another queue configuration manages this port; it was kept.'),
-		'ownership-conflict': _('Queue ownership changed; the existing queue was kept.'),
-		'qdisc-unavailable': _('Unable to read the port queue.'),
-		'qdisc-rejected': _('The port rejected the requested queue settings.'),
-		'hardware-rejected': _('Hardware did not accept the limit; the previous settings were restored.'),
-		'remove-failed': _('Unable to remove the managed queue.'),
-		'hardware-remove-failed': _('Hardware still reports an active limit after removal.'),
-		'rollback-failed': _('Unable to restore the previous hardware limit. Check the port before retrying.')
-	};
-	const rows = (status.ports || []).map((p) => {
-		const state = !p.available ? _('Hardware status unavailable')
-			: p.verified ? _('Hardware limit active')
-			: p.active && !p.managed ? _('Managed by another service')
-			: p.active ? _('Hardware state does not match configuration')
-			: p.conflict ? _('Another queue configuration is active') : _('No hardware limit');
-		return [ p.device, p.carrier ? _('Link up') : _('Link down'), state,
-			p.active ? '%s kbit/s'.format(p.rate) : '—',
-			p.active ? '%s / %s'.format(p.burst, p.buffers * 256) : '—' ];
-	});
-	const messages = Object.entries(status.errors || {}).map(([device, error]) =>
-		E('p', { 'class': 'alert-message warning' }, '%s: %s'.format(device, errors[error] || error)));
-	table.update(rows);
-	warnings.replaceChildren(...messages);
+const errors = {
+	'invalid-configuration': _('Invalid configuration. Check the port, rate and queue size.'),
+	'invalid-rule': _('Invalid address, port, protocol or DSCP class.'),
+	'invalid-rule-priority': _('Select a rule priority from 0 to 11 or follow the DSCP map.'),
+	'invalid-flow-rule': _('Invalid flow priority rule. The previous flow rules were kept.'),
+	'flow-update-failed': _('Unable to apply the flow priority rules. Check the system log.'),
+	'invalid-map': _('Invalid or duplicate DSCP mapping.'),
+	'invalid-small-packet': _('Invalid small packet length or priority.'),
+	'missing-uplink': _('Select a PPE uplink port for marking rules.'),
+	'too-many-filters': _('Too many hardware filters. Reduce the number of matches.'),
+	'dcb-unavailable': _('DSCP mapping is unavailable.'),
+	'map-conflict': _('Another service manages this DSCP mapping.'),
+	'map-failed': _('Unable to update the DSCP map.'),
+	'filter-conflict': _('Another filter uses the same preference.'),
+	'filter-rejected': _('Filter rejected. Check the system log and available classifier space.'),
+	'small-packet-failed': _('The driver rejected the small packet settings.'),
+	'hardware-status-unavailable': _('Hardware status is unavailable; no limit was applied.'),
+	'sqm-conflict': _('SQM manages this port. Disable its queue before enabling port limiting.'),
+	'qdisc-conflict': _('Another queue configuration manages this port; it was kept.'),
+	'ownership-conflict': _('Queue ownership changed; the existing queue was kept.'),
+	'qdisc-unavailable': _('Unable to read the port queue.'),
+	'qdisc-rejected': _('The port rejected the requested queue settings.'),
+	'hardware-rejected': _('Hardware did not accept the limit; the previous settings were restored.'),
+	'remove-failed': _('Unable to remove a managed queue or filter.'),
+	'hardware-remove-failed': _('Hardware still reports an active limit after removal.'),
+	'rollback-failed': _('Unable to restore the previous settings. Check the device before retrying.')
+};
+
+function flag(section, tab, option, title, value, description) {
+	const o = section.taboption(tab, form.Flag, option, title, description);
+	o.default = value;
+	o.rmempty = false;
+	return o;
 }
 
-function renderShapers(status) {
-	const m = new form.Map('qca-ppe-qos', _('PPE Hardware QoS'),
-		_('Limits all traffic leaving a physical PPE port. A WAN port limit controls upload; a LAN port limit also affects local traffic to that port. This does not provide a shared download limit across LAN and Wi-Fi or per-host fair queueing.'));
-	const s = m.section(form.TableSection, 'shaper', _('Port rate limits'),
-		_('Only physical PPE ports with hardware status are selectable. Existing SQM and other queue configurations take precedence.') + ' ' +
-		_('Hardware rounds the requested queue depth to complete frames and available port capacity.'));
+function subsection(section, tab, type, widget, description) {
+	const s = section.taboption(tab, form.SectionValue, '_' + type, widget, type, null, description).subsection;
 	s.anonymous = true;
 	s.addremove = true;
+	s.nodescriptions = true;
+	return s;
+}
+
+function priorityLabel(value, be) {
+	if (be && +value == 0)
+		return _('0 - inherit packet classification');
+	if (+value < 4)
+		return _('%d - bulk band').format(value);
+	if (+value < 8)
+		return _('%d - priority band').format(value);
+	return _('%d - highest priority band').format(value);
+}
+
+function priorities(o, { flow = false, follow = false } = {}) {
+	if (follow)
+		o.value('', _('Follow DSCP map'));
+	for (let i = 0; i <= (flow || follow ? 11 : 7); i++)
+		o.value(String(i), priorityLabel(i, flow));
+	o.default = follow ? '' : '5';
+	o.rmempty = follow;
+}
+
+function shaperState(p) {
+	if (!p.available)
+		return _('Hardware status unavailable');
+	if (p.verified)
+		return _('Hardware limit active');
+	if (p.active && !p.managed)
+		return _('Managed by another service');
+	if (p.active || p.managed)
+		return _('Hardware state does not match configuration');
+	return p.conflict ? _('Another queue configuration is active') : _('No hardware limit');
+}
+
+function renderStatus(g, initial, be) {
+	const table = new ui.Table([ _('Physical port'), _('Link'), ...(be
+		? [ _('Hardware status'), _('Rate'), _('Burst / hardware queue (bytes)') ]
+		: [ _('Role'), _('Hardware filters') ]) ], { id: 'qca-ppe-qos-hardware-status' });
+	const warnings = E('div');
+	const summary = E('div');
+	const live = E('div', { 'class': 'cbi-section cbi-tblsection' }, [ warnings, summary, table.render() ]);
+	const update = (data) => {
+		if (data.platform != initial.platform || !Array.isArray(data.ports)) {
+			warnings.replaceChildren(E('p', { 'class': 'alert-message warning' }, _('Unable to read hardware status.')));
+			summary.replaceChildren();
+			table.update([]);
+			return;
+		}
+		const messages = Object.entries(data.errors || {}).map(([key, error]) =>
+			E('p', { 'class': 'alert-message warning' }, [ E('strong', key), ' ', errors[error] || error ]));
+		const items = [ data.running ? _('Enabled') : _('Disabled'),
+			be ? _('Flow rules installed: %s').format(data.installed ?? '—')
+				: _('Hardware filters: %s').format(data.installed ?? '—') ];
+		if (be)
+			items.push(_('Verified limits: %d').format(data.ports.filter((p) => p.verified).length));
+		else {
+			items.push(_('DSCP mappings: %s').format(data.mappings ?? '—'));
+			items.push(data.small_pkt_len
+				? _('Small packets: up to %d bytes, priority %d').format(data.small_pkt_len, data.small_pkt_prio)
+				: _('Small packet priority disabled'));
+			if (data.wifi_expected)
+				items.push(_('Wi-Fi egress filters: %d/%d').format(data.wifi_installed, data.wifi_expected));
+			if (data.nss_expected || data.nss_installed)
+				items.push(_('NSS Wi-Fi classification rules: %s/%d').format(data.nss_installed ?? '—', data.nss_expected));
+		}
+		if (data.active != data.running || data.installed !== data.expected || data.mismatch)
+			messages.push(E('p', { 'class': 'alert-message warning' }, _('The running policy differs from the requested settings.')));
+		warnings.replaceChildren(...messages);
+		summary.replaceChildren(E('p', {}, [ E('strong', initial.platform.toUpperCase()), ' · ', items.join(' · ') ]));
+		table.update(data.ports.map((p) => [ p.device, p.carrier ? _('Link up') : _('Link down'), ...(be
+			? [ shaperState(p), p.active ? '%s kbit/s'.format(p.rate) : '—',
+				p.active ? '%s / %s'.format(p.burst, p.buffers * 256) : '—' ]
+			: [ p.uplink ? _('Uplink') : _('Switch port'), p.available ? String(p.installed) : '—' ]) ]));
+	};
+
+	g.tab('status', _('Status'));
+	flag(g, 'status', 'active', _('Enable hardware QoS'), '0',
+		_('Turning this off stops all functions managed here and keeps their settings.'));
+	const o = g.taboption('status', form.DummyValue, '_status');
+	o.renderWidget = () => live;
+	update(initial);
+	poll.add(() => callStatus().then(update).catch(() => update({})), 5);
+}
+
+function renderLimits(g, ports) {
+	g.tab('limits', _('Port rate limits'));
+	const s = subsection(g, 'limits', 'shaper', form.TableSection,
+		_('Limit traffic leaving each physical port. A WAN limit controls upload. A LAN limit also affects local traffic. SQM and other queues take precedence.'));
 	let o = s.option(form.Flag, 'enabled', _('Enable'));
 	o.default = '0';
 	o.rmempty = false;
 	o = s.option(form.ListValue, 'device', _('Physical port'));
-	(status.ports || []).filter((p) => p.available).forEach((p) => o.value(p.device));
+	ports.filter((p) => p.available).forEach((p) => o.value(p.device));
 	o.rmempty = false;
-	o.validate = function(section_id, value) {
-		const enabled = s.formvalue(section_id, 'enabled') != '0';
-		const duplicate = enabled && s.cfgsections().some((sid) => sid != section_id &&
-			s.formvalue(sid, 'enabled') != '0' && this.formvalue(sid) == value);
+	o.validate = function(sid, value) {
+		const duplicate = s.formvalue(sid, 'enabled') == '1' && s.cfgsections().some((id) =>
+			id != sid && s.formvalue(id, 'enabled') == '1' && this.formvalue(id) == value);
 		return duplicate ? _('Only one enabled limit is allowed per port') : true;
 	};
-	o = s.option(form.Value, 'rate', _('Rate (kbit/s)'));
-	o.datatype = 'and(uinteger,range(64,10000000))';
-	o.placeholder = '100000';
-	o.rmempty = false;
-	o = s.option(form.Value, 'burst', _('Burst (bytes)'));
-	o.datatype = 'and(uinteger,range(2048,1048576))';
-	o.default = '65536';
-	o.rmempty = false;
-	o = s.option(form.Value, 'limit', _('Requested queue limit (bytes)'));
-	o.datatype = 'and(uinteger,range(4096,4194304))';
-	o.default = '131072';
-	o.rmempty = false;
-	o.validate = function(section_id, value) {
-		return +value >= +(s.formvalue(section_id, 'burst') || 65536)
-			? true : _('Queue limit must be at least the burst size');
-	};
-	renderBeFlowRules(m);
-	return m.render().then((formNode) => {
-		const table = new ui.Table([
-			_('Physical port'), _('Link'), _('Hardware status'), _('Rate'), _('Burst / hardware queue (bytes)')
-		], { id: 'qca-ppe-qos-hardware-status' });
-		const live = E('div', { 'class': 'cbi-section cbi-tblsection' }, [
-			E('h3', _('Hardware status')),
-			table.render()
-		]);
-		const warnings = E('div');
-		updateShaperStatus(table, warnings, status);
-		poll.add(() => callStatus().then((next) => updateShaperStatus(table, warnings, next)).catch(() => {
-			table.update([], E('em', _('Unable to read hardware status.')));
-			warnings.replaceChildren();
-		}), 5);
-		return E('div', [ live, warnings, formNode ]);
-	});
+	for (const [ key, title, range, value ] of [
+		[ 'rate', _('Rate (kbit/s)'), '64,10000000' ],
+		[ 'burst', _('Burst (bytes)'), '2048,1048576', '65536' ],
+		[ 'limit', _('Requested queue limit (bytes)'), '4096,4194304', '131072' ]
+	]) {
+		o = s.option(form.Value, key, title);
+		o.datatype = 'and(uinteger,range(%s))'.format(range);
+		o.rmempty = false;
+		if (key == 'rate')
+			o.placeholder = '100000';
+		else
+			o.default = value;
+		if (key == 'limit')
+			o.validate = (sid, size) => +size >= +(s.formvalue(sid, 'burst') || 65536)
+				? true : _('Queue limit must be at least the burst size');
+	}
 }
 
-function flow_priority_label(priority) {
-	if (priority == 0)
-		return _('0 - inherit packet classification');
-	if (priority <= 3)
-		return _('%d - bulk band').format(priority);
-	if (priority <= 7)
-		return _('%d - priority band').format(priority);
-	return _('%d - highest priority band').format(priority);
+function values(value) {
+	return L.toArray(value).flatMap((v) => String(v).split(/[\s,]+/)).filter(Boolean);
 }
 
-function flow_priority_txt(section_id) {
-	const priority = parseInt(uci.get('qca-ppe-qos', section_id, 'priority') || '0', 10);
-	return flow_priority_label(Number.isNaN(priority) ? 0 : priority);
+function ruleMatch(sid) {
+	const get = (key) => uci.get(CONFIG, sid, key);
+	const proto = get('proto') || 'tcpudp';
+	const lines = [ proto == 'tcpudp' ? 'TCP + UDP' : proto.toUpperCase() ];
+	for (const [ side, title ] of [ [ 'src', _('From') ], [ 'dest', _('To') ] ]) {
+		const hosts = values(get(side + '_ip')), ports = values(get(side + '_port'));
+		if (hosts.length || ports.length)
+			lines.push(E('br'), title + ' ', E('var', hosts.join(', ') || _('any host')),
+				ports.length ? ' ' + _('port') + ' ' + ports.join(', ') : '');
+	}
+	return E('small', lines);
 }
 
-function renderBeFlowRules(m) {
-	let g = m.section(form.NamedSection, 'global', 'global', _('Flow classification'));
-	let o = g.option(form.Flag, 'flow_enabled', _('Enable flow priority rules'),
-		_('Set skb priority before a routed connection is installed in the PPE. The same priority is applied in both flow directions. Existing offloaded flows keep their current priority until they expire or are removed.'));
-	o.default = '0';
-	o.rmempty = false;
+function classNumber(classes, value) {
+	if (Object.hasOwn(classes, value))
+		return classes[value];
+	return /^[0-9]{1,2}$/.test(value) && +value <= 63 ? +value : null;
+}
 
-	const s = m.section(form.GridSection, 'flow_rule', _('Flow Priority Rules'),
-		_('The first matching rule wins. Rules match the original connection tuple before flowtable offload. They apply in both directions, including NAT, and do not rewrite DSCP. Add at least one address or port. Priority 0 follows packet classification, 1-3 select the bulk band, 4-7 the middle band and 8-11 the highest band. Values 2, 4 and 6 use the next value in the same band because IPv4 forwarding derives those priorities from TOS.'));
-	s.addremove = true;
-	s.anonymous = true;
+function renderRules(g, status, be) {
+	const title = be ? _('Flow priority') : _('Marking rules');
+	g.tab('rules', title);
+	flag(g, 'rules', be ? 'flow_enabled' : 'enabled', be ? _('Enable flow priority rules') : _('Enable marking rules'),
+		be ? '0' : '1', be
+			? _('Match new connections in both directions, including NAT. Offloaded connections keep their priority until they expire.')
+			: _('Mark replies on the uplink switch port. For new Wi-Fi client connections routed through the uplink, NSS uses one flow priority in both directions without rewriting DSCP.'));
+	if (!be) {
+		const wan = g.taboption('rules', form.ListValue, 'wan_port', _('Uplink switch port'));
+		wan.value('', _('Automatic'));
+		status.ports.forEach((p) => wan.value(p.device));
+		wan.rmempty = true;
+		flag(g, 'rules', 'mark_upload', _('Mark upload'), '0',
+			_('Also mark uploads entering other PPE switch ports. This uses additional hardware entries and does not control NSS flow priority.'));
+	}
+	const s = subsection(g, 'rules', be ? 'flow_rule' : 'rule', form.GridSection, be
+		? _('First match wins. Priority 0 keeps packet classification. Values 2, 4 and 6 use 3, 5 and 7 in the same band to avoid IPv4 TOS conflicts. DSCP stays unchanged.')
+		: _('Specify the connection from the client side. The switch reverses source and destination for replies.'));
 	s.sortable = true;
 	s.cloneable = true;
-	s.nodescriptions = true;
-	s.modaltitle = (section_id) => _('Flow Priority Rules') + ' » ' +
-		(uci.get('qca-ppe-qos', section_id, 'name') || _('Unnamed rule'));
-	s.sectiontitle = (section_id) => uci.get('qca-ppe-qos', section_id, 'name') || _('Unnamed rule');
+	s.sectiontitle = (sid) => uci.get(CONFIG, sid, 'name') || _('Unnamed rule');
+	s.modaltitle = (sid) => title + ' » ' + s.sectiontitle(sid);
+	const classes = status.classes || {};
+	const action = be ? 'priority' : 'class';
 
-	o = s.option(form.Value, 'name', _('Name'));
+	let o = s.option(form.Value, 'name', _('Name'));
 	o.placeholder = _('Unnamed rule');
 	o.modalonly = true;
-
 	o = s.option(form.DummyValue, '_match', _('Match'));
-	o.textvalue = rule_match_txt;
-
-	o = s.option(form.DummyValue, '_priority', _('Priority'));
-	o.textvalue = flow_priority_txt;
-
+	o.modalonly = false;
+	o.textvalue = ruleMatch;
+	o = s.option(form.DummyValue, '_action', be ? _('Priority') : _('Class'));
+	o.modalonly = false;
+	o.textvalue = (sid) => {
+		const value = uci.get(CONFIG, sid, action);
+		if (be)
+			return priorityLabel(value ?? '0', true);
+		const dscp = classNumber(classes, value);
+		if (dscp == null)
+			return _('Invalid class');
+		const priority = uci.get(CONFIG, sid, 'priority');
+		const manual = priority != null && priority !== '';
+		const mapped = uci.sections(CONFIG, 'dscp').find((entry) => +entry.dscp == dscp);
+		const label = manual ? _('Manual: %s').format(priorityLabel(priority, false))
+			: mapped ? _('Mapped: %s').format(priorityLabel(mapped.prio, false)) : _('Unmapped - bulk band');
+		return E('span', [ String(value).toUpperCase(), E('br'), E('small', label) ]);
+	};
 	o = s.option(form.Flag, 'enabled', _('Enable'));
 	o.default = '0';
 	o.rmempty = false;
 	o.editable = true;
-
 	o = s.option(form.ListValue, 'proto', _('Protocol'));
-	o.value('tcpudp', 'TCP+UDP');
+	o.value('tcpudp', 'TCP + UDP');
 	o.value('tcp', 'TCP');
 	o.value('udp', 'UDP');
 	o.default = 'tcpudp';
 	o.modalonly = true;
-
-	for (const [ option, title ] of [ [ 'src_ip', _('Source address') ], [ 'dest_ip', _('Destination address') ] ]) {
-		o = s.option(form.DynamicList, option, title, _('IPv4 and IPv6 addresses or subnets.'));
-		o.datatype = 'or(ipaddr(1),cidr)';
-		o.placeholder = _('any');
+	const matches = [
+		[ 'src_ip', _('Source address') ], [ 'src_port', _('Source port') ],
+		[ 'dest_ip', _('Destination address') ], [ 'dest_port', _('Destination port') ]
+	];
+	for (const [ key, label ] of matches) {
+		o = s.option(form.DynamicList, key, label);
+		o.datatype = key.endsWith('_ip') ? 'or(ipaddr(1),cidr)' : 'portrange';
+		o.placeholder = key.endsWith('_ip') ? _('IPv4 or IPv6 address or prefix') : _('Port or range, e.g. 5000-5500');
 		o.modalonly = true;
+		o.cfgvalue = (sid) => values(uci.get(CONFIG, sid, key));
 	}
-
-	for (const [ option, title ] of [ [ 'src_port', _('Source port') ], [ 'dest_port', _('Destination port') ] ]) {
-		o = s.option(form.DynamicList, option, title, _('Ports or port ranges, such as 5000-5500.'));
-		o.datatype = 'portrange';
-		o.placeholder = _('any');
-		o.modalonly = true;
-	}
-
-	o = s.option(form.ListValue, 'priority', _('Flow priority'));
-	for (let i = 0; i <= 11; i++)
-		o.value(String(i), flow_priority_label(i));
-	o.default = '5';
-	o.rmempty = false;
+	o = s.option(be ? form.ListValue : form.Value, action, be ? _('Flow priority') : _('DSCP class'));
 	o.modalonly = true;
-	o.validate = function(section_id, value) {
-		const matches = [ 'src_ip', 'src_port', 'dest_ip', 'dest_port' ]
-			.some((option) => L.toArray(this.section.formvalue(section_id, option)).length);
-
-		return matches ? true : _('A flow priority rule needs an address or port');
-	};
-}
-
-/* The class keywords the qca-ppe-qos init accepts, with their DSCP values. */
-const CLASSES = [
-	[ 'cs0',  0,  _('Best effort') ],
-	[ 'le',   1,  _('Lower effort') ],
-	[ 'cs1',  8,  _('Scavenger, bulk') ],
-	[ 'af11', 10, _('High-throughput data') ],
-	[ 'af12', 12 ],
-	[ 'af13', 14 ],
-	[ 'cs2',  16, _('Operations, administration') ],
-	[ 'af21', 18, _('Low-latency data') ],
-	[ 'af22', 20 ],
-	[ 'af23', 22 ],
-	[ 'cs3',  24, _('Broadcast video') ],
-	[ 'af31', 26, _('Multimedia streaming') ],
-	[ 'af32', 28 ],
-	[ 'af33', 30 ],
-	[ 'cs4',  32, _('Real-time interactive, games') ],
-	[ 'af41', 34, _('Multimedia conferencing, calls') ],
-	[ 'af42', 36 ],
-	[ 'af43', 38 ],
-	[ 'cs5',  40, _('Signalling, DNS') ],
-	[ 'va',   44, _('Voice admit') ],
-	[ 'ef',   46, _('Telephony, voice') ],
-	[ 'cs6',  48, _('Network control') ],
-	[ 'cs7',  56, _('Reserved') ]
-];
-
-/* A shaped port serves priorities 4 to 7 ahead of its bulk band, 0 to 3. */
-const PRIO_BAND = 4;
-
-function class_dscp(value) {
-	const c = CLASSES.find((c) => c[0] == value);
-
-	if (c)
-		return c[1];
-
-	if (/^[0-9]{1,2}$/.test(value) && +value <= 63)
-		return +value;
-
-	return null;
-}
-
-function class_label(dscp) {
-	const c = CLASSES.find((c) => c[1] == dscp);
-
-	return c ? c[0].toUpperCase() : String(dscp);
-}
-
-function prio_label(prio) {
-	return (prio >= PRIO_BAND)
-		? _('%d - priority band').format(prio)
-		: _('%d - bulk band').format(prio);
-}
-
-function prio_values(o) {
-	for (let i = 0; i <= 7; i++)
-		o.value(i, prio_label(i));
-}
-
-/* The priority the DSCP map gives a mark; null leaves it in the bulk band. */
-function dscp_prio(dscp) {
-	const s = uci.sections('qca-ppe-qos', 'dscp').find((s) => s.dscp != null && +s.dscp == dscp);
-
-	return s ? +s.prio : null;
-}
-
-function vars(values) {
-	const nodes = [];
-
-	values.forEach((v, i) => {
-		if (i > 0)
-			nodes.push(', ');
-		nodes.push(E('var', v));
-	});
-
-	return nodes;
-}
-
-function rule_match_txt(section_id) {
-	const get = (opt) => L.toArray(uci.get('qca-ppe-qos', section_id, opt));
-	const proto = uci.get('qca-ppe-qos', section_id, 'proto') || 'tcpudp';
-	const src_ip = get('src_ip'), src_port = get('src_port');
-	const dest_ip = get('dest_ip'), dest_port = get('dest_port');
-	const lines = [];
-
-	lines.push(vars(proto == 'tcpudp' ? [ 'TCP', 'UDP' ] : [ proto.toUpperCase() ]));
-
-	if (src_ip.length || src_port.length) {
-		const from = [ _('From') + ' ' ];
-
-		from.push(...(src_ip.length ? vars(src_ip) : [ _('any host') ]));
-		if (src_port.length)
-			from.push(', ' + _('port') + ' ', ...vars(src_port));
-		lines.push(from);
+	o.rmempty = false;
+	if (be)
+		priorities(o, { flow: true });
+	else {
+		for (const [ name, dscp ] of Object.entries(classes))
+			o.value(name, '%s (%d)'.format(name.toUpperCase(), dscp));
 	}
-
-	const to = [ _('To') + ' ' ];
-
-	to.push(...(dest_ip.length ? vars(dest_ip) : [ _('any host') ]));
-	if (dest_port.length)
-		to.push(', ' + _('port') + ' ', ...vars(dest_port));
-	lines.push(to);
-
-	return E('small', lines.reduce((acc, l, i) => acc.concat(i ? [ E('br') ] : [], l), []));
+	o.validate = function(sid, value) {
+		if (!be && classNumber(classes, value) == null)
+			return _('Expecting a class name or a DSCP value from 0 to 63');
+		const get = (key) => values(this.section.formvalue(sid, key));
+		if (!matches.some(([ key ]) => get(key).length))
+			return _('Enter at least one address or port.');
+		const src = get('src_ip'), dst = get('dest_ip');
+		if (src.length && dst.length && !src.some((a) => dst.some((b) => a.includes(':') == b.includes(':'))))
+			return _('Source and destination must share an address family.');
+		return true;
+	};
+	if (!be) {
+		o = s.option(form.ListValue, 'priority', _('Rule priority'),
+			_('Override the DSCP map for this rule only. Zero selects the bulk band. If IPv4 TOS would mask priority 2, 4 or 6, NSS uses 3, 5 or 7 in the same band.'));
+		o.modalonly = true;
+		priorities(o, { follow: true });
+	}
 }
 
-function rule_class_txt(section_id) {
-	const dscp = class_dscp(uci.get('qca-ppe-qos', section_id, 'class'));
+function renderMap(g, classes) {
+	g.tab('dscp', _('DSCP map'));
+	const s = subsection(g, 'dscp', 'dscp', form.TableSection,
+		_('Map DSCP values to switch priorities 0 to 7. A manual priority in a marking rule takes precedence.'));
+	let o = s.option(form.Value, 'dscp', _('DSCP'));
+	for (const [ name, dscp ] of Object.entries(classes))
+		o.value(String(dscp), '%d (%s)'.format(dscp, name.toUpperCase()));
+	o.datatype = 'and(uinteger,range(0,63))';
+	o.rmempty = false;
+	o.validate = function(sid, value) {
+		const dup = s.cfgsections().some((id) => id != sid && value !== '' &&
+			this.formvalue(id) != null && this.formvalue(id) !== '' && +this.formvalue(id) == +value);
+		return dup ? _('This DSCP is already mapped') : true;
+	};
+	priorities(s.option(form.ListValue, 'prio', _('Priority')));
+}
 
-	if (dscp == null)
-		return E('em', _('Invalid class'));
-
-	const prio = dscp_prio(dscp);
-
-	return E('span', [
-		E('var', class_label(dscp)), ' (%d)'.format(dscp), E('br'),
-		E('small', (prio != null) ? _('Priority %s').format(prio_label(prio)) : _('Unmapped - bulk band'))
-	]);
+function renderSmallPackets(g) {
+	g.tab('small', _('Small packets'));
+	let o = g.taboption('small', form.Value, 'small_pkt_len', _('Small packet length (bytes)'),
+		_('Set the maximum IP length for switch priority. Zero disables small packet priority. Wi-Fi software filters match length fields below 256 bytes and skip TCP PSH.'));
+	o.datatype = 'and(uinteger,range(0,1500))';
+	o.default = '1000';
+	o.rmempty = false;
+	o = g.taboption('small', form.ListValue, 'small_pkt_prio', _('Small packet priority'));
+	priorities(o);
 }
 
 return view.extend({
 	load() {
-		return Promise.all([
-			network.getDevices(),
-			uci.load('qca-ppe-qos'),
-			L.resolveDefault(callStatus(), {})
-		]);
+		return Promise.all([ uci.load(CONFIG), L.resolveDefault(callStatus(), {}) ]);
 	},
 
-	render([ devices, config, status ]) {
-		if (status.platform == 'be')
-			return renderShapers(status);
-		if (!status.classifier) {
+	render([ config, status ]) {
+		if (![ 'ax', 'be' ].includes(status.platform) || !Array.isArray(status.ports)) {
 			this.handleSaveApply = this.handleSave = this.handleReset = null;
 			return E('p', { 'class': 'alert-message warning' }, _('PPE QoS capabilities are unavailable. Check the service and reload this page.'));
 		}
-		/* DSA user ports; the conduit is a switch device too, but has no parent. */
-		const switch_ports = devices
-			.filter((d) => d.getType() == 'switch' && d.getParent())
-			.map((d) => d.getName());
-		let m, s, o;
 
-		m = new form.Map('qca-ppe-qos', _('PPE Hardware QoS'),
-			_('Sorts traffic into the egress queues of the switch. Marking rules put a DSCP on a flow, the DSCP map turns a DSCP into a priority, and priorities 4 to 7 are served ahead of the bulk band of a shaped port. The switch does all of this itself, so it covers flows the PPE has offloaded. Shaper rates belong to SQM.'));
-
-		s = m.section(form.NamedSection, 'global', 'global');
-		s.tab('general', _('General Settings'));
-		s.tab('advanced', _('Advanced Settings'));
-
-		o = s.taboption('general', form.Flag, 'active', _('Enable hardware QoS'),
-			_('Apply marking rules, DSCP maps and small packet priorities.'));
-		o.default = o.enabled;
-		o.rmempty = false;
-
-		o = s.taboption('general', form.Flag, 'enabled', _('Enable marking rules'),
-			_('The DSCP map and the small packet priority stay in effect either way.'));
-		o.default = o.enabled;
-		o.rmempty = false;
-
-		o = s.taboption('general', form.Value, 'small_pkt_len', _('Small packet length'),
-			_('Packets up to this IP length take the small packet priority whatever their marking: ACKs, DNS, VoIP and game traffic. Keep it below a full-size segment. 0 disables.'));
-		o.datatype = 'and(uinteger,range(0,1500))';
-		o.placeholder = '1000';
-
-		o = s.taboption('general', form.ListValue, 'small_pkt_prio', _('Small packet priority'));
-		prio_values(o);
-		o.default = '5';
-
-		o = s.taboption('advanced', widgets.DeviceSelect, 'wan_port', _('Uplink switch port'),
-			_('The switch port the download half of each rule is installed on. Left empty, it is taken from the WAN interface.'));
-		o.noaliases = true;
-		o.nocreate = true;
-		o.optional = true;
-		o.filter = (section_id, name) => switch_ports.includes(name);
-
-		o = s.taboption('advanced', form.Flag, 'mark_upload', _('Mark upload'),
-			_('Also installs each rule on every client-facing port. This costs a classifier entry per port, and small upload packets are prioritized without it.'));
-
-		s = m.section(form.GridSection, 'rule', _('Marking Rules'),
-			_('A rule marks the download direction of the flows it matches. The switch matches addresses and ports only, not domain names.'));
-		s.addremove = true;
-		s.anonymous = true;
-		s.sortable = true;
-		s.cloneable = true;
-		s.nodescriptions = true;
-		s.tab('general', _('General Settings'));
-		s.tab('advanced', _('Advanced Settings'));
-		s.modaltitle = (section_id) => _('Marking Rules') + ' » ' + (uci.get('qca-ppe-qos', section_id, 'name') || _('Unnamed rule'));
-		s.sectiontitle = (section_id) => uci.get('qca-ppe-qos', section_id, 'name') || _('Unnamed rule');
-
-		o = s.taboption('general', form.Value, 'name', _('Name'));
-		o.placeholder = _('Unnamed rule');
-		o.modalonly = true;
-
-		o = s.option(form.DummyValue, '_match', _('Match'));
-		o.modalonly = false;
-		o.textvalue = rule_match_txt;
-
-		o = s.option(form.DummyValue, '_class', _('Class'));
-		o.modalonly = false;
-		o.textvalue = rule_class_txt;
-
-		o = s.taboption('general', form.Flag, 'enabled', _('Enable'));
-		o.default = o.enabled;
-		o.rmempty = false;
-		o.editable = true;
-
-		o = s.taboption('general', form.ListValue, 'proto', _('Protocol'));
-		o.value('tcpudp', 'TCP+UDP');
-		o.value('tcp', 'TCP');
-		o.value('udp', 'UDP');
-		o.default = 'tcpudp';
-		o.modalonly = true;
-
-		o = s.taboption('general', form.DynamicList, 'dest_ip', _('Destination address'),
-			_('IPv4 and IPv6 addresses or subnets.'));
-		o.datatype = 'ipmask';
-		o.placeholder = _('any');
-		o.modalonly = true;
-
-		o = s.taboption('general', form.DynamicList, 'dest_port', _('Destination port'),
-			_('Ports or port ranges, such as 5000-5500.'));
-		o.datatype = 'portrange';
-		o.placeholder = _('any');
-		o.modalonly = true;
-
-		o = s.taboption('general', form.Value, 'class', _('Class'),
-			_('The DSCP to mark with, as a class name or a number from 0 to 63. It picks the switch queue through the DSCP map below and the Wi-Fi access category directly.'));
-		CLASSES.forEach(([ name, dscp, desc ]) =>
-			o.value(name, '%s (%d)%s'.format(name.toUpperCase(), dscp, desc ? ' - ' + desc : '')));
-		o.rmempty = false;
-		o.modalonly = true;
-		o.validate = function(section_id, value) {
-			if (class_dscp(value) == null)
-				return _('Expecting a class name or a DSCP value from 0 to 63');
-
-			const matches = [ 'src_ip', 'src_port', 'dest_ip', 'dest_port' ]
-				.some((opt) => L.toArray(this.section.formvalue(section_id, opt)).length);
-
-			if (!matches)
-				return _('A rule needs an address or a port, or it would mark all traffic');
-
-			return true;
-		};
-
-		o = s.taboption('advanced', form.DynamicList, 'src_ip', _('Source address'),
-			_('IPv4 and IPv6 addresses or subnets.'));
-		o.datatype = 'ipmask';
-		o.placeholder = _('any');
-		o.modalonly = true;
-
-		o = s.taboption('advanced', form.DynamicList, 'src_port', _('Source port'),
-			_('Ports or port ranges, such as 5000-5500.'));
-		o.datatype = 'portrange';
-		o.placeholder = _('any');
-		o.modalonly = true;
-
-		s = m.section(form.TableSection, 'dscp', _('DSCP Map'),
-			_('What a DSCP is worth once the switch reads it, for traffic these rules mark and traffic that arrives marked alike. Unlisted values stay in the bulk band.'));
-		s.addremove = true;
-		s.anonymous = true;
-		s.nodescriptions = true;
-
-		o = s.option(form.Value, 'dscp', _('DSCP'));
-		CLASSES.forEach(([ name, dscp ]) => o.value(String(dscp), '%d (%s)'.format(dscp, name.toUpperCase())));
-		o.datatype = 'and(uinteger,range(0,63))';
-		o.rmempty = false;
-		o.validate = function(section_id, value) {
-			const dup = this.section.cfgsections().some((sid) =>
-				sid != section_id && value !== '' && this.formvalue(sid) == value);
-
-			return dup ? _('This DSCP is already mapped') : true;
-		};
-
-		o = s.option(form.ListValue, 'prio', _('Priority'));
-		prio_values(o);
-		o.rmempty = false;
-
+		const be = status.platform == 'be';
+		const m = new form.Map(CONFIG, _('PPE Hardware QoS'));
+		const g = m.section(form.NamedSection, 'global', 'global');
+		renderStatus(g, status, be);
+		renderRules(g, status, be);
+		if (be)
+			renderLimits(g, status.ports);
+		else {
+			renderMap(g, status.classes || {});
+			renderSmallPackets(g);
+		}
 		return m.render();
 	}
 });
