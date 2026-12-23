@@ -1,12 +1,20 @@
 #!/bin/sh
-# The small-packet egress stamp has to follow the interface, not the service:
-# qca-ppe-qos starts before hostapd creates the AP netdev, so applying it only at
-# start leaves every boot without it.
-[ "$ACTION" = add ] || exit 0
-if [ "$(basename "$(readlink -f "/sys/class/net/$DEVICENAME/device/driver")")" = qcom_ppe ]; then
-	/etc/init.d/qca-ppe-qos enabled && /etc/init.d/qca-ppe-qos reload
-	exit 0
-fi
-[ -e "/sys/class/net/$DEVICENAME/phy80211" ] || exit 0
+case "$ACTION" in
+	add) ;;
+	remove) [ "$DEVTYPE" = wlan ] && [ -d /sys/module/nss_wifi_drv ] || exit 0 ;;
+	*) exit 0 ;;
+esac
 [ -x /etc/init.d/qca-ppe-qos ] || exit 0
-/etc/init.d/qca-ppe-qos wifi_dev "$DEVICENAME"
+/etc/init.d/qca-ppe-qos enabled || exit 0
+if [ "$ACTION" = remove ]; then
+	/etc/init.d/qca-ppe-qos links
+	exit $?
+fi
+
+case "$(basename "$(readlink -f "/sys/class/net/$DEVICENAME/device/driver")")" in
+	qcom_ppe|qca-ppe) /etc/init.d/qca-ppe-qos reload ;;
+	*)
+		[ -d /sys/module/qca_ppe ] && [ -e "/sys/class/net/$DEVICENAME/phy80211" ] || exit 0
+		/etc/init.d/qca-ppe-qos wifi_dev "$DEVICENAME"
+		;;
+esac
