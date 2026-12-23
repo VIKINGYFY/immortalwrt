@@ -1,6 +1,6 @@
 #!/usr/bin/ucode
 // SPDX-License-Identifier: GPL-2.0-only
-// BE port shaping shares the configuration and service with the AX classifier.
+// BE flow priority and port shaping share the configuration and service with the AX classifier.
 import * as fs from 'fs';
 import { cursor } from 'uci';
 
@@ -139,6 +139,127 @@ function save(state) {
 		die('Cannot save PPE QoS state\n');
 }
 
+// Accept UCI lists and the space/comma separated values used by the AX rules.
+// Only validated numbers and IP literals are interpolated into the nft batch.
+function items(value) {
+	if (value == null || value === '')
+		return [];
+	return split(trim(type(value) == 'array' ? join(' ', value) : value), /[,[:space:]]+/);
+}
+
+function addresses(value) {
+	let by_family = { ip: [], ip6: [] };
+	for (let item in items(value)) {
+		let parts = split(item, '/');
+		let addr = iptoarr(parts[0]);
+		if (!addr || length(parts) > 2)
+			return null;
+		let prefix = parts[1];
+		if (prefix != null) {
+			if (!match(prefix, /^[0-9]{1,3}$/) || int(prefix, 10) > 8 * length(addr))
+				return null;
+			item = parts[0] + '/' + int(prefix, 10);
+		}
+		push(by_family[length(addr) == 4 ? 'ip' : 'ip6'], item);
+	}
+	return by_family;
+}
+
+function ports(value) {
+	let list = [];
+	for (let item in items(value)) {
+		let m = match(item, /^([0-9]{1,5})(-([0-9]{1,5}))?$/);
+		if (!m)
+			return null;
+		let lo = int(m[1], 10), hi = int(m[3] || m[1], 10);
+		if (lo > hi || hi > 65535)
+			return null;
+		push(list, lo == hi ? '' + lo : lo + '-' + hi);
+	}
+	return list;
+}
+
+function operand(list) {
+	return length(list) == 1 ? list[0] : '{ ' + join(', ', list) + ' }';
+}
+
+function flow_rules(rule) {
+	let proto = rule.proto || 'tcpudp';
+	let priority = rule.priority ?? '0';
+	let src = addresses(rule.src_ip), dst = addresses(rule.dest_ip);
+	let sport = ports(rule.src_port), dport = ports(rule.dest_port);
+	if (!src || !dst || !sport || !dport || !match(priority, /^([0-9]|1[01])$/) ||
+	    index([ 'tcp', 'udp', 'tcpudp' ], proto) < 0)
+		return null;
+
+	let has_src = length(src.ip) || length(src.ip6);
+	let has_dst = length(dst.ip) || length(dst.ip6);
+	if (!has_src && !has_dst && !length(sport) && !length(dport))
+		return null;
+
+	// IPv4 flowtable ignores the priority derived from TOS. Avoid collisions
+	// with those values while staying in the requested hardware band.
+	let pri = int(priority, 10);
+	if (pri == 2 || pri == 4 || pri == 6)
+		pri++;
+	let rules = [];
+	for (let family in (has_src || has_dst ? [ 'ip', 'ip6' ] : [ null ])) {
+		if ((has_src && !length(src[family])) || (has_dst && !length(dst[family])))
+			continue;
+		let expr = [ 'meta l4proto', proto == 'tcpudp' ? '{ tcp, udp }' : proto ];
+		if (family)
+			push(expr, 'meta nfproto', family == 'ip' ? 'ipv4' : 'ipv6');
+		if (has_src)
+			push(expr, 'ct original', family, 'saddr', operand(src[family]));
+		if (has_dst)
+			push(expr, 'ct original', family, 'daddr', operand(dst[family]));
+		if (length(sport))
+			push(expr, 'ct original proto-src', operand(sport));
+		if (length(dport))
+			push(expr, 'ct original proto-dst', operand(dport));
+		// First match wins. Zero exempts a flow without changing its priority.
+		if (pri)
+			push(expr, 'meta priority set', pri);
+		push(expr, 'return');
+		push(rules, join(' ', expr));
+	}
+	return length(rules) ? rules : null;
+}
+
+function apply_flows(stop) {
+	let rules = [];
+	if (!stop && enabled(uci.get('qca-ppe-qos', 'global', 'flow_enabled'))) {
+		let invalid = false;
+		uci.foreach('qca-ppe-qos', 'flow_rule', (rule) => {
+			if (!enabled(rule.enabled))
+				return;
+			let lines = flow_rules(rule);
+			if (!lines) {
+				warn('PPE QoS: invalid flow rule ' + rule['.name'] + '\n');
+				invalid = true;
+				return;
+			}
+			push(rules, ...lines);
+		});
+		if (invalid)
+			return 'invalid-flow-rule';
+	}
+
+	// Replace only our own table in one transaction. Run before fw4's
+	// forward hook (priority 0) which installs the connection in the PPE.
+	let batch = 'destroy table inet qca_ppe_qos\n';
+	if (length(rules))
+		batch += 'table inet qca_ppe_qos {\nchain forward {\n' +
+			'type filter hook forward priority -1; policy accept;\n' +
+			join('\n', rules) + '\n}\n}\n';
+	let pipe = fs.popen('nft -f -', 'w');
+	if (!pipe)
+		return 'flow-update-failed';
+	let written = pipe.write(batch);
+	let rc = pipe.close();
+	return written == length(batch) && rc == 0 ? null : 'flow-update-failed';
+}
+
 function apply(stop) {
 	let state = read_json(STATE);
 	let previous = state.owned || {};
@@ -149,6 +270,10 @@ function apply(stop) {
 	for (let port in ports)
 		present[port.device] = port;
 	if (!stop) {
+		if (!uci.load('qca-ppe-qos')) {
+			save({ owned: previous, errors: { config: 'invalid-configuration' }, updated: time() });
+			return false;
+		}
 		uci.foreach('qca-ppe-qos', 'shaper', (section) => {
 			if (!enabled(section.enabled))
 				return;
@@ -173,6 +298,9 @@ function apply(stop) {
 			return false;
 		}
 	}
+	let flow_error = apply_flows(stop);
+	if (flow_error)
+		errors.flow_rule = flow_error;
 	for (let device, record in previous) {
 		if (desired[device])
 			continue;
