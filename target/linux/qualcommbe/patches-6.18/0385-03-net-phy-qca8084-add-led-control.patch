@@ -1,8 +1,14 @@
 From: OpenWrt community <openwrt-devel@lists.openwrt.org>
-Date: Mon, 16 Nov 2026 17:00:00 +0800
-Subject: [PATCH] net: phy: qca808x: add QCA8084 LED control
+Date: Wed, 23 Dec 2026 16:51:28 +0800
+Subject: [PATCH] net: phy: qca808x: add QCA8084 LED control with correct source mapping
 
-Normalize the series position without changing the implementation.
+Select the package LED pin using the physical PHY index. QCA8084 LED
+sources 1 and 2 use the opposite MMD7 register order from the shared
+QCA808x helpers. Translate both pattern and force accesses, including
+hardware state readback, while keeping the TLMM source unchanged.
+
+On the BE7000, PHY 1 LED2 uses GPIO6 and MMD7 registers 0x8076/0x8077.
+Using 0x8074 instead leaves the lamp on its reset pattern at 2.5 Gb/s.
 
 Based on work by:
   OpenWrt community <openwrt-devel@lists.openwrt.org>
@@ -87,14 +93,25 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		case PHY_LED_ACTIVE_LOW:
  			active_low = true;
  			break;
-@@ -870,6 +873,73 @@ static int qca808x_led_polarity_set(stru
+@@ -870,6 +873,94 @@ static int qca808x_led_polarity_set(stru
  			      active_low ? 0 : QCA808X_LED_ACTIVE_HIGH);
  }
  
-+/* QCA8084 shares the QCA8081 LED registers, but the outputs also need
-+ * to be selected in the package TLMM. Use the physical PHY index rather
-+ * than the MDIO address, which can be remapped independently per port.
++/* QCA8084 TLMM sources 0, 1 and 2 use MMD7 pattern registers 0x8078,
++ * 0x8074 and 0x8076, respectively. The force registers follow each
++ * pattern register. Translate only for the shared QCA808x operations.
 + */
++static u8 qca8084_led_reg_index(u8 index)
++{
++	if (index == 1)
++		return 2;
++	if (index == 2)
++		return 1;
++
++	return index;
++}
++
++/* The package pin is selected by physical PHY and TLMM source. */
 +static int qca8084_led_pinmux_set(struct phy_device *phydev, u8 index)
 +{
 +	struct qca808x_priv *priv = phydev->priv;
@@ -127,7 +144,8 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +{
 +	int ret;
 +
-+	ret = qca808x_led_brightness_set(phydev, index, value);
++	ret = qca808x_led_brightness_set(phydev, qca8084_led_reg_index(index),
++					 value);
 +	if (ret)
 +		return ret;
 +
@@ -139,7 +157,8 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +{
 +	int ret;
 +
-+	ret = qca808x_led_blink_set(phydev, index, delay_on, delay_off);
++	ret = qca808x_led_blink_set(phydev, qca8084_led_reg_index(index),
++				    delay_on, delay_off);
 +	if (ret)
 +		return ret;
 +
@@ -151,17 +170,25 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +{
 +	int ret;
 +
-+	ret = qca808x_led_hw_control_set(phydev, index, rules);
++	ret = qca808x_led_hw_control_set(phydev, qca8084_led_reg_index(index),
++					 rules);
 +	if (ret)
 +		return ret;
 +
 +	return qca8084_led_pinmux_set(phydev, index);
 +}
 +
++static int qca8084_led_hw_control_get(struct phy_device *phydev, u8 index,
++				      unsigned long *rules)
++{
++	return qca808x_led_hw_control_get(phydev, qca8084_led_reg_index(index),
++					  rules);
++}
++
  static int qca808x_update_stats(struct phy_device *phydev)
  {
  	struct qca808x_priv *priv = phydev->priv;
-@@ -1208,6 +1278,7 @@ static int qca8084_phy_package_probe_onc
+@@ -1208,6 +1299,7 @@ static int qca8084_phy_package_probe_onc
  		return ret;
  
  	shared_priv = phy_package_get_priv(phydev);
@@ -169,7 +196,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	for (i = 0; i < ARRAY_SIZE(qca8084_package_clk_name); i++) {
  		clk = of_clk_get_by_name(np, qca8084_package_clk_name[i]);
  		if (IS_ERR(clk)) {
-@@ -1275,7 +1346,7 @@ static int qca8084_probe(struct phy_devi
+@@ -1275,7 +1367,7 @@ static int qca8084_probe(struct phy_devi
  	struct device *dev = &phydev->mdio.dev;
  	struct reset_control *rstc;
  	struct clk *clk;
@@ -178,7 +205,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	ret = devm_of_phy_package_join(dev, phydev, sizeof(*shared_priv));
  	if (ret)
-@@ -1291,6 +1362,13 @@ static int qca8084_probe(struct phy_devi
+@@ -1291,6 +1383,13 @@ static int qca8084_probe(struct phy_devi
  	if (ret)
  		return ret;
  	priv = phydev->priv;
@@ -192,7 +219,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	/* Enable clock of PHY device, so that the PHY register
  	 * can be accessed to get PHY features.
-@@ -1389,6 +1467,12 @@ static struct phy_driver qca808x_driver[
+@@ -1389,6 +1488,12 @@ static struct phy_driver qca808x_driver[
  	.link_change_notify	= qca8084_link_change_notify,
  	.probe			= qca8084_probe,
  	.remove			= qca8084_remove,
@@ -200,7 +227,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	.led_blink_set		= qca8084_led_blink_set,
 +	.led_hw_is_supported	= qca808x_led_hw_is_supported,
 +	.led_hw_control_set	= qca8084_led_hw_control_set,
-+	.led_hw_control_get	= qca808x_led_hw_control_get,
++	.led_hw_control_get	= qca8084_led_hw_control_get,
 +	.led_polarity_set	= qca808x_led_polarity_set,
  }, };
  
