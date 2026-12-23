@@ -1,6 +1,6 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Tue, 24 Nov 2026 00:01:40 +0800
-Subject: [PATCH] ustream-ssl: drain TLS records until the transport blocks
+Date: Thu, 24 Dec 2026 01:32:58 +0800
+Subject: [PATCH] ustream-ssl: preserve blocked record lengths across partial writes
 
 OpenSSL can complete one record from a larger write while the socket stays
 writable. Returning that partial success leaves the remaining bytes queued
@@ -12,6 +12,9 @@ and defer to the underlying stream's writable notification when it buffers
 ciphertext. Treat positive progress from any TLS provider as success and
 keep the retry length only when the provider reports WANT_READ/WANT_WRITE.
 Apply the same default write buffer to both fd and chained transports.
+
+Keep the provider write loop and the post-handshake disconnect check.
+Handle a zero write result through SSL_get_error as well.
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
@@ -26,7 +29,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static void ustream_ssl_error_cb(struct uloop_timeout *t)
  {
  	struct ustream_ssl *us = container_of(t, struct ustream_ssl, error_timer);
-@@ -166,35 +168,46 @@ static void ustream_ssl_notify_state(str
+@@ -176,35 +178,46 @@
  static int ustream_ssl_write(struct ustream *s, const char *buf, int len, bool more)
  {
  	struct ustream_ssl *us = container_of(s, struct ustream_ssl, stream);
@@ -93,7 +96,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  static void ustream_ssl_set_read_blocked(struct ustream *s)
-@@ -295,6 +308,9 @@ static int _ustream_ssl_init_common(stru
+@@ -305,6 +318,9 @@
  {
  	us->error_timer.cb = ustream_ssl_error_cb;
  
@@ -103,7 +106,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	us->ssl = __ustream_ssl_session_new(us->ctx);
  	if (!us->ssl)
  		return -ENOMEM;
-@@ -319,14 +335,6 @@ static int _ustream_ssl_init_fd(struct u
+@@ -329,14 +345,6 @@
  	us->ctx = ctx;
  	us->fd.fd = fd;
  
@@ -120,18 +123,19 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
 --- a/ustream-openssl.c
 +++ b/ustream-openssl.c
-@@ -437,7 +437,7 @@ __hidden int __ustream_ssl_write(struct
+@@ -449,9 +449,6 @@
+ 			continue;
+ 		}
  
- 	ret = SSL_write(ssl, buf, len);
- 
--	if (ret < 0) {
-+	if (ret <= 0) {
- 		int err = SSL_get_error(ssl, ret);
+-		if (!ret)
+-			break;
+-
+ 		err = SSL_get_error(ssl, ret);
  		if (err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ)
- 			return 0;
+ 			break;
 --- a/ustream-mbedtls.c
 +++ b/ustream-mbedtls.c
-@@ -537,25 +537,16 @@ __hidden enum ssl_conn_status __ustream_
+@@ -563,25 +563,16 @@
  __hidden int __ustream_ssl_write(struct ustream_ssl *us, const char *buf, int len)
  {
  	void *ssl = us->ssl;

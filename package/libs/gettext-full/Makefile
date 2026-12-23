@@ -86,13 +86,14 @@ CONFIGURE_ARGS += \
 	--disable-rpath \
 	--enable-nls \
 	--disable-java \
+	--disable-d \
+	--disable-modula2 \
 	--disable-openmp \
 	--disable-curses \
 	--with-included-libintl \
 	--without-libintl-prefix \
-	--without-libexpat-prefix \
 	--with-libunistring-prefix=$(STAGING_DIR)/usr \
-	--with-libxml2-prefix=$(STAGING_DIR) \
+	--with-libxml2-prefix=$(STAGING_DIR)/usr \
 	--without-emacs
 
 HOST_CONFIGURE_ARGS += \
@@ -101,6 +102,8 @@ HOST_CONFIGURE_ARGS += \
 	--disable-libasprintf \
 	--disable-rpath \
 	--disable-java \
+	--disable-d \
+	--disable-modula2 \
 	--disable-openmp \
 	--without-emacs \
 	--without-selinux \

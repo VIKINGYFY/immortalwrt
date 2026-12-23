@@ -1,7 +1,6 @@
 From: Felix Fietkau <nbd@nbd.name>
-Date: Wed, 11 Nov 2026 12:16:09 +0800
-Subject: [PATCH] AP: Drop a later try of an acknowledged (Re)Association
- Request frame
+Date: Thu, 24 Dec 2026 01:32:58 +0800
+Subject: [PATCH] AP: drop retries of acknowledged association requests until authorization
 
 mac80211 sends the next try of a (Re)Association Request frame as a new
 frame, with a new sequence number and without the Retry bit. If the AP
@@ -39,12 +38,15 @@ response, which commits no state.
 IEEE Std 802.11-2024 duplicate detection (10.3.2.14) uses only the
 Retry bit and the sequence number, so it does not apply to these frames.
 
+Clear the stored request after authorization and keep pruning other
+associations at authorization time, including for a multi-link station.
+
 Signed-off-by: Felix Fietkau <nbd@nbd.name>
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/src/ap/ieee802_11.c
 +++ b/src/ap/ieee802_11.c
-@@ -5581,6 +5581,58 @@ static bool assoc_resp_pending(struct st
+@@ -5581,6 +5581,58 @@
  }
  
  
@@ -103,7 +105,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static void handle_auth(struct hostapd_data *hapd,
  			const struct ieee80211_mgmt *mgmt, size_t len,
  			int rssi, int from_queue)
-@@ -5976,8 +6028,10 @@ static void handle_auth(struct hostapd_d
+@@ -5976,8 +6028,10 @@
  	sta->last_seq_ctrl = seq_ctrl;
  	sta->last_subtype = WLAN_FC_STYPE_AUTH;
  	/* PASN does not start the association over */
@@ -115,7 +117,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #ifdef CONFIG_MBO
  	sta->auth_rssi = rssi;
  #endif /* CONFIG_MBO */
-@@ -9181,6 +9235,14 @@ static void handle_assoc(struct hostapd_
+@@ -9181,6 +9235,14 @@
  			       seq_ctrl);
  		return;
  	}
@@ -130,7 +132,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	sta->last_seq_ctrl = seq_ctrl;
  	sta->last_subtype = reassoc ? WLAN_FC_STYPE_REASSOC_REQ :
  		WLAN_FC_STYPE_ASSOC_REQ;
-@@ -10459,6 +10521,8 @@ static void handle_assoc_cb(struct hosta
+@@ -10459,6 +10521,8 @@
  	else
  		status = le_to_host16(mgmt->u.assoc_resp.status_code);
  
@@ -141,7 +143,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			       HOSTAPD_LEVEL_DEBUG,
 --- a/src/ap/sta_info.c
 +++ b/src/ap/sta_info.c
-@@ -513,6 +513,8 @@ void ap_free_sta(struct hostapd_data *ha
+@@ -513,6 +513,8 @@
  	sta->assoc_frame_taxonomy = NULL;
  #endif /* CONFIG_TAXONOMY */
  
@@ -150,7 +152,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	ht40_intolerant_remove(hapd->iface, sta);
  
  #ifdef CONFIG_P2P
-@@ -1934,15 +1936,25 @@ const u8 * ap_sta_wpa_get_dpp_pkhash(str
+@@ -1934,6 +1936,15 @@
  }
  
  
@@ -166,21 +168,17 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  bool ap_sta_set_authorized_flag(struct hostapd_data *hapd, struct sta_info *sta,
  				int authorized)
  {
- 	if (!!authorized == !!(sta->flags & WLAN_STA_AUTHORIZED))
- 		return false;
- 
--	if (authorized)
-+	if (authorized) {
+@@ -1955,6 +1966,7 @@
+ 			hostapd_prune_associations(hapd, sta->addr,
+ 						   mld_assoc_link_id);
  		sta->flags |= WLAN_STA_AUTHORIZED;
--	else
 +		ap_sta_clear_assoc_req(sta);
-+	} else
+ 	} else {
  		sta->flags &= ~WLAN_STA_AUTHORIZED;
- 
- 	return true;
+ 	}
 --- a/src/ap/sta_info.h
 +++ b/src/ap/sta_info.h
-@@ -277,6 +277,10 @@ struct sta_info {
+@@ -277,6 +277,10 @@
  	/* Last Authentication/(Re)Association Request/Action frame subtype */
  	u8 last_subtype;
  	struct os_reltime assoc_resp_pending_since;
@@ -191,7 +189,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  #ifdef CONFIG_MBO
  	u8 cell_capa; /* 0 = unknown (not an MBO STA); otherwise,
-@@ -454,6 +458,7 @@ const u8 * ap_sta_wpa_get_dpp_pkhash(str
+@@ -454,6 +458,7 @@
  void ap_sta_disconnect(struct hostapd_data *hapd, struct sta_info *sta,
  		       const u8 *addr, u16 reason);
  

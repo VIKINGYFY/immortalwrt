@@ -1,6 +1,6 @@
 From: Filip Michalski <filip.michalski92@gmail.com>
-Date: Tue, 24 Nov 2026 00:01:40 +0800
-Subject: [PATCH] uclient-http: consume and bound long response header lines
+Date: Thu, 24 Dec 2026 01:32:58 +0800
+Subject: [PATCH] uclient-http: parse fragmented response lines with a 64 KiB limit
 
 Consume response header fragments as they arrive so a line larger than the
 stream buffer can continue reading. Preserve folded and LF-only headers,
@@ -11,6 +11,9 @@ Limit individual logical lines to 64 KiB and report unsupported responses
 through the invalid-response error path. Preserve numeric values of
 existing public errors.
 
+Replace the fixed 16 KiB read buffer with the incremental line parser.
+A complete logical line is limited independently of the transport buffer.
+
 Merged from:
 - a78817c2d20b (uclient-http: consume response headers across stream buffers)
 - a991e52ac981 (uclient-http: bound header lines and report invalid responses)
@@ -20,17 +23,26 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/uclient-http.c
 +++ b/uclient-http.c
-@@ -34,6 +34,9 @@
+@@ -34,16 +34,8 @@
  #include "uclient-utils.h"
  #include "uclient-backend.h"
  
+-/*
+- * The header parser only looks at the first ustream read buffer, so every
+- * response header line has to fit into a single buffer. To detect folded
+- * header lines the parser also needs the first byte of the next line, so a
+- * line including its CRLF can be at most one byte shorter than the buffer.
+- * Longer lines make the request fail. The libubox default of 4 KiB is too
+- * small, e.g. github.com sends a Content-Security-Policy header line of more
+- * than 4 KiB.
+- */
+-#define UCLIENT_HTTP_READ_BUF_LEN	(16 * 1024)
 +/* Use Python http.client's 64 KiB limit for each logical header line. */
 +#define HTTP_MAX_HEADER_LINE (64 * 1024)
-+
+ 
  enum auth_type {
  	AUTH_TYPE_UNKNOWN,
- 	AUTH_TYPE_NONE,
-@@ -121,6 +124,8 @@ struct uclient_http {
+@@ -132,6 +124,8 @@
  
  	struct blob_buf headers;
  	struct blob_buf meta;
@@ -39,7 +51,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  };
  
  enum {
-@@ -254,6 +259,7 @@ static void uclient_http_reset_state(str
+@@ -265,6 +259,7 @@
  	uh->disconnect = false;
  	uh->connection_close = false;
  	uh->state = HTTP_STATE_INIT;
@@ -47,7 +59,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	if (uh->auth_type == AUTH_TYPE_UNKNOWN && !uh->uc.url->auth)
  		uh->auth_type = AUTH_TYPE_NONE;
-@@ -818,6 +824,62 @@ error:
+@@ -829,6 +824,62 @@
  	uclient_notify_eof(uh);
  }
  
@@ -110,7 +122,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static void __uclient_notify_read(struct uclient_http *uh)
  {
  	struct uclient *uc = &uh->uc;
-@@ -831,56 +893,20 @@ static void __uclient_notify_read(struct
+@@ -842,56 +893,20 @@
  	if (uh->state == HTTP_STATE_PROCESS_HEADERS)
  		return;
  
@@ -125,7 +137,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		do {
 -			sep = strchr(data, '\n');
 -			if (!sep)
--				break;
+-				goto incomplete;
 -
 -			next = sep + 1;
 -			if (sep > data && sep[-1] == '\r')
@@ -134,7 +146,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 -			/* Check for multi-line HTTP headers */
 -			if (sep > data) {
 -				if (!*next)
--					return;
+-					goto incomplete;
 -
 -				if (isspace((unsigned char)*next) && *next != '\r' && *next != '\n') {
 -					sep[0] = ' ';
@@ -174,7 +186,36 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		return;
  
  	if (uh->state == HTTP_STATE_RECV_DATA) {
-@@ -1092,6 +1118,7 @@ static void uclient_http_free(struct ucl
+@@ -899,12 +914,6 @@
+ 		uloop_timeout_cancel(&uc->connection_timeout);
+ 		uclient_backend_read_notify(uc);
+ 	}
+-	return;
+-
+-incomplete:
+-	/* header line does not fit into the read buffer, it will never complete */
+-	if (!uh->eof && ustream_read_buf_full(uh->us))
+-		uclient_http_error(uh, UCLIENT_ERROR_CONNECT);
+ }
+ 
+ static void __uclient_notify_write(struct uclient_http *uh)
+@@ -950,7 +959,6 @@
+ 	uh->ssl = false;
+ 
+ 	us->string_data = true;
+-	us->r.buffer_len = UCLIENT_HTTP_READ_BUF_LEN;
+ 	us->notify_state = uclient_notify_state;
+ 	us->notify_read = uclient_notify_read;
+ 	us->notify_write = uclient_notify_write;
+@@ -1037,7 +1045,6 @@
+ 		return UCLIENT_ERROR_CONNECT;
+ 
+ 	us->string_data = true;
+-	us->r.buffer_len = UCLIENT_HTTP_READ_BUF_LEN;
+ 	us->notify_state = uclient_ssl_notify_state;
+ 	us->notify_read = uclient_ssl_notify_read;
+ 	us->notify_write = uclient_ssl_notify_write;
+@@ -1111,6 +1118,7 @@
  	uclient_http_free_ssl_ctx(uh);
  	blob_buf_free(&uh->headers);
  	blob_buf_free(&uh->meta);
@@ -182,7 +223,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	free(uh);
  }
  
-@@ -1223,7 +1250,7 @@ uclient_http_read(struct uclient *cl, ch
+@@ -1242,7 +1250,7 @@
  		errno = 0;
  		chunk_len = strtoll(data, &end, 16);
  		if (end == data || chunk_len < 0 || chunk_len > LONG_MAX || errno) {
@@ -193,7 +234,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		uh->read_chunked = chunk_len;
 --- a/uclient-fetch.c
 +++ b/uclient-fetch.c
-@@ -532,6 +532,10 @@ static void handle_uclient_error(struct
+@@ -532,6 +532,10 @@
  		ignore = !verify;
  		error_ret = 5;
  		break;
@@ -206,7 +247,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		break;
 --- a/uclient.c
 +++ b/uclient.c
-@@ -498,6 +498,8 @@ const char * uclient_strerror(unsigned e
+@@ -498,6 +498,8 @@
  		return "ssl cn mismatch";
  	case UCLIENT_ERROR_MISSING_SSL_CONTEXT:
  		return "missing ssl context";
@@ -217,7 +258,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	}
 --- a/uclient.h
 +++ b/uclient.h
-@@ -36,6 +36,7 @@ enum uclient_error_code {
+@@ -36,6 +36,7 @@
  	UCLIENT_ERROR_SSL_INVALID_CERT,
  	UCLIENT_ERROR_SSL_CN_MISMATCH,
  	UCLIENT_ERROR_MISSING_SSL_CONTEXT,

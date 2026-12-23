@@ -1343,6 +1343,11 @@
 
 #define PPE_VSI_MAX			32
 #define PPE_VSI_INVALID			U32_MAX
+/* The ingress L3 interfaces: one per VSI, numbered as the VSI, then one per
+ * port for a port outside every bridge. Egress interfaces are allocated above.
+ */
+#define PPE_PORT_L3_IF(port)		(PPE_VSI_MAX + (port))
+#define PPE_L3_IF_FIXED			PPE_PORT_L3_IF(QCA_PPE_MAX_PORTS)
 #define PPE_DEFAULT_MTU			1514
 #define PPE_MAX_FRAME_SIZE		12288
 #define PPE_AGE_UNIT_MS			8000
@@ -1516,8 +1521,11 @@ struct ppe_uplink {
 	u16 ref;
 	u16 vid;
 	u8 port;
+	/* No VSI of its own when untagged */
 	s8 vsi;
 	s8 mymac;
+	/* The interface its frames route on and its sessions name */
+	u8 l3_if;
 	int xlt;
 };
 
@@ -1876,6 +1884,10 @@ struct qca_ppe_priv {
 	DECLARE_BITMAP(xlt_bitmap, PPE_XLT_TBL_NUM);
 	/* The VSI each port is bound to, 0 outside a bridge. */
 	u32 port_vsi[QCA_PPE_MAX_PORTS];
+	/* The VSI a standalone port's untagged frames are classified into
+	 * while it carries a tagged uplink, 0 while it has none.
+	 */
+	u8 port_untag_vsi[QCA_PPE_MAX_PORTS];
 	/* The member mask each VSI was last programmed with, so a bridge flag
 	 * that narrows a flood class can reprogram every VSI it reaches.
 	 */
@@ -2097,6 +2109,7 @@ void ppe_flow_tx_service_init(struct qca_ppe_priv *priv);
 void ppe_qm_host_flow_init(struct qca_ppe_priv *priv);
 struct qca_ppe_bridge_vsi *bridge_vsi_find(struct qca_ppe_priv *priv,
 					  struct net_device *br_dev);
+void ppe_port_l3_if_set(struct qca_ppe_priv *priv, int port, bool valid);
 void ppe_port_vsi_set(struct qca_ppe_priv *priv, int port, u32 vsi);
 void ppe_port_mru_mtu_set(struct qca_ppe_priv *priv, int port, u32 frame_size);
 int ppe_vp_init(struct qca_ppe_priv *priv);
@@ -2172,6 +2185,10 @@ int ppe_flow_shaper_set(struct qca_ppe_priv *priv, bool upload,
 #define PPE_XDEV_PUSH		BIT_ULL(32)
 #define PPE_XDEV_DL		BIT_ULL(33)
 #define PPE_XDEV_UL		BIT_ULL(34)
+void ppe_flow_port_l3_if_sync(struct qca_ppe_priv *priv, int port);
+void ppe_flow_port_untagged_sync(struct qca_ppe_priv *priv, int port);
+void ppe_flow_port_l3_if_init(struct qca_ppe_priv *priv, int port);
+void ppe_flow_port_l3_if_mtu(struct qca_ppe_priv *priv, int port, int mtu);
 void ppe_flow_purge_vsi(struct qca_ppe_priv *priv, u32 vsi);
 void ppe_flow_fw_purge(struct qca_ppe_priv *priv);
 void ppe_flow_purge_bridge_port(struct qca_ppe_priv *priv, int port);

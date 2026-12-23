@@ -1,0 +1,217 @@
+From: Felix Fietkau <nbd@nbd.name>
+Date: Thu, 24 Dec 2026 01:34:09 +0800
+Subject: [PATCH] wifi: mt76: mt7915: exclude older stations from RX during roaming
+
+Only match the new WTBL entry when a station moves between APs. This
+delivers EAPOL to the new interface while hostapd keeps the old association
+until authorization. Restore the previous entries if association fails.
+
+Track pending authorization separately on this branch, which has no
+per-station conn_state field.
+
+Merged from:
+- 891d4ba8a6ee43b660796be80c4a4d3dd53ced81 (wifi: mt76: mt7915: take other entries of a station out of the RX search)
+
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -820,6 +820,8 @@
+ 	INIT_LIST_HEAD(&msta->rc_list);
+ 	INIT_LIST_HEAD(&msta->wcid.poll_list);
+ 	msta->vif = mvif;
++	msta->rx_off_owner = NULL;
++	msta->rx_pending = false;
+ 	msta->wcid.sta_disabled = 1;
+ 	msta->wcid.idx = idx;
+ 	msta->wcid.phy_idx = ext_phy;
+@@ -866,6 +868,7 @@
+ 
+ 	msta = (struct mt7915_sta *)sta->drv_priv;
+ 	mt7915_mcu_add_sta(data->dev, vif, sta, CONN_STATE_DISCONNECT, false);
++	msta->rx_off_owner = NULL;
+ 	msta->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
+ 	msta->wcid.sta_disabled = 1;
+ 	msta->wcid.sta = 0;
+@@ -895,6 +898,83 @@
+ 	ieee80211_iterate_active_interfaces(data.hw, 0, __mt7915_drop_sta, &data);
+ }
+ 
++static struct ieee80211_sta *
++mt7915_rx_sta_get(struct mt7915_dev *dev, int idx)
++{
++	struct mt76_wcid *wcid;
++
++	wcid = rcu_dereference_protected(dev->mt76.wcid[idx],
++					 lockdep_is_held(&dev->mt76.mutex));
++	return wcid_to_sta(wcid);
++}
++
++/* The RX search of the hardware takes the lower wlan index of two entries
++ * with one address, so a new entry gets its frames only after the others
++ * left the search.
++ */
++static void
++mt7915_rx_off_other_sta(struct mt7915_dev *dev, struct ieee80211_vif *vif,
++			struct ieee80211_sta *sta)
++{
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	int i;
++
++	if (vif->type != NL80211_IFTYPE_AP)
++		return;
++
++	mutex_lock(&dev->mt76.mutex);
++	msta->rx_off_owner = NULL;
++	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
++		struct ieee80211_sta *other = mt7915_rx_sta_get(dev, i);
++		struct ieee80211_vif *other_vif;
++		struct mt7915_sta *other_msta;
++
++		if (!other || other == sta ||
++		    !ether_addr_equal(other->addr, sta->addr))
++			continue;
++
++		other_msta = (struct mt7915_sta *)other->drv_priv;
++		other_vif = container_of((void *)other_msta->vif,
++					 struct ieee80211_vif, drv_priv);
++		if (other_vif->type != NL80211_IFTYPE_AP)
++			continue;
++
++		if (!mt7915_mcu_set_wtbl_rx(dev, &other_msta->wcid, false))
++			other_msta->rx_off_owner = msta;
++	}
++	mutex_unlock(&dev->mt76.mutex);
++}
++
++static void
++mt7915_rx_restore_other_sta(struct mt7915_dev *dev, struct mt7915_sta *msta)
++{
++	int i;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++
++	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
++		struct ieee80211_sta *other = mt7915_rx_sta_get(dev, i);
++		struct mt7915_sta *other_msta;
++
++		if (!other)
++			continue;
++
++		other_msta = (struct mt7915_sta *)other->drv_priv;
++		if (other_msta->rx_off_owner != msta)
++			continue;
++
++		other_msta->rx_off_owner = NULL;
++		mt7915_mcu_set_wtbl_rx(dev, &other_msta->wcid, true);
++	}
++}
++
++static void mt7915_mac_sta_wtbl_set(struct mt7915_dev *dev, u16 idx)
++{
++	u32 addr = mt7915_mac_wtbl_lmac_addr(dev, idx, 30);
++
++	mt76_rmw_field(dev, addr, GENMASK(7, 0), 0xa0);
++}
++
+ int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 			 struct ieee80211_sta *sta, enum mt76_sta_event ev)
+ {
+@@ -919,12 +999,19 @@
+ 		msta->wcid.tx_info |= MT_WCID_TX_INFO_SET;
+ 		msta->wcid.sta = 1;
+ 		msta->wcid.sta_disabled = 0;
++		mt7915_rx_off_other_sta(dev, vif, sta);
++		msta->rx_pending = vif->type == NL80211_IFTYPE_AP;
+ 
+ 		return 0;
+ 
+ 	case MT76_STA_EVENT_AUTHORIZE:
+ 		mt7915_drop_other_sta(dev, vif, sta);
+-		return mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_PORT_SECURE, false);
++		ret = mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_PORT_SECURE,
++					 false);
++		if (!ret)
++			msta->rx_pending = false;
++
++		return ret;
+ 
+ 	case MT76_STA_EVENT_DISASSOC:
+ 		mutex_lock(&dev->mt76.mutex);
+@@ -933,6 +1020,12 @@
+ 		mutex_unlock(&dev->mt76.mutex);
+ 
+ 		mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_DISCONNECT, false);
++		if (msta->rx_pending) {
++			mutex_lock(&dev->mt76.mutex);
++			mt7915_rx_restore_other_sta(dev, msta);
++			mutex_unlock(&dev->mt76.mutex);
++			msta->rx_pending = false;
++		}
+ 		msta->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
+ 		msta->wcid.sta_disabled = 1;
+ 		msta->wcid.sta = 0;
+@@ -949,6 +1042,9 @@
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 	int err;
+ 
++	if (msta->rx_pending)
++		mt7915_rx_restore_other_sta(dev, msta);
++
+ 	mt7915_intra_sta(dev, sta, false);
+ 	err = mt7915_npu_sta_clear(dev, msta->vif->phy->mt76->band_idx,
+ 				   msta->wcid.idx);
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -1433,6 +1433,29 @@
+ 				     MCU_EXT_CMD(STA_REC_UPDATE), true);
+ }
+ 
++int mt7915_mcu_set_wtbl_rx(struct mt7915_dev *dev, struct mt76_wcid *wcid,
++			   bool enable)
++{
++	struct wtbl_req_hdr *wtbl_hdr;
++	struct sk_buff *skb = NULL;
++	struct wtbl_rx *rx;
++	struct tlv *tlv;
++
++	wtbl_hdr = mt76_connac_mcu_alloc_wtbl_req(&dev->mt76, wcid, WTBL_SET,
++						  NULL, &skb);
++	if (IS_ERR(wtbl_hdr))
++		return PTR_ERR(wtbl_hdr);
++
++	tlv = mt76_connac_mcu_add_nested_tlv(skb, WTBL_RX, sizeof(*rx),
++					     wtbl_hdr, NULL);
++	rx = (struct wtbl_rx *)tlv;
++	rx->rca2 = 1;
++	rx->rv = enable;
++
++	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
++				     MCU_EXT_CMD(WTBL_UPDATE), true);
++}
++
+ int mt7915_mcu_add_smps(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			struct ieee80211_sta *sta)
+ {
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -152,6 +152,9 @@
+ 	u64 intra_gen;
+ 
+ 	struct mt7915_vif *vif;
++	/* New station which temporarily disabled this RX entry. */
++	struct mt7915_sta *rx_off_owner;
++	bool rx_pending;
+ 
+ 	struct list_head rc_list;
+ 	u32 airtime_ac[8];
+@@ -531,6 +534,8 @@
+ int mt7915_mcu_add_rate_ctrl(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			     struct ieee80211_sta *sta, struct mt76_wcid *wcid,
+ 			     bool changed);
++int mt7915_mcu_set_wtbl_rx(struct mt7915_dev *dev, struct mt76_wcid *wcid,
++			   bool enable);
+ int mt7915_mcu_add_smps(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			struct ieee80211_sta *sta);
+ int mt7915_set_channel(struct mt76_phy *mphy);
