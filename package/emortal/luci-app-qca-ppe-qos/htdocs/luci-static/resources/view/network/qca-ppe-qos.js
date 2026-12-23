@@ -16,6 +16,8 @@ const callStatus = rpc.declare({
 
 function updateShaperStatus(table, warnings, status) {
 	const errors = {
+		'invalid-flow-rule': _('Invalid flow priority rule. The previous flow rules were kept.'),
+		'flow-update-failed': _('Unable to apply the flow priority rules. Check the system log.'),
 		'invalid-configuration': _('Invalid or duplicate port configuration; existing limits were kept.'),
 		'hardware-status-unavailable': _('Hardware status is unavailable; no limit was applied.'),
 		'sqm-conflict': _('SQM manages this port. Disable its queue before enabling port limiting.'),
@@ -80,6 +82,7 @@ function renderShapers(status) {
 		return +value >= +(s.formvalue(section_id, 'burst') || 65536)
 			? true : _('Queue limit must be at least the burst size');
 	};
+	renderBeFlowRules(m);
 	return m.render().then((formNode) => {
 		const table = new ui.Table([
 			_('Physical port'), _('Link'), _('Hardware status'), _('Rate'), _('Burst / hardware queue (bytes)')
@@ -96,6 +99,89 @@ function renderShapers(status) {
 		}), 5);
 		return E('div', [ live, warnings, formNode ]);
 	});
+}
+
+function flow_priority_label(priority) {
+	if (priority == 0)
+		return _('0 - inherit packet classification');
+	if (priority <= 3)
+		return _('%d - bulk band').format(priority);
+	if (priority <= 7)
+		return _('%d - priority band').format(priority);
+	return _('%d - highest priority band').format(priority);
+}
+
+function flow_priority_txt(section_id) {
+	const priority = parseInt(uci.get('qca-ppe-qos', section_id, 'priority') || '0', 10);
+	return flow_priority_label(Number.isNaN(priority) ? 0 : priority);
+}
+
+function renderBeFlowRules(m) {
+	let g = m.section(form.NamedSection, 'global', 'global', _('Flow classification'));
+	let o = g.option(form.Flag, 'flow_enabled', _('Enable flow priority rules'),
+		_('Set skb priority before a routed connection is installed in the PPE. The same priority is applied in both flow directions. Existing offloaded flows keep their current priority until they expire or are removed.'));
+	o.default = '0';
+	o.rmempty = false;
+
+	const s = m.section(form.GridSection, 'flow_rule', _('Flow Priority Rules'),
+		_('The first matching rule wins. Rules match the original connection tuple before flowtable offload. They apply in both directions, including NAT, and do not rewrite DSCP. Add at least one address or port. Priority 0 follows packet classification, 1-3 select the bulk band, 4-7 the middle band and 8-11 the highest band. Values 2, 4 and 6 use the next value in the same band because IPv4 forwarding derives those priorities from TOS.'));
+	s.addremove = true;
+	s.anonymous = true;
+	s.sortable = true;
+	s.cloneable = true;
+	s.nodescriptions = true;
+	s.modaltitle = (section_id) => _('Flow Priority Rules') + ' » ' +
+		(uci.get('qca-ppe-qos', section_id, 'name') || _('Unnamed rule'));
+	s.sectiontitle = (section_id) => uci.get('qca-ppe-qos', section_id, 'name') || _('Unnamed rule');
+
+	o = s.option(form.Value, 'name', _('Name'));
+	o.placeholder = _('Unnamed rule');
+	o.modalonly = true;
+
+	o = s.option(form.DummyValue, '_match', _('Match'));
+	o.textvalue = rule_match_txt;
+
+	o = s.option(form.DummyValue, '_priority', _('Priority'));
+	o.textvalue = flow_priority_txt;
+
+	o = s.option(form.Flag, 'enabled', _('Enable'));
+	o.default = '0';
+	o.rmempty = false;
+	o.editable = true;
+
+	o = s.option(form.ListValue, 'proto', _('Protocol'));
+	o.value('tcpudp', 'TCP+UDP');
+	o.value('tcp', 'TCP');
+	o.value('udp', 'UDP');
+	o.default = 'tcpudp';
+	o.modalonly = true;
+
+	for (const [ option, title ] of [ [ 'src_ip', _('Source address') ], [ 'dest_ip', _('Destination address') ] ]) {
+		o = s.option(form.DynamicList, option, title, _('IPv4 and IPv6 addresses or subnets.'));
+		o.datatype = 'or(ipaddr(1),cidr)';
+		o.placeholder = _('any');
+		o.modalonly = true;
+	}
+
+	for (const [ option, title ] of [ [ 'src_port', _('Source port') ], [ 'dest_port', _('Destination port') ] ]) {
+		o = s.option(form.DynamicList, option, title, _('Ports or port ranges, such as 5000-5500.'));
+		o.datatype = 'portrange';
+		o.placeholder = _('any');
+		o.modalonly = true;
+	}
+
+	o = s.option(form.ListValue, 'priority', _('Flow priority'));
+	for (let i = 0; i <= 11; i++)
+		o.value(String(i), flow_priority_label(i));
+	o.default = '5';
+	o.rmempty = false;
+	o.modalonly = true;
+	o.validate = function(section_id, value) {
+		const matches = [ 'src_ip', 'src_port', 'dest_ip', 'dest_port' ]
+			.some((option) => L.toArray(this.section.formvalue(section_id, option)).length);
+
+		return matches ? true : _('A flow priority rule needs an address or port');
+	};
 }
 
 /* The class keywords the qca-ppe-qos init accepts, with their DSCP values. */
