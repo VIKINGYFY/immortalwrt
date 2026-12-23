@@ -1,6 +1,6 @@
 #!/usr/bin/ucode
 // SPDX-License-Identifier: GPL-2.0-only
-// BE flow priority and port shaping share the configuration and service with the AX classifier.
+// Shared port shaping and Wi-Fi policy for AX switch and BE flow classifiers.
 import * as fs from 'fs';
 import { cursor } from 'uci';
 
@@ -65,7 +65,7 @@ function devices() {
 			continue;
 		if (AX) {
 			if (driver == 'qca-ppe' && fs.access(path + '/phys_switch_id'))
-				push(ports, { device: name, carrier: trim(fs.readfile(path + '/carrier') || '') == '1' });
+				push(ports, { device: name, conduit: !!fs.access(path + '/dsa/tagging'), carrier: trim(fs.readfile(path + '/carrier') || '') == '1' });
 			continue;
 		}
 		if (driver != 'qcom_ppe')
@@ -82,7 +82,31 @@ function devices() {
 	return ports;
 }
 
+// AX reports TCA_HW_OFFLOAD only when the driver confirms the TBF
+// handle at dump time. A successful tc add can be software-only.
+function ax_root(device, dump) {
+	let list = dump ?? inspect([ 'tc', '-j', 'qdisc', 'show', 'dev', device ]);
+	let root = null, child = false;
+	for (let q in list || []) {
+		if (q.dev && q.dev != device)
+			continue;
+		if (q.root)
+			root = q;
+		else if (q.handle != '0:' && q.kind != 'ingress' && q.kind != 'clsact')
+			child = true;
+	}
+	if (root)
+		root.custom_child = child;
+	return root;
+}
+
+function free_root(root) {
+	return root?.kind == (AX ? 'noqueue' : 'mq') && root.handle == '0:' && !root.custom_child;
+}
+
 function root_qdisc(device, dump) {
+	if (AX)
+		return ax_root(device, dump);
 	let result = dump != null ? { ok: true, output: dump } :
 		command([ 'tc', 'qdisc', 'show', 'dev', device ]);
 	if (!result.ok)
@@ -109,7 +133,12 @@ function owned(root, record) {
 	return record != null && root?.kind == 'tbf' && root?.handle == HANDLE;
 }
 
-function accepted(port, settings, rows) {
+function accepted(device, settings, rows, root) {
+	if (AX) {
+		root ??= root_qdisc(device);
+		return owned(root, settings) && root.offloaded && root.options?.rate == settings.rate * 125;
+	}
+	let port = settings.port;
 	let row = (rows || hardware())['' + port];
 	return row?.active == '1' && row?.handle == HW_HANDLE &&
 		int(row.rate_bytes_ps) == settings.rate * 125 &&
@@ -123,21 +152,28 @@ function install(device, settings, replace_existing) {
 		'burst', settings.burst, 'limit', settings.limit ]);
 }
 
+function still_active(device, record) {
+	if (AX) {
+		let root = root_qdisc(device);
+		return !root || owned(root, record);
+	}
+	let row = hardware()['' + record.port];
+	return row?.active == '1' && row?.handle == HW_HANDLE;
+}
+
 function remove(device, record) {
 	let root = root_qdisc(device);
 	if (!root)
 		return fs.access('/sys/class/net/' + device) ? 'qdisc-unavailable' : null;
 	if (!owned(root, record)) {
-		let row = hardware()['' + record.port];
-		if (row?.active == '1' && row?.handle == HW_HANDLE)
+		if (!AX && still_active(device, record))
 			return 'hardware-remove-failed';
 		return root.handle == HANDLE ? 'ownership-conflict' : null;
 	}
 	let result = command([ 'tc', 'qdisc', 'del', 'dev', device, 'root', 'handle', HANDLE ]);
 	if (!result.ok)
 		return 'remove-failed';
-	let row = hardware()['' + record.port];
-	return row?.active == '1' && row?.handle == HW_HANDLE ? 'hardware-remove-failed' : null;
+	return still_active(device, record) ? 'hardware-remove-failed' : null;
 }
 
 function integer(value, fallback, low, high) {
@@ -270,50 +306,31 @@ function nft_batch(batch) {
 	return null;
 }
 
-function apply_flows(stop, state) {
-	let rules = [];
-	if (!stop && enabled(uci.get(CONFIG, 'global', 'flow_enabled'))) {
-		let invalid = false;
-		uci.foreach(CONFIG, 'flow_rule', (rule) => {
-			if (!enabled(rule.enabled))
-				return;
-			let m = matches(rule);
-			let pri = integer(rule.priority, 0, 0, 11);
-			let lines = m && pri != null ? flow_rules(m, pri) : null;
-			if (!lines) {
-				warn('PPE QoS: invalid flow rule ' + rule['.name'] + '\n');
-				invalid = true;
-				return;
-			}
-			push(rules, ...lines);
-		});
-		if (invalid)
-			return 'invalid-flow-rule';
+// Missing options keep the shared policy. A Wi-Fi override only changes
+// the action, so both paths keep identical match order and exceptions.
+function wifi_settings(plan, global) {
+	plan.wifi = enabled(global.wifi_enabled ?? '1');
+	plan.override = integer(global.wifi_priority, -1, 0, 11);
+	if (plan.override == null)
+		return 'invalid-rule-priority';
+	if (AX) {
+		let small = global.wifi_small_prio;
+		plan.hint = small == 'off' ? null : integer(small, plan.prio, 0, 7);
+		if (small != 'off' && plan.hint == null)
+			return 'invalid-small-packet';
+		if (!plan.wifi || !plan.len)
+			plan.hint = null;
 	}
-
-	// Replace only our own table in one transaction. Run before fw4's
-	// forward hook (priority 0) which installs the connection in the PPE.
-	let batch = 'destroy table inet qca_ppe_qos\n';
-	if (length(rules))
-		batch += 'table inet qca_ppe_qos {\nchain forward {\n' +
-			'type filter hook forward priority -1; policy accept;\n' +
-			join('\n', rules) + '\n}\n}\n';
-	let err = nft_batch(batch);
-	if (err)
-		return err;
-	state.installed = length(rules);
 	return null;
 }
 
-function apply_be(stop, state, ports) {
-	let previous = state.owned || {};
+function limits(stop, ports, errors) {
 	let desired = {};
-	let errors = {};
 	let present = {};
 	for (let port in ports)
 		present[port.device] = port;
 	if (!stop) {
-		let rows = hardware();
+		let rows = AX ? null : hardware();
 		uci.foreach(CONFIG, 'shaper', (section) => {
 			if (!enabled(section.enabled))
 				return;
@@ -322,25 +339,22 @@ function apply_be(stop, state, ports) {
 			let rate = integer(section.rate, null, 64, 10000000);
 			let burst = integer(section.burst, 65536, 2048, 1048576);
 			let limit = integer(section.limit, 131072, 4096, 4194304);
-			if (!port || desired[device] || rate == null || burst == null || limit == null || limit < burst) {
+			if (!port || port.conduit || desired[device] || rate == null || burst == null || limit == null || limit < burst) {
 				errors[section['.name']] = 'invalid-configuration';
 				return;
 			}
-			if (!rows['' + port.port]) {
+			if (!AX && !rows['' + port.port]) {
 				errors[device] = 'hardware-status-unavailable';
 				return;
 			}
 			desired[device] = { port: port.port, rate, burst, limit };
 		});
-		if (length(errors))
-			return errors;
 	}
-	let flow_error = apply_flows(stop, state);
-	if (flow_error) {
-		errors.flow_rule = flow_error;
-		if (!stop)
-			return errors;
-	}
+	return desired;
+}
+
+function sync_limits(desired, state, errors) {
+	let previous = state.owned || {};
 	for (let device, record in previous) {
 		if (desired[device])
 			continue;
@@ -363,14 +377,14 @@ function apply_be(stop, state, ports) {
 			errors[device] = 'sqm-conflict';
 			continue;
 		}
-		if (!root || (!ours && (root.kind != 'mq' || root.handle != '0:' || root.custom_child))) {
+		if (!root || root.custom_child || (!ours && !free_root(root))) {
 			errors[device] = 'qdisc-conflict';
 			continue;
 		}
-		if (ours && sprintf('%J', before) == sprintf('%J', settings) && accepted(settings.port, settings))
+		if (ours && sprintf('%J', before) == sprintf('%J', settings) && accepted(device, settings, null, root))
 			continue;
 		let result = install(device, settings, ours);
-		if (result.ok && accepted(settings.port, settings)) {
+		if (result.ok && accepted(device, settings)) {
 			previous[device] = settings;
 			continue;
 		}
@@ -379,7 +393,7 @@ function apply_be(stop, state, ports) {
 		// not leave it installed or claim that offloaded flows are shaped.
 		if (ours && before) {
 			let restored = install(device, before, true);
-			if (!restored.ok || !accepted(before.port, before))
+			if (!restored.ok || !accepted(device, before))
 				errors[device] = 'rollback-failed';
 		}
 		else {
@@ -389,8 +403,6 @@ function apply_be(stop, state, ports) {
 		}
 	}
 	state.owned = previous;
-	state.running = !stop;
-	return errors;
 }
 
 function nft_count(name) {
@@ -404,28 +416,50 @@ function nft_count(name) {
 	return installed;
 }
 
-function be_status(ports, state) {
-	let rows = hardware();
-	let qdiscs = command([ 'tc', 'qdisc', 'show' ]);
+function limit_status(ports, state) {
+	let rows = AX ? null : hardware();
+	let dump = AX ? inspect([ 'tc', '-j', 'qdisc', 'show' ]) : command([ 'tc', 'qdisc', 'show' ]);
+	let mismatch = false;
+	let requested = {}, count = 0;
+	uci.foreach(CONFIG, 'shaper', (s) => {
+		if (enabled(s.enabled)) {
+			count++;
+			requested[s.device] = integer(s.rate, null, 64, 10000000);
+		}
+	});
+	let verified = 0;
 	for (let port in ports) {
+		let root = AX ? ax_root(port.device, dump || []) : dump.ok ? root_qdisc(port.device, dump.output) : null;
+		let record = state.owned?.[port.device];
+		port.managed = owned(root, record);
+		port.qdisc = root?.kind || '';
+		port.conflict = !port.managed && !free_root(root);
+		port.verified = !!(port.managed && accepted(port.device, record, rows, root));
+		port.requested = requested[port.device];
+		if (port.verified && port.requested == record.rate)
+			verified++;
+		if (record && (!port.verified || record.rate != port.requested))
+			mismatch = true;
+		if (AX) {
+			port.limit_available = !port.conduit && root != null;
+			port.active = !!(root?.kind == 'tbf' && root.offloaded);
+			port.rate = port.active ? int(root.options?.rate) / 125 : 0;
+			continue;
+		}
 		let row = rows['' + port.port];
-		let root = qdiscs.ok ? root_qdisc(port.device, qdiscs.output) : null;
-		port.available = row != null;
+		port.available = port.limit_available = row != null;
 		port.active = row?.active == '1';
-		port.managed = owned(root, state.owned?.[port.device]);
 		port.rate = int(row?.rate_bytes_ps || '0') / 125;
 		port.burst = int(row?.burst_bytes || '0');
 		port.limit = int(row?.requested_bytes || '0');
 		port.buffers = int(row?.total_buffers || '0');
 		port.handle = row?.handle || '';
 		port.last_result = int(row?.last_result || '0');
-		port.verified = port.managed && accepted(port.port, state.owned[port.device], rows);
-		port.qdisc = root?.kind || '';
-		port.conflict = !port.managed && (root?.kind != 'mq' || root?.handle != '0:' || root?.custom_child);
 	}
-	let installed = nft_count('forward');
-	let mismatch = length(filter(ports, (p) => state.owned?.[p.device] && !p.verified)) > 0;
-	return { installed, expected: state.installed || 0, tbf: length(rows) > 0, mismatch };
+	if (state.running && count != verified)
+		mismatch = true;
+	return { tbf: AX ? length(filter(ports, (p) => p.limit_available)) > 0 : length(rows) > 0,
+		limit_count: count, limit_verified: verified, mismatch };
 }
 
 // AX uses an ingress flower ACL and one switch-wide DSCP table. Each
@@ -475,7 +509,8 @@ function ax_rule(rule, plan, targets) {
 	let prio = integer(rule.priority, plan.map[dscp], 0, 11);
 	if (rule.priority != null && rule.priority !== '' && prio == null)
 		return 'invalid-rule-priority';
-	push(plan.flows, ...flow_rules(m, prio));
+	if (plan.wifi)
+		push(plan.flows, ...flow_rules(m, plan.override >= 0 ? plan.override : prio));
 	for (let proto in (m.proto == 'tcpudp' ? [ 'tcp', 'udp' ] : [ m.proto ])) {
 		for (let family in m.families) {
 			let pref = plan.next++;
@@ -524,6 +559,9 @@ function ax_plan(ports, stop, errors) {
 	plan.prio = integer(global.small_pkt_prio, 5, 0, 7);
 	if (plan.len == null || plan.prio == null)
 		errors.global = 'invalid-small-packet';
+	let wifi_error = wifi_settings(plan, global);
+	if (wifi_error)
+		errors.global = wifi_error;
 	uci.foreach(CONFIG, 'dscp', (s) => {
 		let d = integer(s.dscp, null, 0, 63), p = integer(s.prio, null, 0, 7);
 		if (d == null || p == null || exists(plan.map, '' + d))
@@ -571,9 +609,15 @@ function mappings(dev) {
 	let data = inspect([ 'dcb', '-j', 'app', 'show', 'dev', dev, 'dscp-prio' ]);
 	if (data == null)
 		return null;
+	// DSA registers all 64 hardware slots at boot, including priority 0.
+	// Keep these reset entries in place. Adding a nonzero priority wins
+	// over 0, and deleting just that priority restores the reset value.
 	let map = {};
-	for (let pair in data.dscp_prio || [])
-		map[pair[0]] = pair[1];
+	for (let pair in data.dscp_prio || []) {
+		let d = pair[0], p = pair[1];
+		if (p)
+			map[d] = map[d] == null || map[d] == p ? p : -1;
+	}
 	return map;
 }
 
@@ -598,7 +642,7 @@ function sync_map(dev, desired, state) {
 		delete ours[d];
 	}
 	for (let d, p in desired) {
-		if (current[d] == p)
+		if (!p || current[d] == p)
 			continue;
 		if (!command([ 'dcb', 'app', 'add', 'dev', dev, 'dscp-prio', d + ':' + p ]).ok)
 			return 'map-failed';
@@ -715,7 +759,7 @@ function sync_ax(plan, ports, state) {
 	for (let dev in [ ...map(ports, (p) => p.device), ...wifi ]) {
 		present[dev] = true;
 		let radio = index(wifi, dev) >= 0;
-		let desired = radio && plan.len ? wifi_filters(plan.prio) : plan.filters[dev] || {};
+		let desired = radio && plan.hint != null ? wifi_filters(plan.hint) : plan.filters[dev] || {};
 		let error = sync_filters(dev, radio, desired, state);
 		if (error)
 			errors[dev] = error;
@@ -733,14 +777,20 @@ function sync_ax(plan, ports, state) {
 // Wi-Fi ingress after the flowtable fast path, without using packet marks.
 // A reply can create the offload, so match the conntrack original in both
 // directions, including across SNAT. The cache is bounded and short-lived.
-function nss_policy(plan) {
-	let rules = plan?.flows || [];
-	if (!length(rules) || !int(fs.readfile('/sys/module/nss_wifi_drv/parameters/wlan') || '0'))
+function wifi_policy(plan) {
+	if (AX) {
+		if (!length(plan.flows) || !int(fs.readfile('/sys/module/nss_wifi_drv/parameters/wlan') || '0'))
+			return null;
+	}
+	else if (!length(plan.wired) || (plan.wifi && plan.override < 0))
 		return null;
 	let radios = wifi_devices();
 	if (!length(radios))
 		return null;
 
+	// BE's default flow classifier covers all routed connections.
+	if (!AX)
+		return { radios, count: length(plan.flows) };
 	let links = { [plan.wan]: true };
 	let net = inspect([ 'ubus', 'call', 'network.interface', 'dump' ]);
 	for (let iface in net?.interface || []) {
@@ -749,19 +799,26 @@ function nss_policy(plan) {
 		    iface.device && uplink([ { device: plan.wan } ], iface.device) == plan.wan)
 			links[dev] = true;
 	}
-	return { radios, links: keys(links), count: length(rules) };
+	return { radios, links: keys(links), count: length(plan.flows) };
 }
 
-function sync_nss(plan, state, links_only) {
-	let policy = nss_policy(plan);
+function sync_flows(plan, state, links_only) {
+	let policy = wifi_policy(plan);
 	// Keep pending tuples across address renewals on unchanged devices.
-	if (links_only && !state.errors?.nss && sprintf('%J', policy) == sprintf('%J', state.nss))
+	if (links_only && !state.errors?.wifi && sprintf('%J', policy) == sprintf('%J', state.wireless))
 		return null;
 	let batch = 'destroy table inet qca_ppe_qos\n';
+	let forward = 'type filter hook forward priority -1; policy accept;';
 	if (policy) {
 		let devices = join(', ', map(policy.radios, (dev) => '"' + dev + '"'));
-		let wan = operand(map(policy.links, (dev) => '"' + dev + '"'));
 		let sets = [], learn = [], check = [];
+		if (AX) {
+			let wan = operand(map(policy.links, (dev) => '"' + dev + '"'));
+			push(check, 'iifname != ' + wan + ' oifname != ' + wan + ' return');
+		}
+		push(check, 'meta l4proto != { tcp, udp } return');
+		// A Wi-Fi match must never fall through to the wired rules.
+		let verdict = plan.wifi ? 'goto classify' : 'return';
 		for (let family in [ 'ip', 'ip6' ]) {
 			let name = 'sta' + (family == 'ip' ? '4' : '6');
 			let addr = family == 'ip' ? 'ipv4' : 'ipv6';
@@ -769,25 +826,27 @@ function sync_nss(plan, state, links_only) {
 				name, addr, addr));
 			push(learn, sprintf('meta l4proto { tcp, udp } update @%s { %s saddr . %s daddr . meta l4proto . th sport . th dport }',
 				name, family, family));
-			push(check, sprintf('meta nfproto %s ct original %s saddr . ct original %s daddr . meta l4proto . ct original proto-src . ct original proto-dst @%s jump classify',
-				addr, family, family, name));
+			push(check, sprintf('meta nfproto %s ct original %s saddr . ct original %s daddr . meta l4proto . ct original proto-src . ct original proto-dst @%s %s',
+				addr, family, family, name, verdict));
 		}
 		batch += join('\n', [
 			'table inet qca_ppe_qos {', ...sets,
 			'chain wifi {',
 			'type filter hook ingress devices = { ' + devices + ' } priority 1; policy accept;',
 			...learn, '}',
-			'chain forward {',
-			'type filter hook forward priority -1; policy accept;',
-			'iifname != ' + wan + ' oifname != ' + wan + ' return',
-			'meta l4proto != { tcp, udp } return',
-			...check, '}',
+			'chain forward {', forward, ...check,
+			...(AX ? [] : [ 'jump wired' ]), '}',
+			...(AX ? [] : [ 'chain wired {', ...plan.wired, '}' ]),
 			'chain classify {', ...plan.flows, '}', '}', ''
 		]);
 	}
+	else if (!AX && length(plan.wired)) {
+		batch += join('\n', [ 'table inet qca_ppe_qos {', 'chain forward {',
+			forward, ...plan.wired, '}', '}', '' ]);
+	}
 	let err = nft_batch(batch);
 	if (!err)
-		state.nss = policy;
+		state.wireless = policy;
 	return err;
 }
 
@@ -800,9 +859,9 @@ function apply_ax(stop, state, ports) {
 	errors = sync_ax(plan, ports, state);
 	// Commit the atomic nft batch last. A rejection leaves the old table intact.
 	if (!length(errors) || stop) {
-		let err = sync_nss(plan, state);
+		let err = sync_flows(plan, state);
 		if (err)
-			errors.nss = err;
+			errors.wifi = err;
 	}
 	if (!length(errors)) {
 		state.plan = plan;
@@ -813,14 +872,68 @@ function apply_ax(stop, state, ports) {
 	return errors;
 }
 
+function apply_flows(stop, state) {
+	let plan = { wired: [], flows: [], wifi: false, override: -1 };
+	if (!stop) {
+		let global = uci.get_all(CONFIG, 'global');
+		let error = wifi_settings(plan, global);
+		if (error)
+			return error;
+		if (enabled(global.flow_enabled)) {
+			uci.foreach(CONFIG, 'flow_rule', (rule) => {
+				if (!enabled(rule.enabled) || error)
+					return;
+				let m = matches(rule);
+				let pri = integer(rule.priority, 0, 0, 11);
+				if (!m || pri == null) {
+					error = 'invalid-flow-rule';
+					return;
+				}
+				push(plan.wired, ...flow_rules(m, pri));
+				if (plan.wifi && plan.override >= 0)
+					push(plan.flows, ...flow_rules(m, plan.override));
+			});
+			if (error)
+				return error;
+		}
+	}
+	let err = sync_flows(plan, state);
+	if (!err)
+		state.plan = plan;
+	return err;
+}
+
+function apply_policy(stop, state, ports) {
+	let errors = {};
+	let desired = limits(stop, ports, errors);
+	if (length(errors))
+		return errors;
+	if (AX)
+		errors = apply_ax(stop, state, ports);
+	else {
+		let error = apply_flows(stop, state);
+		if (error)
+			errors.flow_rule = error;
+		else
+			state.running = !stop;
+	}
+	if (!length(errors) || stop)
+		sync_limits(desired, state, errors);
+	return errors;
+}
+
 function ax_status(ports, state) {
 	let map = mappings(ports[0].device);
 	let size = int(fs.readfile(PARAM + 'small_pkt_len'));
 	let prio = int(fs.readfile(PARAM + 'small_pkt_prio'));
 	let mismatch = size != (state.plan?.len || 0) || (size > 0 && prio != state.plan?.prio);
-	for (let d, p in state.plan?.map || {})
-		if (map?.[d] != p)
+	let verified = 0;
+	for (let d, p in state.plan?.map || {}) {
+		if (map == null || (map[d] ?? 0) != p)
 			mismatch = true;
+		else
+			verified++;
+	}
 	let installed = 0;
 	let wan = uplink(ports);
 	for (let port in ports) {
@@ -835,8 +948,8 @@ function ax_status(ports, state) {
 	}
 	// These are software egress filters, separate from the switch ACL.
 	let wifi_installed = 0, wifi_expected = 0;
-	if (state.plan?.len) {
-		let per_device = length(wifi_filters(state.plan.prio));
+	if (state.plan?.hint != null) {
+		let per_device = length(wifi_filters(state.plan.hint));
 		for (let dev in wifi_devices()) {
 			wifi_expected += per_device;
 			for (let f in filters(dev, true) || [])
@@ -846,21 +959,72 @@ function ax_status(ports, state) {
 	}
 	if (wifi_installed != wifi_expected)
 		mismatch = true;
-	let nss_expected = state.nss?.count || 0;
-	let nss_installed = nft_count('classify');
-	if (nss_installed !== nss_expected || state.errors?.nss)
-		mismatch = true;
-	return { nss_expected, nss_installed, installed, expected: state.plan?.count || 0, wan, classes: CLASSES, mismatch,
+	return { installed, expected: state.plan?.count || 0, wan, classes: CLASSES, mismatch,
 		wifi_installed, wifi_expected,
-		mappings: map == null ? null : length(map),
+		mappings: map == null ? null : verified, map_expected: length(state.plan?.map || {}),
 		small_pkt_len: size, small_pkt_prio: prio };
+}
+
+function be_status(state) {
+	let installed = nft_count(state.wireless ? 'wired' : 'forward');
+	return { installed, expected: length(state.plan?.wired || []), mismatch: false };
+}
+
+// Keep saved rules separate from the expanded entries accepted by the
+// classifier. A single rule can generate several family and protocol matches.
+function rule_status(details) {
+	let global = uci.get_all(CONFIG, 'global') || {};
+	let total = 0, selected = 0;
+	uci.foreach(CONFIG, AX ? 'rule' : 'flow_rule', (r) => {
+		total++;
+		if (enabled(r.enabled))
+			selected++;
+	});
+	details.rules_enabled = AX ? enabled(global.enabled ?? '1') : enabled(global.flow_enabled);
+	details.rules_total = total;
+	details.rules_selected = selected;
+	details.wifi_configured = enabled(global.wifi_enabled ?? '1');
+	details.wifi_requested = integer(global.wifi_priority, -1, 0, 11);
+	if (AX) {
+		details.mark_upload = enabled(global.mark_upload);
+		details.small_length = integer(global.small_pkt_len, 1000, 0, 1500);
+		details.small_priority = integer(global.small_pkt_prio, 5, 0, 7);
+		details.hint_requested = global.wifi_small_prio;
+		details.map_configured = 0;
+		uci.foreach(CONFIG, 'dscp', (s) => { details.map_configured++; });
+	}
+}
+
+function wifi_status(details, state) {
+	let policy = state.wireless;
+	let expected = policy?.count || 0;
+	let installed = AX || policy ? nft_count('classify') : 0;
+	details.wifi_enabled = !!state.plan?.wifi;
+	details.wifi_priority = state.plan?.override ?? -1;
+	details.wifi_rule_count = installed;
+	details.wifi_rule_target = expected;
+	details.wifi_hint = state.plan?.hint;
+	details.wifi_shared = !!(!AX && state.plan?.wifi && state.plan.override < 0 && length(state.plan.wired));
+	details.wifi_devices = length(policy?.radios || []);
+	if (installed !== expected || state.errors?.wifi)
+		details.mismatch = true;
 }
 
 let ports_list = devices();
 let supported = length(ports_list) > 0;
 if (ARGV[0] == 'status') {
 	let state = read_json(STATE);
-	let details = !supported ? {} : AX ? ax_status(ports_list, state) : be_status(ports_list, state);
+	let details = {};
+	if (supported) {
+		details = AX ? ax_status(ports_list, state) : be_status(state);
+		rule_status(details);
+		wifi_status(details, state);
+		let limits = limit_status(ports_list, state);
+		details.tbf = limits.tbf;
+		details.limit_count = limits.limit_count;
+		details.limit_verified = limits.limit_verified;
+		details.mismatch = !!(details.mismatch || limits.mismatch);
+	}
 	printf('%J\n', { ...details, platform: !supported ? 'unsupported' : AX ? 'ax' : 'be',
 		classifier: !!AX, ports: ports_list, running: !!state.running,
 		active: enabled(uci.get(CONFIG, 'global', 'active')), errors: state.errors || {}, updated: state.updated || 0 });
@@ -878,29 +1042,29 @@ if (!lock || lock.lock('x') !== true)
 let state = read_json(STATE);
 let stop = ARGV[0] == 'stop';
 if (ARGV[0] == 'wifi' || ARGV[0] == 'links') {
-	if (!AX || !state.running || !state.plan)
+	if (!state.running || !state.plan)
 		exit(0);
 	let dev = ARGV[1];
-	if (ARGV[0] == 'wifi' && state.plan.len && index(wifi_devices(), dev) >= 0) {
-		let error = sync_filters(dev, true, wifi_filters(state.plan.prio), state);
+	if (AX && ARGV[0] == 'wifi' && state.plan.hint != null && index(wifi_devices(), dev) >= 0) {
+		let error = sync_filters(dev, true, wifi_filters(state.plan.hint), state);
 		if (error)
 			state.errors[dev] = error;
 		else
 			delete state.errors[dev];
 	}
-	if (length(state.plan.flows) || state.nss) {
-		let error = sync_nss(state.plan, state, ARGV[0] == 'links');
+	if (length(state.plan.flows) || state.wireless || (!AX && !state.plan.wifi)) {
+		let error = sync_flows(state.plan, state, ARGV[0] == 'links');
 		if (error)
-			state.errors.nss = error;
+			state.errors.wifi = error;
 		else
-			delete state.errors.nss;
+			delete state.errors.wifi;
 	}
 }
 else if (!stop && (!uci.load(CONFIG) || uci.get(CONFIG, 'global') != 'global'))
 	state.errors = { config: 'invalid-configuration' };
 else {
 	stop = stop || !enabled(uci.get(CONFIG, 'global', 'active'));
-	state.errors = AX ? apply_ax(stop, state, ports_list) : apply_be(stop, state, ports_list);
+	state.errors = apply_policy(stop, state, ports_list);
 }
 state.updated = time();
 save(state);

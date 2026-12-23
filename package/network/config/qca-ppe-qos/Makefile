@@ -1,8 +1,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=qca-ppe-qos
-PKG_VERSION:=20261223
-PKG_RELEASE:=6
+PKG_VERSION:=20261224
+PKG_RELEASE:=4
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=Julius Bairaktaris <julius@bairaktaris.de>
 
@@ -25,9 +25,8 @@ define Package/qca-ppe-qos
 endef
 
 define Package/qca-ppe-qos/description
-Configures AX PPE hardware classifiers and BE flow priorities and port shapers.
-BE shaping verifies hardware acceptance and preserves other root qdiscs.
-AX classifiers can be used alongside a separate rate-shaping service.
+Configures AX switch classifiers, BE flow priorities and Wi-Fi policy.
+Both platforms verify hardware port limits and preserve other root qdiscs.
 endef
 
 define Build/Compile
