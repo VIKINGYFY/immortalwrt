@@ -48,8 +48,8 @@ function flag(section, tab, option, title, value, description) {
 	return o;
 }
 
-function subsection(section, tab, type, widget, description) {
-	const s = section.taboption(tab, form.SectionValue, '_' + type, widget, type, null, description).subsection;
+function subsection(section, tab, type, widget, description, title) {
+	const s = section.taboption(tab, form.SectionValue, '_' + type, widget, type, title, description).subsection;
 	s.anonymous = true;
 	s.addremove = true;
 	s.nodescriptions = true;
@@ -76,7 +76,7 @@ function priorities(o, { flow = false, follow = false } = {}) {
 }
 
 function shaperState(p) {
-	if (!p.available)
+	if (!p.limit_available)
 		return _('Hardware status unavailable');
 	if (p.verified)
 		return _('Hardware limit active');
@@ -87,50 +87,150 @@ function shaperState(p) {
 	return p.conflict ? _('Another queue configuration is active') : _('No hardware limit');
 }
 
+// Keep the tab strip outside the sections. LuCI themes render each
+// top-level cbi-section with its own heading, border and spacing.
+function group(title, children, table = false) {
+	return E('div', { 'class': table ? 'cbi-section cbi-tblsection' : 'cbi-section' }, [
+		E('h3', {}, title), ...children
+	]);
+}
+
+const PolicySection = form.NamedSection.extend({
+	renderContents([ , tabs ]) {
+		return E('div', { 'class': 'cbi-map-tabbed', 'data-section-id': this.section }, tabs);
+	},
+
+	async renderOptions(tab, sid) {
+		const fields = await this.renderChildren(tab, sid, false);
+		const sections = E([]);
+		let body;
+		for (const field of fields) {
+			const key = field.getAttribute('data-name');
+			const title = this.groups[key];
+			if (title) {
+				body = E('div', { 'class': 'cbi-section-node' });
+				const section = group(title, [ body ]);
+				if (field.classList.contains('hidden'))
+					section.classList.add('hidden');
+				sections.appendChild(section);
+			}
+			// SectionValue and the live status provide their own sections.
+			if (key.startsWith('_') && key != '_service')
+				body = null;
+			(body || sections).appendChild(field);
+		}
+		return sections;
+	}
+});
+
+// Keep dependency events and the widget on the original form field.
+const GroupedList = form.ListValue.extend({
+	setActive(sid, active) {
+		const changed = this.super('setActive', [ sid, active ]);
+		const field = this.map.findElement('data-field', this.cbid(sid));
+		field?.closest('.cbi-section')?.classList.toggle('hidden', !active);
+		return changed;
+	}
+});
+
+function policyGroup(title, rows) {
+	return group(title, [
+		E('dl', { style: 'display:grid;grid-template-columns:auto minmax(0,1fr);gap:.6rem 1rem;margin:0' },
+			rows.flatMap(([label, value]) => [
+				E('dt', { style: 'font-weight:normal' }, label),
+				E('dd', { style: 'margin:0;overflow-wrap:anywhere' }, value)
+			]))
+	]);
+}
+
 function renderStatus(g, initial, be) {
-	const table = new ui.Table([ _('Physical port'), _('Link'), ...(be
-		? [ _('Hardware status'), _('Rate'), _('Burst / hardware queue (bytes)') ]
-		: [ _('Role'), _('Hardware filters') ]) ], { id: 'qca-ppe-qos-hardware-status' });
+	const table = new ui.Table([ _('Physical port'), _('Hardware status'), _('Configured limit'), _('Applied limit'),
+		...(be ? [ _('Burst / hardware queue (bytes)') ] : [])
+	], { id: 'qca-ppe-qos-hardware-status' });
 	const warnings = E('div');
-	const summary = E('div');
-	const live = E('div', { 'class': 'cbi-section cbi-tblsection' }, [ warnings, summary, table.render() ]);
+	const state = E('strong', { 'role': 'status', 'aria-live': 'polite' });
+	const serviceState = (text, color) => {
+		state.style.color = color;
+		state.textContent = text;
+	};
+	const groups = E('div', { id: 'qca-ppe-qos-policy-status',
+		style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,19rem),1fr));column-gap:1rem' });
+	const limits = E('span', { style: 'font-weight:normal;margin-inline-start:1rem' });
+	const live = E('div', {}, [
+		warnings, groups, group([ _('Port rate limits'), limits ], [ table.render() ], true)
+	]);
+	const rate = (value) => value ? '%s kbit/s'.format(value) : '—';
 	const update = (data) => {
 		if (data.platform != initial.platform || !Array.isArray(data.ports)) {
 			warnings.replaceChildren(E('p', { 'class': 'alert-message warning' }, _('Unable to read hardware status.')));
-			summary.replaceChildren();
+			serviceState(_('Unavailable'), 'var(--warn, #b45309)');
+			for (const node of [ groups, limits ])
+				node.replaceChildren();
 			table.update([]);
 			return;
 		}
 		const messages = Object.entries(data.errors || {}).map(([key, error]) =>
 			E('p', { 'class': 'alert-message warning' }, [ E('strong', key), ' ', errors[error] || error ]));
-		const items = [ data.running ? _('Enabled') : _('Disabled'),
-			be ? _('Flow rules installed: %s').format(data.installed ?? '—')
-				: _('Hardware filters: %s').format(data.installed ?? '—') ];
-		if (be)
-			items.push(_('Verified limits: %d').format(data.ports.filter((p) => p.verified).length));
-		else {
-			items.push(_('DSCP mappings: %s').format(data.mappings ?? '—'));
-			items.push(data.small_pkt_len
-				? _('Small packets: up to %d bytes, priority %d').format(data.small_pkt_len, data.small_pkt_prio)
-				: _('Small packet priority disabled'));
-			if (data.wifi_expected)
-				items.push(_('Wi-Fi egress filters: %d/%d').format(data.wifi_installed, data.wifi_expected));
-			if (data.nss_expected || data.nss_installed)
-				items.push(_('NSS Wi-Fi classification rules: %s/%d').format(data.nss_installed ?? '—', data.nss_expected));
-		}
-		if (data.active != data.running || data.installed !== data.expected || data.mismatch)
+		const mismatch = data.active != data.running || data.installed !== data.expected || data.mismatch;
+		if (mismatch && !messages.length)
 			messages.push(E('p', { 'class': 'alert-message warning' }, _('The running policy differs from the requested settings.')));
 		warnings.replaceChildren(...messages);
-		summary.replaceChildren(E('p', {}, [ E('strong', initial.platform.toUpperCase()), ' · ', items.join(' · ') ]));
-		table.update(data.ports.map((p) => [ p.device, p.carrier ? _('Link up') : _('Link down'), ...(be
-			? [ shaperState(p), p.active ? '%s kbit/s'.format(p.rate) : '—',
-				p.active ? '%s / %s'.format(p.burst, p.buffers * 256) : '—' ]
-			: [ p.uplink ? _('Uplink') : _('Switch port'), p.available ? String(p.installed) : '—' ]) ]));
+		if (messages.length)
+			serviceState(_('Check warnings'), 'var(--warn, #b45309)');
+		else if (data.running)
+			serviceState(_('Running'), 'var(--ok, #15803d)');
+		else
+			serviceState(_('Stopped'), 'var(--err, #c62828)');
+
+		const status = (value) => data.running ? value : '—';
+		const rules = [
+			[ _('Rule switch'), data.rules_enabled ? _('Enabled') : _('Disabled') ],
+			[ _('Selected rules'), _('%d of %d').format(data.rules_selected, data.rules_total) ],
+			[ be ? _('Flow entries') : _('Hardware filters'),
+				status(data.expected || data.installed ? _('%s/%d entries installed').format(data.installed ?? '—', data.expected) : _('No active rules')) ]
+		];
+		if (!be)
+			rules.push([ _('Marking direction'), data.mark_upload ? _('Download and upload') : _('Download only') ]);
+		const panels = [ policyGroup(be ? _('Flow priority') : _('Marking rules'), rules) ];
+		if (!be) {
+			panels.push(policyGroup(_('Switch classification'), [
+				[ _('DSCP map'), data.running ? _('%s/%d mappings verified').format(data.mappings ?? '—', data.map_expected)
+					: _('%d mappings').format(data.map_configured) ],
+				[ _('Small packets'), data.small_length ? _('%d bytes · priority %d').format(data.small_length, data.small_priority) : _('Disabled') ],
+				...data.ports.map((p) => [ p.device, status(p.available ? _('%d filters').format(p.installed) : '—') ])
+			]));
+		}
+		const wifi = [
+			[ _('Flow priority'), !data.wifi_configured ? _('Disabled') : data.wifi_requested < 0
+				? _('Follow rule priority') : priorityLabel(data.wifi_requested, be) ],
+			[ _('Classification'), status(!data.wifi_enabled ? _('Disabled') : data.wifi_shared ? _('Shares flow rules')
+				: data.wifi_rule_target || data.wifi_rule_count
+					? _('%s/%d entries on %d interfaces').format(data.wifi_rule_count ?? '—', data.wifi_rule_target, data.wifi_devices)
+					: data.expected ? _('No eligible Wi-Fi interface') : _('No active rules')) ]
+		];
+		if (!be) {
+			wifi.push([ _('Small packets'), data.hint_requested == 'off' || !data.wifi_configured ? _('Disabled')
+				: data.hint_requested == null ? _('Follow small packet priority') : String(data.hint_requested) ]);
+			wifi.push([ _('Egress filters'), status(data.wifi_expected
+				? _('%d/%d installed · priority %d').format(data.wifi_installed, data.wifi_expected, data.wifi_hint)
+				: data.wifi_hint == null ? _('Disabled') : _('No eligible Wi-Fi interface')) ]);
+		}
+		groups.replaceChildren(...panels, policyGroup(_('Wi-Fi priority'), wifi));
+		limits.textContent = data.running && data.limit_count ? _('%d/%d hardware limits verified').format(data.limit_verified, data.limit_count)
+			: _('%d limits enabled').format(data.limit_count);
+		table.update(data.ports.filter((p) => !p.conduit).map((p) => [ p.device, shaperState(p), rate(p.requested),
+			p.managed && p.active ? rate(p.rate) : '—',
+			...(be ? [ p.managed && p.active ? '%s / %s'.format(p.burst, p.buffers * 256) : '—' ] : [])
+		]));
 	};
 
 	g.tab('status', _('Status'));
 	flag(g, 'status', 'active', _('Enable hardware QoS'), '0',
 		_('Turning this off stops all functions managed here and keeps their settings.'));
+	const service = g.taboption('status', form.DummyValue, '_service');
+	service.renderWidget = () => E('div', {
+		style: 'display:flex;align-items:center;gap:1rem;white-space:nowrap'
+	}, [ E('span', { style: 'width:var(--label-w,auto);max-width:50%' }, _('Service status')), state ]);
 	const o = g.taboption('status', form.DummyValue, '_status');
 	o.renderWidget = () => live;
 	update(initial);
@@ -140,12 +240,12 @@ function renderStatus(g, initial, be) {
 function renderLimits(g, ports) {
 	g.tab('limits', _('Port rate limits'));
 	const s = subsection(g, 'limits', 'shaper', form.TableSection,
-		_('Limit traffic leaving each physical port. A WAN limit controls upload. A LAN limit also affects local traffic. SQM and other queues take precedence.'));
+		_('Limit traffic leaving each physical port. A WAN limit controls upload. A LAN limit also affects local traffic. SQM and other queues take precedence.'), _('Egress limits'));
 	let o = s.option(form.Flag, 'enabled', _('Enable'));
 	o.default = '0';
 	o.rmempty = false;
 	o = s.option(form.ListValue, 'device', _('Physical port'));
-	ports.filter((p) => p.available).forEach((p) => o.value(p.device));
+	ports.filter((p) => p.limit_available).forEach((p) => o.value(p.device));
 	o.rmempty = false;
 	o.validate = function(sid, value) {
 		const duplicate = s.formvalue(sid, 'enabled') == '1' && s.cfgsections().some((id) =>
@@ -210,7 +310,7 @@ function renderRules(g, status, be) {
 	}
 	const s = subsection(g, 'rules', be ? 'flow_rule' : 'rule', form.GridSection, be
 		? _('First match wins. Priority 0 keeps packet classification. Values 2, 4 and 6 use 3, 5 and 7 in the same band to avoid IPv4 TOS conflicts. DSCP stays unchanged.')
-		: _('Specify the connection from the client side. The switch reverses source and destination for replies.'));
+		: _('Specify the connection from the client side. The switch reverses source and destination for replies.'), _('Classification rules'));
 	s.sortable = true;
 	s.cloneable = true;
 	s.sectiontitle = (sid) => uci.get(CONFIG, sid, 'name') || _('Unnamed rule');
@@ -292,7 +392,7 @@ function renderRules(g, status, be) {
 function renderMap(g, classes) {
 	g.tab('dscp', _('DSCP map'));
 	const s = subsection(g, 'dscp', 'dscp', form.TableSection,
-		_('Map DSCP values to switch priorities 0 to 7. A manual priority in a marking rule takes precedence.'));
+		_('Map DSCP values to switch priorities 0 to 7. A manual priority in a marking rule takes precedence.'), _('DSCP to priority'));
 	let o = s.option(form.Value, 'dscp', _('DSCP'));
 	for (const [ name, dscp ] of Object.entries(classes))
 		o.value(String(dscp), '%d (%s)'.format(dscp, name.toUpperCase()));
@@ -304,6 +404,34 @@ function renderMap(g, classes) {
 		return dup ? _('This DSCP is already mapped') : true;
 	};
 	priorities(s.option(form.ListValue, 'prio', _('Priority')));
+}
+
+function renderWifi(g, be) {
+	g.tab('wifi', _('Wi-Fi'));
+	flag(g, 'wifi', 'wifi_enabled', _('Enable Wi-Fi priority'), '1', be
+		? _('Apply flow rules to new connections from Wi-Fi clients. Port limits still apply when this is off.')
+		: _('Apply marking rules to new NSS Wi-Fi connections through the uplink and enable Wi-Fi small packet settings. Switch rules and port limits work independently.'));
+	let o = g.taboption('wifi', GroupedList, 'wifi_priority', _('Wi-Fi flow priority'),
+		_('Override the priority for matching connections in both directions. Unmatched traffic keeps its classification. This does not set a Wi-Fi speed limit or change the radio scheduler.'));
+	o.depends('wifi_enabled', '1');
+	o.retain = true;
+	o.value('', _('Follow rule priority'));
+	for (let i = 0; i <= 11; i++)
+		o.value(String(i), priorityLabel(i, be));
+	o.default = '';
+	o.rmempty = true;
+	if (!be) {
+		o = g.taboption('wifi', GroupedList, 'wifi_small_prio', _('Wi-Fi small packet priority'),
+			_('Applies only to software egress below 256 bytes, excluding TCP PSH. Set a nonzero length on the Small packets tab to enable it.'));
+		o.depends('wifi_enabled', '1');
+		o.retain = true;
+		o.value('', _('Follow small packet priority'));
+		o.value('off', _('Disabled'));
+		for (let i = 0; i <= 7; i++)
+			o.value(String(i), String(i));
+		o.default = '';
+		o.rmempty = true;
+	}
 }
 
 function renderSmallPackets(g) {
@@ -330,15 +458,25 @@ return view.extend({
 
 		const be = status.platform == 'be';
 		const m = new form.Map(CONFIG, _('PPE Hardware QoS'));
-		const g = m.section(form.NamedSection, 'global', 'global');
+		const g = m.section(PolicySection, 'global', 'global');
+		g.groups = {
+			active: _('General Settings'),
+			flow_enabled: _('General Settings'),
+			enabled: _('General Settings'),
+			wan_port: _('Switch ports and direction'),
+			wifi_enabled: _('General Settings'),
+			wifi_priority: _('Connection classification'),
+			wifi_small_prio: _('Software egress'),
+			small_pkt_len: _('Small packets')
+		};
 		renderStatus(g, status, be);
 		renderRules(g, status, be);
-		if (be)
-			renderLimits(g, status.ports);
-		else {
+		if (!be) {
 			renderMap(g, status.classes || {});
 			renderSmallPackets(g);
 		}
+		renderLimits(g, status.ports);
+		renderWifi(g, be);
 		return m.render();
 	}
 });
