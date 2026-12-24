@@ -1,0 +1,263 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 24 Dec 2026 12:36:44 +0800
+Subject: [PATCH] net: dsa: transport Qualcomm service VLANs
+
+Support port and bridge selection over 802.1Q and 802.1ad service tags.
+Register both protocols with the DSA tagger core.
+
+Split from:
+  0957-net-dsa-qca8k-support-8021q-and-8021ad-transport.patch - [PATCH] net: dsa: qca8k: support 802.1Q and 802.1ad transport
+
+Previous sources (0957-net-dsa-qca8k-support-8021q-and-8021ad-transport.patch):
+  Split from:
+    0955-net-dsa-qca-ethertype-tagging.patch - support QCA ethertype tags and switch integration
+    0963-net-dsa-qca-vlan-upper-transport.patch - net: dsa: retain VLAN upper filtering and QCA 8021Q transport
+  Merged from:
+    968-12-net-dsa-add-the-qca-8021q-tagging-protocol.patch - [PATCH] net: dsa: add the qca-8021q tagging protocol
+    968-13-net-dsa-qca8k-support-the-qca-8021q-tagging-protocol.patch - [PATCH] net: dsa: qca8k: support the qca-8021q tagging protocol
+    968-14-net-dsa-qca8k-offload-VLAN-unaware-bridges-under-qca.patch - [PATCH] net: dsa: qca8k: offload VLAN-unaware bridges under qca-8021q
+    968-15-net-dsa-qca8k-offload-VLAN-aware-bridges-under-qca-8.patch - [PATCH] net: dsa: qca8k: offload VLAN-aware bridges under qca-8021q
+    968-16-net-dsa-qca8k-honour-BR_FLOOD-under-qca-8021q.patch - [PATCH] net: dsa: qca8k: honour BR_FLOOD under qca-8021q
+    968-17-net-dsa-qca8k-allow-802.1Q-uppers-on-ports-of-a-VLAN.patch - [PATCH] net: dsa: qca8k: allow 802.1Q uppers on ports of a VLAN-aware bridge
+    968-18-net-dsa-add-the-qca-8021ad-tagging-protocol.patch - [PATCH] net: dsa: add the qca-8021ad tagging protocol
+    0956-net-dsa-qca8k-support-the-qca-etype-tagging-protocol.patch - [PATCH] net: dsa: qca8k: support the qca-etype tagging protocol
+    0957-net-dsa-qca-8021q-transport.patch - [PATCH] net: dsa: implement QCA 8021Q transport and switch VLAN domains
+    0963-01-net-dsa-retain-vlan-upper-filtering.patch - [PATCH] net: dsa: retain VLAN upper filtering across bridge transitions
+    0963-02-net-dsa-qca-8021q-vlan-uppers.patch - [PATCH] net: dsa: carry QCA 8021Q VLAN uppers
+    0955-02-net-dsa-tag_qca-add-a-variant-behind-an-ethertype.patch (via 0955-net-dsa-qca-ethertype-tagging.patch)
+    0957-net-dsa-tag_qca-add-a-tag_8021q-variant.patch (via 0957-net-dsa-qca-8021q-transport.patch)
+    0958-net-dsa-qca8k-support-the-qca-8021q-tagging-protocol.patch (via 0957-net-dsa-qca-8021q-transport.patch)
+    0959-net-dsa-install-the-VLANs-of-another-tree-s-port-as-foreign-VLANs.patch (via 0957-net-dsa-qca-8021q-transport.patch)
+    0960-net-dsa-qca8k-put-bridge-FDB-entries-in-the-qca-8021q-VLAN.patch (via 0957-net-dsa-qca-8021q-transport.patch)
+    0961-net-dsa-qca8k-let-the-VLAN-table-decide-egress-tagging-under-qca-8021q.patch (via 0957-net-dsa-qca-8021q-transport.patch)
+    0963-net-dsa-retain-VLAN-upper-filtering-for-VLAN-taggers.patch (via 0963-01-net-dsa-retain-vlan-upper-filtering.patch)
+    0964-net-dsa-qca8k-carry-802.1Q-uppers-of-qca-8021q-ports.patch (via 0963-01-net-dsa-retain-vlan-upper-filtering.patch)
+
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+Signed-off-by: Stanislaw Pal <kuncy7@gmail.com>
+Signed-off-by: Adriel Santos <adriel@adriel.eu>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/net/dsa/Kconfig
++++ b/net/dsa/Kconfig
+@@ -151,6 +151,14 @@
+ 	  Say Y or M if you want to enable support for tagging frames for
+ 	  the Qualcomm Atheros QCA8K switches.
+ 
++config NET_DSA_TAG_QCA_8021Q
++	tristate "Tag driver for Qualcomm Atheros QCA8K switches, using VLAN"
++	help
++	  Say Y or M if you want to enable support for tagging frames for
++	  the Qualcomm Atheros QCA8K switches with an 802.1Q tag (qca-8021q)
++	  or an 802.1ad tag (qca-8021ad) in place of the Atheros header, for
++	  conduits that cannot parse frames carrying that header.
++
+ config NET_DSA_TAG_RTL4_A
+ 	tristate "Tag driver for Realtek 4 byte protocol A tags"
+ 	help
+--- a/net/dsa/Makefile
++++ b/net/dsa/Makefile
+@@ -34,6 +34,7 @@
+ obj-$(CONFIG_NET_DSA_TAG_OCELOT) += tag_ocelot.o
+ obj-$(CONFIG_NET_DSA_TAG_OCELOT_8021Q) += tag_ocelot_8021q.o
+ obj-$(CONFIG_NET_DSA_TAG_QCA) += tag_qca.o
++obj-$(CONFIG_NET_DSA_TAG_QCA_8021Q) += tag_qca_8021q.o
+ obj-$(CONFIG_NET_DSA_TAG_RTL4_A) += tag_rtl4_a.o
+ obj-$(CONFIG_NET_DSA_TAG_RTL8_4) += tag_rtl8_4.o
+ obj-$(CONFIG_NET_DSA_TAG_RZN1_A5PSW) += tag_rzn1_a5psw.o
+--- /dev/null
++++ b/net/dsa/tag_qca_8021q.c
+@@ -0,0 +1,193 @@
++// SPDX-License-Identifier: GPL-2.0
++/* DSA tagging protocol for the Qualcomm Atheros QCA8K switches that carries
++ * the switch port in an 802.1Q tag of the tag_8021q range, for conduits
++ * whose parser or checksum engine does not get past the Atheros header.
++ */
++#include <linux/dsa/8021q.h>
++#include <linux/dsa/tag_qca.h>
++#include <linux/if_bridge.h>
++#include <linux/if_vlan.h>
++
++#include "tag.h"
++#include "tag_8021q.h"
++
++#define QCA_8021Q_NAME "qca-8021q"
++#define QCA_8021AD_NAME "qca-8021ad"
++
++static struct sk_buff *__qca_8021q_xmit(struct sk_buff *skb,
++					struct net_device *netdev, u16 tpid)
++{
++	struct dsa_port *dp = dsa_user_to_port(netdev);
++	u16 queue_mapping = skb_get_queue_mapping(skb);
++	u8 pcp = netdev_txq_to_tc(netdev, queue_mapping);
++	u16 vid = dsa_tag_8021q_standalone_vid(dp);
++
++	/* The switch floods a frame that the bridge forwards to the bridge's
++	 * VLAN. A frame that the port sends itself, and one that the bridge
++	 * marked before the port left it, goes to the port alone.
++	 */
++	if (skb->offload_fwd_mark) {
++		const struct dsa_bridge *bridge = READ_ONCE(dp->bridge);
++
++		/* A VLAN-aware bridge's frame keeps the bridge's VLAN tag,
++		 * which the switch forwards by. The switch reads it with its
++		 * own TPID. The bridge leaves the tag in the hwaccel area of
++		 * a port that offloads VLAN insertion, which the conduit
++		 * inserts, or pushes in band when it cannot, with the
++		 * skb's vlan_proto.
++		 */
++		if (bridge && br_vlan_enabled(bridge->dev)) {
++			if (tpid == ETH_P_8021Q)
++				return skb;
++
++			if (skb_vlan_tag_present(skb))
++				skb->vlan_proto = htons(tpid);
++			else if (eth_hdr(skb)->h_proto == htons(ETH_P_8021Q))
++				vlan_eth_hdr(skb)->h_vlan_proto = htons(tpid);
++			return skb;
++		}
++
++		if (bridge)
++			vid = dsa_tag_8021q_bridge_vid(bridge->num);
++	}
++
++	/* A tag of the user's goes inside the one the switch removes. The
++	 * caller frees the skb when this fails.
++	 */
++	if (skb_vlan_tag_present(skb)) {
++		if (__vlan_insert_tag(skb, skb->vlan_proto,
++				      skb_vlan_tag_get(skb)))
++			return NULL;
++		skb->protocol = skb->vlan_proto;
++		__vlan_hwaccel_clear_tag(skb);
++	}
++
++	/* DSA owns the skb on failure, including the outer insertion. */
++	if (__vlan_insert_tag(skb, htons(tpid), (pcp << VLAN_PRIO_SHIFT) | vid))
++		return NULL;
++
++	return skb;
++}
++
++static struct sk_buff *qca_8021q_xmit(struct sk_buff *skb,
++				      struct net_device *netdev)
++{
++	return __qca_8021q_xmit(skb, netdev, QCA_8021Q_TPID);
++}
++
++static struct sk_buff *qca_8021ad_xmit(struct sk_buff *skb,
++				       struct net_device *netdev)
++{
++	return __qca_8021q_xmit(skb, netdev, QCA_8021AD_TPID);
++}
++
++/* A VID that no bridge port has is the VID of an 802.1Q upper of a port of
++ * the VLAN-aware bridge, which qca8k gives to that port alone
++ */
++static struct net_device *qca_8021q_find_upper_port(struct net_device *conduit,
++						    u16 vid)
++{
++	struct dsa_port *cpu_dp = conduit->dsa_ptr;
++	struct dsa_port *dp;
++
++	list_for_each_entry(dp, &cpu_dp->dst->ports, list) {
++		if (!dsa_port_is_user(dp) || dp->cpu_dp != cpu_dp ||
++		    !dsa_port_is_vlan_filtering(dp))
++			continue;
++
++		if (__vlan_find_dev_deep_rcu(dp->user, htons(ETH_P_8021Q), vid))
++			return dp->user;
++	}
++
++	return NULL;
++}
++
++static struct sk_buff *__qca_8021q_rcv(struct sk_buff *skb,
++				       struct net_device *netdev, u16 tpid)
++{
++	int src_port = -1, switch_id = -1, vbid = -1, vid = -1;
++
++	/* The switch tags every frame it sends to the CPU port. Anything
++	 * else (MAC control frames passed up by a promiscuous conduit)
++	 * carries no port.
++	 */
++	if (skb_vlan_tag_present(skb)) {
++		if (unlikely(skb->vlan_proto != htons(tpid)))
++			goto drop;
++	} else if (unlikely(!pskb_may_pull(skb, VLAN_HLEN) ||
++			    eth_hdr(skb)->h_proto != htons(tpid))) {
++		goto drop;
++	}
++
++	dsa_8021q_rcv(skb, &src_port, &switch_id, &vbid, &vid);
++
++	/* A VID outside the tag_8021q range is a VLAN of a VLAN-aware
++	 * bridge, which the switch sends in its own tag as it is.
++	 * dsa_8021q_rcv() left it as hwaccel tag, for the bridge, which
++	 * speaks 802.1Q; dsa_tag_8021q_find_user() hands the frame to a
++	 * port of that bridge.
++	 */
++	if (vid >= 0)
++		skb->vlan_proto = htons(ETH_P_8021Q);
++
++	skb->dev = dsa_tag_8021q_find_user(netdev, src_port, switch_id,
++					   vid, vbid);
++	if (!skb->dev && vid >= 0)
++		skb->dev = qca_8021q_find_upper_port(netdev, vid);
++	if (unlikely(!skb->dev))
++		goto drop;
++
++	dsa_default_offload_fwd_mark(skb);
++
++	return skb;
++
++drop:
++	return NULL;
++}
++
++static struct sk_buff *qca_8021q_rcv(struct sk_buff *skb,
++				     struct net_device *netdev)
++{
++	return __qca_8021q_rcv(skb, netdev, QCA_8021Q_TPID);
++}
++
++static struct sk_buff *qca_8021ad_rcv(struct sk_buff *skb,
++				      struct net_device *netdev)
++{
++	return __qca_8021q_rcv(skb, netdev, QCA_8021AD_TPID);
++}
++
++static const struct dsa_device_ops qca_8021q_netdev_ops = {
++	.name			= QCA_8021Q_NAME,
++	.proto			= DSA_TAG_PROTO_QCA_8021Q,
++	.xmit			= qca_8021q_xmit,
++	.rcv			= qca_8021q_rcv,
++	.needed_headroom	= VLAN_HLEN,
++	.promisc_on_conduit	= true,
++};
++
++DSA_TAG_DRIVER(qca_8021q_netdev_ops);
++MODULE_ALIAS_DSA_TAG_DRIVER(DSA_TAG_PROTO_QCA_8021Q, QCA_8021Q_NAME);
++
++/* The same with an 802.1ad S-tag as the switch's tag */
++static const struct dsa_device_ops qca_8021ad_netdev_ops = {
++	.name			= QCA_8021AD_NAME,
++	.proto			= DSA_TAG_PROTO_QCA_8021AD,
++	.xmit			= qca_8021ad_xmit,
++	.rcv			= qca_8021ad_rcv,
++	.needed_headroom	= VLAN_HLEN,
++	.promisc_on_conduit	= true,
++};
++
++DSA_TAG_DRIVER(qca_8021ad_netdev_ops);
++MODULE_ALIAS_DSA_TAG_DRIVER(DSA_TAG_PROTO_QCA_8021AD, QCA_8021AD_NAME);
++
++static struct dsa_tag_driver *dsa_tag_drivers[] = {
++	&DSA_TAG_DRIVER_NAME(qca_8021q_netdev_ops),
++	&DSA_TAG_DRIVER_NAME(qca_8021ad_netdev_ops),
++};
++
++module_dsa_tag_drivers(dsa_tag_drivers);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("DSA tag driver for Qualcomm Atheros QCA8K switches, using VLAN");

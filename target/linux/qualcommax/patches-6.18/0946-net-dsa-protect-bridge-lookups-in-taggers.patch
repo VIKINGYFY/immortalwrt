@@ -1,171 +1,30 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Mon, 21 Dec 2026 00:40:08 +0800
-Subject: [PATCH] net: dsa: protect bridge readers and tag transitions
+Date: Thu, 24 Dec 2026 12:36:44 +0800
+Subject: [PATCH] net: dsa: protect bridge lookups in taggers
 
-Keep the tree-local bridge alive for taggers, retain standalone VLANs
-and move host filters when changing tag protocols. Keep the local
-reference counting for bridge numbers shared across trees.
+Use consistent bridge snapshots for tagged transmission and preserve
+standalone port VLANs while releasing tagger state.
 
-Merged from:
-  968-01-net-dsa-free-struct-dsa_bridge-after-an-RCU-grace-pe.patch - [PATCH] net: dsa: free struct dsa_bridge after an RCU grace period
-  968-02-net-dsa-tag_sja1105-tag_vsc73xx_8021q-read-the-bridg.patch - [PATCH] net: dsa: tag_sja1105, tag_vsc73xx_8021q: read the bridge once in xmit
-  968-03-net-dsa-tag_dsa-send-a-marked-frame-of-an-unbridged-.patch - [PATCH] net: dsa: tag_dsa: send a marked frame of an unbridged port from the CPU
-  968-07-net-dsa-tag_8021q-clear-the-context-when-dsa_tag_802.patch - [PATCH] net: dsa: tag_8021q: clear the context when dsa_tag_8021q_register() fails
-  968-08-net-dsa-disconnect-the-old-tagger-before-connecting-.patch - [PATCH] net: dsa: disconnect the old tagger before connecting the new one
-  968-09-net-dsa-move-host-addresses-across-a-tagging-protoco.patch - [PATCH] net: dsa: move host addresses across a tagging protocol change
-  968-10-net-dsa-tag_8021q-keep-the-standalone-VLAN-of-a-brid.patch - [PATCH] net: dsa: tag_8021q: keep the standalone VLAN of a bridged port
-  968-11-net-dsa-look-a-bridge-VID-up-among-the-ports-of-VLAN.patch - [PATCH] net: dsa: look a bridge VID up among the ports of VLAN-aware bridges
+Split from:
+  0946-net-dsa-protect-bridge-readers-and-tag-transitions.patch - [PATCH] net: dsa: protect bridge readers and tag transitions
+
+Previous sources (0946-net-dsa-protect-bridge-readers-and-tag-transitions.patch):
+  Merged from:
+    968-01-net-dsa-free-struct-dsa_bridge-after-an-RCU-grace-pe.patch - [PATCH] net: dsa: free struct dsa_bridge after an RCU grace period
+    968-02-net-dsa-tag_sja1105-tag_vsc73xx_8021q-read-the-bridg.patch - [PATCH] net: dsa: tag_sja1105, tag_vsc73xx_8021q: read the bridge once in xmit
+    968-03-net-dsa-tag_dsa-send-a-marked-frame-of-an-unbridged-.patch - [PATCH] net: dsa: tag_dsa: send a marked frame of an unbridged port from the CPU
+    968-07-net-dsa-tag_8021q-clear-the-context-when-dsa_tag_802.patch - [PATCH] net: dsa: tag_8021q: clear the context when dsa_tag_8021q_register() fails
+    968-08-net-dsa-disconnect-the-old-tagger-before-connecting-.patch - [PATCH] net: dsa: disconnect the old tagger before connecting the new one
+    968-09-net-dsa-move-host-addresses-across-a-tagging-protoco.patch - [PATCH] net: dsa: move host addresses across a tagging protocol change
+    968-10-net-dsa-tag_8021q-keep-the-standalone-VLAN-of-a-brid.patch - [PATCH] net: dsa: tag_8021q: keep the standalone VLAN of a bridged port
+    968-11-net-dsa-look-a-bridge-VID-up-among-the-ports-of-VLAN.patch - [PATCH] net: dsa: look a bridge VID up among the ports of VLAN-aware bridges
 
 Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
---- a/include/net/dsa.h
-+++ b/include/net/dsa.h
-@@ -242,6 +242,7 @@ struct dsa_bridge {
- 	unsigned int num;
- 	bool tx_fwd_offload;
- 	refcount_t refcount;
-+	struct rcu_head rcu;
- };
- 
- struct dsa_port {
-@@ -308,6 +309,11 @@ struct dsa_port {
- 	struct device_node	*dn;
- 	unsigned int		ageing_time;
- 
-+	/* Written under rtnl_lock. The datapath reads it once, with
-+	 * READ_ONCE(), in an RCU read-side critical section: the port can
-+	 * leave its bridge while a frame is on its way through the tagger,
-+	 * and the structure is freed only after a grace period.
-+	 */
- 	struct dsa_bridge	*bridge;
- 	struct devlink_port	devlink_port;
- 	struct phylink		*pl;
-@@ -784,12 +790,16 @@ struct net_device *dsa_port_to_bridge_po
- static inline struct net_device *
- dsa_port_bridge_dev_get(const struct dsa_port *dp)
- {
--	return dp->bridge ? dp->bridge->dev : NULL;
-+	const struct dsa_bridge *bridge = READ_ONCE(dp->bridge);
-+
-+	return bridge ? bridge->dev : NULL;
- }
- 
- static inline unsigned int dsa_port_bridge_num_get(struct dsa_port *dp)
- {
--	return dp->bridge ? dp->bridge->num : 0;
-+	const struct dsa_bridge *bridge = READ_ONCE(dp->bridge);
-+
-+	return bridge ? bridge->num : 0;
- }
- 
- static inline bool dsa_port_bridge_same(const struct dsa_port *a,
---- a/net/dsa/dsa.c
-+++ b/net/dsa/dsa.c
-@@ -960,6 +960,14 @@ static int dsa_tree_bind_tag_proto(struc
- 	struct dsa_notifier_tag_proto_info info;
- 	int err;
- 
-+	/* Disconnect the old tagger first: the old and the new one may both
-+	 * keep their data in ds->tagger_data, and the old one frees what it
-+	 * finds there. The user ports and their conduits are down, so no
-+	 * frame passes through either tagger in between.
-+	 */
-+	info.tag_ops = old_tag_ops;
-+	dsa_tree_notify(dst, DSA_NOTIFIER_TAG_PROTO_DISCONNECT, &info);
-+
- 	dst->tag_ops = tag_ops;
- 
- 	/* Notify the switches from this tree about the connection
-@@ -970,10 +978,6 @@ static int dsa_tree_bind_tag_proto(struc
- 	if (err && err != -EOPNOTSUPP)
- 		goto out_disconnect;
- 
--	/* Notify the old tagger about the disconnection from this tree */
--	info.tag_ops = old_tag_ops;
--	dsa_tree_notify(dst, DSA_NOTIFIER_TAG_PROTO_DISCONNECT, &info);
--
- 	return 0;
- 
- out_disconnect:
-@@ -981,6 +985,10 @@ out_disconnect:
- 	dsa_tree_notify(dst, DSA_NOTIFIER_TAG_PROTO_DISCONNECT, &info);
- 	dst->tag_ops = old_tag_ops;
- 
-+	/* Back to the old tagger */
-+	info.tag_ops = old_tag_ops;
-+	dsa_tree_notify(dst, DSA_NOTIFIER_TAG_PROTO_CONNECT, &info);
-+
- 	return err;
- }
- 
---- a/net/dsa/port.c
-+++ b/net/dsa/port.c
-@@ -444,7 +444,8 @@ static int dsa_port_bridge_create(struct
- 		}
- 
- 		refcount_inc(&bridge->refcount);
--		dp->bridge = bridge;
-+		/* Pairs with the datapath READ_ONCE(dp->bridge). */
-+		smp_store_release(&dp->bridge, bridge);
- 		return 0;
- 	}
- 
-@@ -464,7 +465,8 @@ static int dsa_port_bridge_create(struct
- 		return -EOPNOTSUPP;
- 	}
- 
--	dp->bridge = bridge;
-+	/* Pairs with the datapath READ_ONCE(dp->bridge). */
-+	smp_store_release(&dp->bridge, bridge);
- 
- 	return 0;
- }
-@@ -488,7 +490,7 @@ static void dsa_port_bridge_destroy(stru
- 	if (bridge->num)
- 		dsa_bridge_num_put(br, bridge->num);
- 
--	kfree(bridge);
-+	kfree_rcu(bridge, rcu);
- }
- 
- static bool dsa_port_supports_mst(struct dsa_port *dp)
---- a/net/dsa/switch.c
-+++ b/net/dsa/switch.c
-@@ -882,9 +882,16 @@ static int dsa_switch_change_tag_proto(s
- 
- 	ASSERT_RTNL();
- 
-+	/* What the switch needs for host addresses, such as fdb_isolation,
-+	 * can depend on the tagging protocol: take the user ports' synced
-+	 * addresses off before the change and put them back after it.
-+	 */
-+	dsa_switch_for_each_user_port(dp, ds)
-+		dsa_user_unsync_ha(dp->user);
-+
- 	err = ds->ops->change_tag_protocol(ds, tag_ops->proto);
- 	if (err)
--		return err;
-+		goto out_sync_ha;
- 
- 	dsa_switch_for_each_cpu_port(cpu_dp, ds)
- 		dsa_port_set_tag_protocol(cpu_dp, tag_ops);
-@@ -902,7 +909,11 @@ static int dsa_switch_change_tag_proto(s
- 		dsa_user_change_mtu(user, user->mtu);
- 	}
- 
--	return 0;
-+out_sync_ha:
-+	dsa_switch_for_each_user_port(dp, ds)
-+		dsa_user_sync_ha(dp->user);
-+
-+	return err;
- }
- 
- /* We use the same cross-chip notifiers to inform both the tagger side, as well
 --- a/net/dsa/tag.h
 +++ b/net/dsa/tag.h
-@@ -201,7 +201,11 @@ dsa_find_designated_bridge_port_by_vid(s
+@@ -201,7 +201,11 @@
  		if (dp->type != DSA_PORT_TYPE_USER)
  			continue;
  
@@ -178,7 +37,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			continue;
  
  		if (dp->stp_state != BR_STATE_LEARNING &&
-@@ -238,7 +242,7 @@ static inline void dsa_default_offload_f
+@@ -238,7 +242,7 @@
  {
  	struct dsa_port *dp = dsa_user_to_port(skb->dev);
  
@@ -189,7 +48,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  /* Helper for removing DSA header tags from packets in the RX path.
 --- a/net/dsa/tag_8021q.c
 +++ b/net/dsa/tag_8021q.c
-@@ -282,29 +282,26 @@ int dsa_switch_tag_8021q_vlan_del(struct
+@@ -282,29 +282,26 @@
   * have tag_8021q VLANs appended, just bridge VLANs.
   *
   * For tag_8021q implementations of the second type, this method is used to
@@ -227,7 +86,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	*tx_fwd_offload = true;
  
  	return 0;
-@@ -318,16 +315,19 @@ void dsa_tag_8021q_bridge_leave(struct d
+@@ -318,16 +315,19 @@
  	u16 standalone_vid, bridge_vid;
  	int err;
  
@@ -252,7 +111,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			standalone_vid, port, ERR_PTR(err));
  	}
  
-@@ -398,11 +398,17 @@ static int dsa_tag_8021q_setup(struct ds
+@@ -398,11 +398,17 @@
  			dev_err(ds->dev,
  				"Failed to setup VLAN tagging for port %d: %pe\n",
  				port, ERR_PTR(err));
@@ -271,7 +130,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  static void dsa_tag_8021q_teardown(struct dsa_switch *ds)
-@@ -417,6 +423,7 @@ static void dsa_tag_8021q_teardown(struc
+@@ -417,6 +423,7 @@
  
  int dsa_tag_8021q_register(struct dsa_switch *ds, __be16 proto)
  {
@@ -279,7 +138,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	struct dsa_8021q_context *ctx;
  	int err;
  
-@@ -438,6 +445,13 @@ int dsa_tag_8021q_register(struct dsa_sw
+@@ -438,6 +445,13 @@
  	return 0;
  
  err_free:
@@ -293,7 +152,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	kfree(ctx);
  	return err;
  }
-@@ -482,7 +496,9 @@ dsa_tag_8021q_find_port_by_vbid(struct n
+@@ -482,7 +496,9 @@
  		return NULL;
  
  	dsa_tree_for_each_user_port(dp, dst) {
@@ -304,7 +163,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			continue;
  
  		if (dp->stp_state != BR_STATE_LEARNING &&
-@@ -492,7 +508,7 @@ dsa_tag_8021q_find_port_by_vbid(struct n
+@@ -492,7 +508,7 @@
  		if (dp->cpu_dp != cpu_dp)
  			continue;
  
@@ -315,7 +174,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
 --- a/net/dsa/tag_dsa.c
 +++ b/net/dsa/tag_dsa.c
-@@ -130,13 +130,17 @@ static struct sk_buff *dsa_xmit_ll(struc
+@@ -130,13 +130,17 @@
  				   u8 extra)
  {
  	struct dsa_port *dp = dsa_user_to_port(dev);
@@ -336,7 +195,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		struct dsa_switch_tree *dst = dp->ds->dst;
  
  		cmd = DSA_CMD_FORWARD;
-@@ -145,7 +149,7 @@ static struct sk_buff *dsa_xmit_ll(struc
+@@ -145,7 +149,7 @@
  		 * packets on behalf of a virtual switch device with an index
  		 * past the physical switches.
  		 */
@@ -345,7 +204,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		tag_port = 0;
  	} else {
  		cmd = DSA_CMD_FROM_CPU;
-@@ -153,8 +157,6 @@ static struct sk_buff *dsa_xmit_ll(struc
+@@ -153,8 +157,6 @@
  		tag_port = dp->index;
  	}
  
@@ -356,7 +215,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	 * (in which case we always send FROM_CPU) or if the port's
 --- a/net/dsa/tag_sja1105.c
 +++ b/net/dsa/tag_sja1105.c
-@@ -208,27 +208,34 @@ static u16 sja1105_xmit_tpid(struct dsa_
+@@ -208,27 +208,34 @@
  }
  
  static struct sk_buff *sja1105_imprecise_xmit(struct sk_buff *skb,
@@ -396,7 +255,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	return dsa_8021q_xmit(skb, netdev, sja1105_xmit_tpid(dp), tx_vid);
  }
-@@ -272,7 +279,7 @@ static struct sk_buff *sja1105_xmit(stru
+@@ -272,7 +279,7 @@
  	u16 tx_vid = dsa_tag_8021q_standalone_vid(dp);
  
  	if (skb->offload_fwd_mark)
@@ -405,7 +264,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	/* Transmitting management traffic does not rely upon switch tagging,
  	 * but instead SPI-installed management routes. Part 2 of this
-@@ -303,7 +310,7 @@ static struct sk_buff *sja1110_xmit(stru
+@@ -303,7 +310,7 @@
  	int trailer_pos;
  
  	if (skb->offload_fwd_mark)
@@ -416,7 +275,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	 * extensions, while data packets are transmitted using
 --- a/net/dsa/tag_vsc73xx_8021q.c
 +++ b/net/dsa/tag_vsc73xx_8021q.c
-@@ -17,13 +17,17 @@ vsc73xx_xmit(struct sk_buff *skb, struct
+@@ -17,13 +17,17 @@
  	u8 pcp;
  
  	if (skb->offload_fwd_mark) {

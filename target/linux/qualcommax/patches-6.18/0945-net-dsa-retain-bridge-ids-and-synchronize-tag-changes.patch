@@ -1,0 +1,284 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 24 Dec 2026 12:36:44 +0800
+Subject: [PATCH] net: dsa: retain bridge IDs and synchronize tag changes
+
+Keep bridge IDs alive across trees and protect bridge readers through
+teardown. Disconnect the old tagger before switching protocols and move
+the corresponding host filters.
+
+Split from:
+  0946-net-dsa-protect-bridge-readers-and-tag-transitions.patch - [PATCH] net: dsa: protect bridge readers and tag transitions
+
+Merged from:
+  0945-net-dsa-retain-bridge-numbers-across-trees.patch - [PATCH] net: dsa: retain bridge numbers across switch trees
+  0946-net-dsa-protect-bridge-readers-and-tag-transitions.patch - [PATCH] net: dsa: protect bridge readers and tag transitions
+
+Previous sources (0946-net-dsa-protect-bridge-readers-and-tag-transitions.patch):
+  Merged from:
+    968-01-net-dsa-free-struct-dsa_bridge-after-an-RCU-grace-pe.patch - [PATCH] net: dsa: free struct dsa_bridge after an RCU grace period
+    968-02-net-dsa-tag_sja1105-tag_vsc73xx_8021q-read-the-bridg.patch - [PATCH] net: dsa: tag_sja1105, tag_vsc73xx_8021q: read the bridge once in xmit
+    968-03-net-dsa-tag_dsa-send-a-marked-frame-of-an-unbridged-.patch - [PATCH] net: dsa: tag_dsa: send a marked frame of an unbridged port from the CPU
+    968-07-net-dsa-tag_8021q-clear-the-context-when-dsa_tag_802.patch - [PATCH] net: dsa: tag_8021q: clear the context when dsa_tag_8021q_register() fails
+    968-08-net-dsa-disconnect-the-old-tagger-before-connecting-.patch - [PATCH] net: dsa: disconnect the old tagger before connecting the new one
+    968-09-net-dsa-move-host-addresses-across-a-tagging-protoco.patch - [PATCH] net: dsa: move host addresses across a tagging protocol change
+    968-10-net-dsa-tag_8021q-keep-the-standalone-VLAN-of-a-brid.patch - [PATCH] net: dsa: tag_8021q: keep the standalone VLAN of a bridged port
+    968-11-net-dsa-look-a-bridge-VID-up-among-the-ports-of-VLAN.patch - [PATCH] net: dsa: look a bridge VID up among the ports of VLAN-aware bridges
+
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/include/net/dsa.h
++++ b/include/net/dsa.h
+@@ -242,6 +242,7 @@
+ 	unsigned int num;
+ 	bool tx_fwd_offload;
+ 	refcount_t refcount;
++	struct rcu_head rcu;
+ };
+ 
+ struct dsa_port {
+@@ -308,6 +309,11 @@
+ 	struct device_node	*dn;
+ 	unsigned int		ageing_time;
+ 
++	/* Written under rtnl_lock. The datapath reads it once, with
++	 * READ_ONCE(), in an RCU read-side critical section: the port can
++	 * leave its bridge while a frame is on its way through the tagger,
++	 * and the structure is freed only after a grace period.
++	 */
+ 	struct dsa_bridge	*bridge;
+ 	struct devlink_port	devlink_port;
+ 	struct phylink		*pl;
+@@ -784,12 +790,16 @@
+ static inline struct net_device *
+ dsa_port_bridge_dev_get(const struct dsa_port *dp)
+ {
+-	return dp->bridge ? dp->bridge->dev : NULL;
++	const struct dsa_bridge *bridge = READ_ONCE(dp->bridge);
++
++	return bridge ? bridge->dev : NULL;
+ }
+ 
+ static inline unsigned int dsa_port_bridge_num_get(struct dsa_port *dp)
+ {
+-	return dp->bridge ? dp->bridge->num : 0;
++	const struct dsa_bridge *bridge = READ_ONCE(dp->bridge);
++
++	return bridge ? bridge->num : 0;
+ }
+ 
+ static inline bool dsa_port_bridge_same(const struct dsa_port *a,
+--- a/net/dsa/dsa.c
++++ b/net/dsa/dsa.c
+@@ -36,8 +36,11 @@
+ 
+ static struct workqueue_struct *dsa_owq;
+ 
+-/* Track the bridges with forwarding offload enabled */
+-static unsigned long dsa_fwd_offloading_bridges;
++/* Each numbered tree-local bridge owns one reference to its global ID. */
++static struct {
++	const struct net_device *dev;
++	refcount_t users;
++} dsa_numbered_bridges[DSA_MAX_NUM_OFFLOADING_BRIDGES];
+ 
+ bool dsa_schedule_work(struct work_struct *work)
+ {
+@@ -126,55 +129,56 @@
+ 	return NULL;
+ }
+ 
+-static int dsa_bridge_num_find(const struct net_device *bridge_dev)
+-{
+-	struct dsa_switch_tree *dst;
+-
+-	list_for_each_entry(dst, &dsa_tree_list, list) {
+-		struct dsa_bridge *bridge;
+-
+-		bridge = dsa_tree_bridge_find(dst, bridge_dev);
+-		if (bridge)
+-			return bridge->num;
+-	}
+-
+-	return 0;
+-}
+-
+ unsigned int dsa_bridge_num_get(const struct net_device *bridge_dev, int max)
+ {
+-	unsigned int bridge_num = dsa_bridge_num_find(bridge_dev);
++	unsigned int bridge_num, available = 0;
++
++	ASSERT_RTNL();
+ 
+ 	/* Switches without FDB isolation support don't get unique
+ 	 * bridge numbering
+ 	 */
+-	if (!max)
++	if (max <= 0)
+ 		return 0;
+ 
+-	if (!bridge_num) {
+-		/* First port that requests FDB isolation or TX forwarding
+-		 * offload for this bridge
++	for (bridge_num = 1; bridge_num < ARRAY_SIZE(dsa_numbered_bridges);
++	     bridge_num++) {
++		const struct net_device *dev = dsa_numbered_bridges[bridge_num].dev;
++
++		/* A bridge that already has an ID must use it in each tree
++		 * that requires numbered bridges.
+ 		 */
+-		bridge_num = find_next_zero_bit(&dsa_fwd_offloading_bridges,
+-						DSA_MAX_NUM_OFFLOADING_BRIDGES,
+-						1);
+-		if (bridge_num > max)
+-			return 0;
++		if (dev == bridge_dev) {
++			if (bridge_num > max)
++				return 0;
+ 
+-		set_bit(bridge_num, &dsa_fwd_offloading_bridges);
++			refcount_inc(&dsa_numbered_bridges[bridge_num].users);
++			return bridge_num;
++		}
++
++		if (!dev && !available && bridge_num <= max)
++			available = bridge_num;
+ 	}
+ 
+-	return bridge_num;
++	if (!available)
++		return 0;
++
++	dsa_numbered_bridges[available].dev = bridge_dev;
++	refcount_set(&dsa_numbered_bridges[available].users, 1);
++
++	return available;
+ }
+ 
+ void dsa_bridge_num_put(const struct net_device *bridge_dev,
+ 			unsigned int bridge_num)
+ {
+-	/* Since we refcount bridges, we know that when we call this function
+-	 * it is no longer in use, so we can just go ahead and remove it from
+-	 * the bit mask.
+-	 */
+-	clear_bit(bridge_num, &dsa_fwd_offloading_bridges);
++	ASSERT_RTNL();
++
++	if (WARN_ON_ONCE(dsa_numbered_bridges[bridge_num].dev != bridge_dev))
++		return;
++
++	if (refcount_dec_and_test(&dsa_numbered_bridges[bridge_num].users))
++		dsa_numbered_bridges[bridge_num].dev = NULL;
+ }
+ 
+ struct dsa_switch *dsa_switch_find(int tree_index, int sw_index)
+@@ -956,6 +960,14 @@
+ 	struct dsa_notifier_tag_proto_info info;
+ 	int err;
+ 
++	/* Disconnect the old tagger first: the old and the new one may both
++	 * keep their data in ds->tagger_data, and the old one frees what it
++	 * finds there. The user ports and their conduits are down, so no
++	 * frame passes through either tagger in between.
++	 */
++	info.tag_ops = old_tag_ops;
++	dsa_tree_notify(dst, DSA_NOTIFIER_TAG_PROTO_DISCONNECT, &info);
++
+ 	dst->tag_ops = tag_ops;
+ 
+ 	/* Notify the switches from this tree about the connection
+@@ -966,10 +978,6 @@
+ 	if (err && err != -EOPNOTSUPP)
+ 		goto out_disconnect;
+ 
+-	/* Notify the old tagger about the disconnection from this tree */
+-	info.tag_ops = old_tag_ops;
+-	dsa_tree_notify(dst, DSA_NOTIFIER_TAG_PROTO_DISCONNECT, &info);
+-
+ 	return 0;
+ 
+ out_disconnect:
+@@ -977,6 +985,10 @@
+ 	dsa_tree_notify(dst, DSA_NOTIFIER_TAG_PROTO_DISCONNECT, &info);
+ 	dst->tag_ops = old_tag_ops;
+ 
++	/* Back to the old tagger */
++	info.tag_ops = old_tag_ops;
++	dsa_tree_notify(dst, DSA_NOTIFIER_TAG_PROTO_CONNECT, &info);
++
+ 	return err;
+ }
+ 
+--- a/net/dsa/port.c
++++ b/net/dsa/port.c
+@@ -436,8 +436,16 @@
+ 
+ 	bridge = dsa_tree_bridge_find(ds->dst, br);
+ 	if (bridge) {
++		if (ds->max_num_bridges &&
++		    (!bridge->num || bridge->num > ds->max_num_bridges)) {
++			NL_SET_ERR_MSG_MOD(extack,
++					   "Existing bridge ID is unsupported by this switch");
++			return -EOPNOTSUPP;
++		}
++
+ 		refcount_inc(&bridge->refcount);
+-		dp->bridge = bridge;
++		/* Pairs with the datapath READ_ONCE(dp->bridge). */
++		smp_store_release(&dp->bridge, bridge);
+ 		return 0;
+ 	}
+ 
+@@ -457,7 +465,8 @@
+ 		return -EOPNOTSUPP;
+ 	}
+ 
+-	dp->bridge = bridge;
++	/* Pairs with the datapath READ_ONCE(dp->bridge). */
++	smp_store_release(&dp->bridge, bridge);
+ 
+ 	return 0;
+ }
+@@ -481,7 +490,7 @@
+ 	if (bridge->num)
+ 		dsa_bridge_num_put(br, bridge->num);
+ 
+-	kfree(bridge);
++	kfree_rcu(bridge, rcu);
+ }
+ 
+ static bool dsa_port_supports_mst(struct dsa_port *dp)
+--- a/net/dsa/switch.c
++++ b/net/dsa/switch.c
+@@ -882,9 +882,16 @@
+ 
+ 	ASSERT_RTNL();
+ 
++	/* What the switch needs for host addresses, such as fdb_isolation,
++	 * can depend on the tagging protocol: take the user ports' synced
++	 * addresses off before the change and put them back after it.
++	 */
++	dsa_switch_for_each_user_port(dp, ds)
++		dsa_user_unsync_ha(dp->user);
++
+ 	err = ds->ops->change_tag_protocol(ds, tag_ops->proto);
+ 	if (err)
+-		return err;
++		goto out_sync_ha;
+ 
+ 	dsa_switch_for_each_cpu_port(cpu_dp, ds)
+ 		dsa_port_set_tag_protocol(cpu_dp, tag_ops);
+@@ -902,7 +909,11 @@
+ 		dsa_user_change_mtu(user, user->mtu);
+ 	}
+ 
+-	return 0;
++out_sync_ha:
++	dsa_switch_for_each_user_port(dp, ds)
++		dsa_user_sync_ha(dp->user);
++
++	return err;
+ }
+ 
+ /* We use the same cross-chip notifiers to inform both the tagger side, as well

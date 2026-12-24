@@ -1,0 +1,106 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 24 Dec 2026 12:36:44 +0800
+Subject: [PATCH] net: dsa: synchronize user port VLAN notifications
+
+Propagate VLAN changes for the relevant ports across switch trees.
+
+Split from:
+  0957-net-dsa-qca8k-support-8021q-and-8021ad-transport.patch - [PATCH] net: dsa: qca8k: support 802.1Q and 802.1ad transport
+
+Previous sources (0957-net-dsa-qca8k-support-8021q-and-8021ad-transport.patch):
+  Split from:
+    0955-net-dsa-qca-ethertype-tagging.patch - support QCA ethertype tags and switch integration
+    0963-net-dsa-qca-vlan-upper-transport.patch - net: dsa: retain VLAN upper filtering and QCA 8021Q transport
+  Merged from:
+    968-12-net-dsa-add-the-qca-8021q-tagging-protocol.patch - [PATCH] net: dsa: add the qca-8021q tagging protocol
+    968-13-net-dsa-qca8k-support-the-qca-8021q-tagging-protocol.patch - [PATCH] net: dsa: qca8k: support the qca-8021q tagging protocol
+    968-14-net-dsa-qca8k-offload-VLAN-unaware-bridges-under-qca.patch - [PATCH] net: dsa: qca8k: offload VLAN-unaware bridges under qca-8021q
+    968-15-net-dsa-qca8k-offload-VLAN-aware-bridges-under-qca-8.patch - [PATCH] net: dsa: qca8k: offload VLAN-aware bridges under qca-8021q
+    968-16-net-dsa-qca8k-honour-BR_FLOOD-under-qca-8021q.patch - [PATCH] net: dsa: qca8k: honour BR_FLOOD under qca-8021q
+    968-17-net-dsa-qca8k-allow-802.1Q-uppers-on-ports-of-a-VLAN.patch - [PATCH] net: dsa: qca8k: allow 802.1Q uppers on ports of a VLAN-aware bridge
+    968-18-net-dsa-add-the-qca-8021ad-tagging-protocol.patch - [PATCH] net: dsa: add the qca-8021ad tagging protocol
+    0956-net-dsa-qca8k-support-the-qca-etype-tagging-protocol.patch - [PATCH] net: dsa: qca8k: support the qca-etype tagging protocol
+    0957-net-dsa-qca-8021q-transport.patch - [PATCH] net: dsa: implement QCA 8021Q transport and switch VLAN domains
+    0963-01-net-dsa-retain-vlan-upper-filtering.patch - [PATCH] net: dsa: retain VLAN upper filtering across bridge transitions
+    0963-02-net-dsa-qca-8021q-vlan-uppers.patch - [PATCH] net: dsa: carry QCA 8021Q VLAN uppers
+    0955-02-net-dsa-tag_qca-add-a-variant-behind-an-ethertype.patch (via 0955-net-dsa-qca-ethertype-tagging.patch)
+    0957-net-dsa-tag_qca-add-a-tag_8021q-variant.patch (via 0957-net-dsa-qca-8021q-transport.patch)
+    0958-net-dsa-qca8k-support-the-qca-8021q-tagging-protocol.patch (via 0957-net-dsa-qca-8021q-transport.patch)
+    0959-net-dsa-install-the-VLANs-of-another-tree-s-port-as-foreign-VLANs.patch (via 0957-net-dsa-qca-8021q-transport.patch)
+    0960-net-dsa-qca8k-put-bridge-FDB-entries-in-the-qca-8021q-VLAN.patch (via 0957-net-dsa-qca-8021q-transport.patch)
+    0961-net-dsa-qca8k-let-the-VLAN-table-decide-egress-tagging-under-qca-8021q.patch (via 0957-net-dsa-qca-8021q-transport.patch)
+    0963-net-dsa-retain-VLAN-upper-filtering-for-VLAN-taggers.patch (via 0963-01-net-dsa-retain-vlan-upper-filtering.patch)
+    0964-net-dsa-qca8k-carry-802.1Q-uppers-of-qca-8021q-ports.patch (via 0963-01-net-dsa-retain-vlan-upper-filtering.patch)
+
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+Signed-off-by: Stanislaw Pal <kuncy7@gmail.com>
+Signed-off-by: Adriel Santos <adriel@adriel.eu>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/net/dsa/user.c
++++ b/net/dsa/user.c
+@@ -4223,6 +4223,47 @@
+ 	return NOTIFY_OK;
+ }
+ 
++/* switchdev hands a VLAN on a user port to that port alone, so the other
++ * trees in its bridge, to which the port is foreign, never see it.
++ */
++static int
++dsa_user_foreign_tree_vlan(struct net_device *dev,
++			   struct switchdev_notifier_port_obj_info *info,
++			   bool add)
++{
++	struct net_device *br, *lower;
++	struct netlink_ext_ack *extack;
++	struct list_head *iter;
++	int err;
++
++	if (info->obj->id != SWITCHDEV_OBJ_ID_PORT_VLAN ||
++	    !dsa_user_dev_check(dev))
++		return 0;
++
++	br = netdev_master_upper_dev_get(dev);
++	if (!br || !netif_is_bridge_master(br))
++		return 0;
++
++	extack = switchdev_notifier_info_to_extack(&info->info);
++
++	netdev_for_each_lower_dev(br, lower, iter) {
++		if (!dsa_user_dev_check(lower) ||
++		    !dsa_foreign_dev_check(lower, dev))
++			continue;
++
++		if (add)
++			err = dsa_user_port_obj_add(lower, info->info.ctx,
++						    info->obj, extack);
++		else
++			err = dsa_user_port_obj_del(lower, info->info.ctx,
++						    info->obj);
++		if (err && err != -EOPNOTSUPP)
++			return err;
++	}
++
++	return 0;
++}
++
+ static int dsa_user_switchdev_blocking_event(struct notifier_block *unused,
+ 					     unsigned long event, void *ptr)
+ {
+@@ -4236,12 +4277,16 @@
+ 							    dsa_user_dev_check,
+ 							    dsa_foreign_dev_check,
+ 							    dsa_user_port_obj_add);
++		if (!err)
++			err = dsa_user_foreign_tree_vlan(dev, ptr, true);
+ 		return notifier_from_errno(err);
+ 	case SWITCHDEV_PORT_OBJ_DEL:
+ 		err = switchdev_handle_port_obj_del_foreign(dev, ptr,
+ 							    dsa_user_dev_check,
+ 							    dsa_foreign_dev_check,
+ 							    dsa_user_port_obj_del);
++		if (!err)
++			err = dsa_user_foreign_tree_vlan(dev, ptr, false);
+ 		return notifier_from_errno(err);
+ 	case SWITCHDEV_PORT_ATTR_SET:
+ 		info = ptr;
