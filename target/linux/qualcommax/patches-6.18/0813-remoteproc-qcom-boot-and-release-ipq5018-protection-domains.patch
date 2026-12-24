@@ -1,46 +1,52 @@
 From: Manikanta Mylavarapu <quic_mmanikan@quicinc.com>
-Date: Wed, 28 Oct 2026 13:34:14 +0800
-Subject: [PATCH] remoteproc: qcom: implement multi-PD interrupts and context ownership
+Date: Thu, 24 Dec 2026 12:36:44 +0800
+Subject: [PATCH] remoteproc: qcom: boot and release IPQ5018 protection domains
 
-In multipd model, root & user pd remoteproc's interrupts are different.
-User pd needs additional interrupts like spawn. Instead of going with
-qcom_q6v5_init(), we defined a new function to register userpd rproc
-interrupts in mpd driver. Since userpd rproc uses some of common interrupts
-like fatal, ready, static is removed from ISR handler and used in userpd
-interrupt registration.
+Register the multi-PD driver with its managed clocks, parent boot
+references, spawn handshake and boot arguments. Balance MSA access on
+error paths.
 
-It adds support to bring up remoteproc's on multipd model. Pd means
-protection domain. It's similar to process in Linux. Here QDSP6 processor
-runs each wifi radio functionality on a separate process. One process can't
-access other process resources, so this is termed as PD i.e protection
-domain.
-
-Split root and user protection-domain state while validating ASID slots and
-unwinding child resources before releasing their remoteproc contexts.
-Retain the base driver, clock enablement, IPQ5018 support, boot arguments
-and MSA policy as independent patches.
+Split from:
+  0804-remoteproc-qcom-multipd-context-lifecycle.patch - [PATCH] remoteproc: qcom: implement multi-PD interrupts and context ownership
 
 Merged from:
-  0804-remoteproc-qcom-q6v5-Add-multipd-interrupts-support.patch
-  0805-remoteproc-qcom-Add-Hexagon-based-multipd-rproc-driv.patch
-  0806-remoteproc-qcom-split-and-own-WCSS-UserPD-contexts.patch
+  0804-remoteproc-qcom-multipd-context-lifecycle.patch - [PATCH] remoteproc: qcom: implement multi-PD interrupts and context ownership
+  0813-remoteproc-qcom-ipq5018-multipd-boot.patch - [PATCH] remoteproc: qcom: complete IPQ5018 multi-PD clocks and boot arguments
 
-Based on work by:
-  George Moussalem <george.moussalem@outlook.com>
-  Manikanta Mylavarapu <quic_mmanikan@quicinc.com>
-  Ziyang Huang <hzyitc@outlook.com>
+Previous sources (0804-remoteproc-qcom-multipd-context-lifecycle.patch):
+  Merged from:
+    0804-remoteproc-qcom-q6v5-Add-multipd-interrupts-support.patch
+    0805-remoteproc-qcom-Add-Hexagon-based-multipd-rproc-driv.patch
+    0806-remoteproc-qcom-split-and-own-WCSS-UserPD-contexts.patch
+  Based on work by:
+    George Moussalem <george.moussalem@outlook.com>
+    Manikanta Mylavarapu <quic_mmanikan@quicinc.com>
+    Ziyang Huang <hzyitc@outlook.com>
+  Original-commit: cae691d32306966065df869fa7424728d1b16b14
+  Original-commit: 3f61ff1fb5c90f8b6c28a3a2b4a29203000ee585
 
-Original-commit: cae691d32306966065df869fa7424728d1b16b14
-Original-commit: 3f61ff1fb5c90f8b6c28a3a2b4a29203000ee585
+Previous sources (0813-remoteproc-qcom-ipq5018-multipd-boot.patch):
+  Original-author: Ziyang Huang <hzyitc@outlook.com>
+  Merged from:
+    0813-remoteproc-qcom-ipq5018-multipd-boot.patch - remoteproc: qcom: complete IPQ5018 multi-PD clocks and boot arguments
+    0818-remoteproc-qcom_q6v5_mpd-skip-MSA-lock-for-internal-radio.patch - remoteproc: qcom_q6v5_mpd: skip MSA lock for internal radio
+  Previous merged from (0813-remoteproc-qcom-ipq5018-multipd-boot.patch):
+    0813-remoteproc-qcom_q6v5_mpd-enable-clocks.patch
+    0814-remoteproc-qcom_q6v5_mpd-support-ipq5018.patch
+    0815-remoteproc-qcom_q6v5_mpd-add-support-for-passing-v1-bootargs.patch
+  Original-commit: e83215d5d22946885fa388d375b12f1b991a43c1
+  Original-commit: 4ae334127f073aa5f7c9209c9f0a17fd9e331db1
+  Link: https://patches.linaro.org/patch/660628/
 
 Signed-off-by: Manikanta Mylavarapu <quic_mmanikan@quicinc.com>
 Signed-off-by: Ziyang Huang <hzyitc@outlook.com>
 Signed-off-by: George Moussalem <george.moussalem@outlook.com>
+Signed-off-by: Alan Gao <1226010136@qq.com>
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/remoteproc/Kconfig
 +++ b/drivers/remoteproc/Kconfig
-@@ -234,6 +234,25 @@ config QCOM_Q6V5_PAS
+@@ -234,6 +234,25 @@
  	  subsystems such as ADSP (Audio DSP), CDSP (Compute DSP), MPSS (Modem
  	  Peripheral SubSystem), and SLPI (Sensor Low Power Island).
  
@@ -68,7 +74,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	depends on OF && ARCH_QCOM
 --- a/drivers/remoteproc/Makefile
 +++ b/drivers/remoteproc/Makefile
-@@ -25,6 +25,7 @@ obj-$(CONFIG_QCOM_PIL_INFO)		+= qcom_pil
+@@ -25,6 +25,7 @@
  obj-$(CONFIG_QCOM_RPROC_COMMON)		+= qcom_common.o
  obj-$(CONFIG_QCOM_Q6V5_COMMON)		+= qcom_q6v5.o
  obj-$(CONFIG_QCOM_Q6V5_ADSP)		+= qcom_q6v5_adsp.o
@@ -76,138 +82,9 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  obj-$(CONFIG_QCOM_Q6V5_MSS)		+= qcom_q6v5_mss.o
  obj-$(CONFIG_QCOM_Q6V5_PAS)		+= qcom_q6v5_pas.o
  obj-$(CONFIG_QCOM_Q6V5_WCSS)		+= qcom_q6v5_wcss.o
---- a/drivers/remoteproc/qcom_q6v5.c
-+++ b/drivers/remoteproc/qcom_q6v5.c
-@@ -112,7 +112,7 @@ static irqreturn_t q6v5_wdog_interrupt(i
- 	return IRQ_HANDLED;
- }
- 
--static irqreturn_t q6v5_fatal_interrupt(int irq, void *data)
-+irqreturn_t q6v5_fatal_interrupt(int irq, void *data)
- {
- 	struct qcom_q6v5 *q6v5 = data;
- 	size_t len;
-@@ -132,8 +132,9 @@ static irqreturn_t q6v5_fatal_interrupt(
- 
- 	return IRQ_HANDLED;
- }
-+EXPORT_SYMBOL_GPL(q6v5_fatal_interrupt);
- 
--static irqreturn_t q6v5_ready_interrupt(int irq, void *data)
-+irqreturn_t q6v5_ready_interrupt(int irq, void *data)
- {
- 	struct qcom_q6v5 *q6v5 = data;
- 
-@@ -141,6 +142,7 @@ static irqreturn_t q6v5_ready_interrupt(
- 
- 	return IRQ_HANDLED;
- }
-+EXPORT_SYMBOL_GPL(q6v5_ready_interrupt);
- 
- /**
-  * qcom_q6v5_wait_for_start() - wait for remote processor start signal
-@@ -179,7 +181,17 @@ static irqreturn_t q6v5_handover_interru
- 	return IRQ_HANDLED;
- }
- 
--static irqreturn_t q6v5_stop_interrupt(int irq, void *data)
-+irqreturn_t q6v5_spawn_interrupt(int irq, void *data)
-+{
-+	struct qcom_q6v5 *q6v5 = data;
-+
-+	complete(&q6v5->spawn_done);
-+
-+	return IRQ_HANDLED;
-+}
-+EXPORT_SYMBOL_GPL(q6v5_spawn_interrupt);
-+
-+irqreturn_t q6v5_stop_interrupt(int irq, void *data)
- {
- 	struct qcom_q6v5 *q6v5 = data;
- 
-@@ -187,6 +199,7 @@ static irqreturn_t q6v5_stop_interrupt(i
- 
- 	return IRQ_HANDLED;
- }
-+EXPORT_SYMBOL_GPL(q6v5_stop_interrupt);
- 
- /**
-  * qcom_q6v5_request_stop() - request the remote processor to stop
-@@ -217,6 +230,28 @@ int qcom_q6v5_request_stop(struct qcom_q
- EXPORT_SYMBOL_GPL(qcom_q6v5_request_stop);
- 
- /**
-+ * qcom_q6v5_request_spawn() - request the remote processor to spawn
-+ * @q6v5:      reference to qcom_q6v5 context
-+ *
-+ * Return: 0 on success, negative errno on failure
-+ */
-+int qcom_q6v5_request_spawn(struct qcom_q6v5 *q6v5)
-+{
-+	int ret;
-+
-+	ret = qcom_smem_state_update_bits(q6v5->spawn_state,
-+					  BIT(q6v5->spawn_bit), BIT(q6v5->spawn_bit));
-+
-+	ret = wait_for_completion_timeout(&q6v5->spawn_done, 5 * HZ);
-+
-+	qcom_smem_state_update_bits(q6v5->spawn_state,
-+				    BIT(q6v5->spawn_bit), 0);
-+
-+	return ret == 0 ? -ETIMEDOUT : 0;
-+}
-+EXPORT_SYMBOL_GPL(qcom_q6v5_request_spawn);
-+
-+/**
-  * qcom_q6v5_panic() - panic handler to invoke a stop on the remote
-  * @q6v5:	reference to qcom_q6v5 context
-  *
---- a/drivers/remoteproc/qcom_q6v5.h
-+++ b/drivers/remoteproc/qcom_q6v5.h
-@@ -18,21 +18,27 @@ struct qcom_q6v5 {
- 
- 	struct qcom_smem_state *state;
- 	struct qmp *qmp;
-+	struct qcom_smem_state *shutdown_state;
-+	struct qcom_smem_state *spawn_state;
- 
- 	struct icc_path *path;
- 
- 	unsigned stop_bit;
-+	unsigned shutdown_bit;
-+	unsigned spawn_bit;
- 
- 	int wdog_irq;
- 	int fatal_irq;
- 	int ready_irq;
- 	int handover_irq;
- 	int stop_irq;
-+	int spawn_irq;
- 
- 	bool handover_issued;
- 
- 	struct completion start_done;
- 	struct completion stop_done;
-+	struct completion spawn_done;
- 
- 	int crash_reason;
- 
-@@ -50,7 +56,12 @@ void qcom_q6v5_deinit(struct qcom_q6v5 *
- int qcom_q6v5_prepare(struct qcom_q6v5 *q6v5);
- int qcom_q6v5_unprepare(struct qcom_q6v5 *q6v5);
- int qcom_q6v5_request_stop(struct qcom_q6v5 *q6v5, struct qcom_sysmon *sysmon);
-+int qcom_q6v5_request_spawn(struct qcom_q6v5 *q6v5);
- int qcom_q6v5_wait_for_start(struct qcom_q6v5 *q6v5, int timeout);
- unsigned long qcom_q6v5_panic(struct qcom_q6v5 *q6v5);
-+irqreturn_t q6v5_fatal_interrupt(int irq, void *data);
-+irqreturn_t q6v5_ready_interrupt(int irq, void *data);
-+irqreturn_t q6v5_spawn_interrupt(int irq, void *data);
-+irqreturn_t q6v5_stop_interrupt(int irq, void *data);
- 
- #endif
 --- /dev/null
 +++ b/drivers/remoteproc/qcom_q6v5_mpd.c
-@@ -0,0 +1,838 @@
+@@ -0,0 +1,963 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Copyright (C) 2016-2018 Linaro Ltd.
@@ -253,7 +130,11 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +#define UPD_BOOT_INFO_SMEM_SIZE		4096
 +#define UPD_BOOT_INFO_HEADER_TYPE	0x2
 +#define UPD_BOOT_INFO_SMEM_ID		507
-+#define VERSION2			2
++
++enum q6_bootargs_version {
++	VERSION1 = 1,
++	VERSION2,
++};
 +
 +/**
 + * struct userpd_boot_info_header - header of user pd bootinfo
@@ -288,6 +169,8 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	phys_addr_t mem_reloc;
 +	void *mem_region;
 +	size_t mem_size;
++	struct clk_bulk_data *clks;
++	int num_clks;
 +	const struct wcss_data *desc;
 +	const char **firmware;
 +	struct userpd *upd[MAX_UPD];
@@ -299,11 +182,14 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	struct qcom_rproc_ssr ssr_subdev;
 +	struct qcom_q6v5 q6;
 +	void *irq_group;
++	bool parent_booted;
 +};
 +
 +struct wcss_data {
 +	u32 pasid;
 +	bool share_upd_info_to_q6;
++	bool skip_msa_lock_internal_radio;
++	u8 bootargs_version;
 +};
 +
 +/**
@@ -349,43 +235,76 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +
 +static int q6_wcss_spawn_pd(struct rproc *rproc)
 +{
-+	int ret;
 +	struct userpd *upd = rproc->priv;
++	int ret;
 +
 +	ret = qcom_q6v5_request_spawn(&upd->q6);
-+	if (ret == -ETIMEDOUT) {
-+		dev_err(upd->dev, "%s spawn timedout\n", rproc->name);
++	if (ret) {
++		dev_err(upd->dev, "%s spawn failed: %d\n", rproc->name, ret);
 +		return ret;
 +	}
 +
 +	ret = qcom_q6v5_wait_for_start(&upd->q6, msecs_to_jiffies(10000));
-+	if (ret == -ETIMEDOUT) {
-+		dev_err(upd->dev, "%s start timedout\n", rproc->name);
++	if (ret) {
++		dev_err(upd->dev, "%s start failed: %d\n", rproc->name, ret);
 +		upd->q6.running = false;
 +		return ret;
 +	}
 +	upd->q6.running = true;
-+	return ret;
++	return 0;
 +}
 +
 +static int wcss_pd_start(struct rproc *rproc)
 +{
 +	struct userpd *upd = rproc->priv;
++	struct rproc *rpd_rproc = dev_get_drvdata(upd->dev->parent);
++	struct q6_wcss *wcss = rpd_rproc->priv;
 +	u32 pasid = (upd->pd_asid << 8) | UPD_SWID;
-+	int ret;
++	bool skip_msa_lock = wcss->desc->skip_msa_lock_internal_radio &&
++			     upd->pd_asid == 1;
++	int ret, err;
 +
-+	ret = qcom_scm_msa_lock(pasid);
-+	if (ret) {
-+		dev_err(upd->dev, "failed to power up pd\n");
-+		return ret;
++	if (!skip_msa_lock) {
++		ret = qcom_scm_msa_lock(pasid);
++		if (ret) {
++			dev_err(upd->dev, "failed to power up pd\n");
++			goto shutdown_parent;
++		}
 +	}
 +
 +	if (upd->q6.spawn_bit) {
 +		ret = q6_wcss_spawn_pd(rproc);
 +		if (ret)
-+			return ret;
++			goto unlock_msa;
 +	}
 +
++	if (upd->pd_asid == 1) {
++		ret = qcom_scm_internal_wifi_powerup(wcss->desc->pasid);
++		if (ret) {
++			dev_err(upd->dev, "failed to power up internal radio\n");
++			if (upd->q6.running) {
++				err = qcom_q6v5_request_stop(&upd->q6, NULL);
++				if (err)
++					dev_warn(upd->dev, "failed to stop pd: %d\n", err);
++			}
++			goto unlock_msa;
++		}
++	}
++
++	return 0;
++
++unlock_msa:
++	if (!skip_msa_lock) {
++		err = qcom_scm_msa_unlock(pasid);
++		if (err)
++			dev_warn(upd->dev, "failed to unlock pd: %d\n", err);
++	}
++	upd->q6.running = false;
++shutdown_parent:
++	if (upd->parent_booted) {
++		rproc_shutdown(rpd_rproc);
++		upd->parent_booted = false;
++	}
 +	return ret;
 +}
 +
@@ -394,6 +313,12 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	struct q6_wcss *wcss = rproc->priv;
 +	const struct wcss_data *desc = wcss->desc;
 +	int ret;
++
++	ret = qcom_q6v5_request_stop(&wcss->q6, NULL);
++	if (ret) {
++		dev_err(wcss->dev, "pd not stopped\n");
++		return ret;
++	}
 +
 +	ret = qcom_scm_pas_shutdown(desc->pasid);
 +	if (ret) {
@@ -434,7 +359,10 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +{
 +	struct userpd *upd = rproc->priv;
 +	struct rproc *rpd_rproc = dev_get_drvdata(upd->dev->parent);
++	struct q6_wcss *wcss = rpd_rproc->priv;
 +	u32 pasid = (upd->pd_asid << 8) | UPD_SWID;
++	bool skip_msa_lock = wcss->desc->skip_msa_lock_internal_radio &&
++			     upd->pd_asid == 1;
 +	int ret;
 +
 +	if (rproc->state != RPROC_CRASHED && upd->q6.stop_bit) {
@@ -445,13 +373,26 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +		}
 +	}
 +
-+	ret = qcom_scm_msa_unlock(pasid);
-+	if (ret) {
-+		dev_err(upd->dev, "failed to power down pd\n");
-+		return ret;
++	if (upd->pd_asid == 1) {
++		ret = qcom_scm_internal_wifi_shutdown(wcss->desc->pasid);
++		if (ret) {
++			dev_err(upd->dev, "failed to power down internal radio\n");
++			return ret;
++		}
 +	}
 +
-+	rproc_shutdown(rpd_rproc);
++	if (!skip_msa_lock) {
++		ret = qcom_scm_msa_unlock(pasid);
++		if (ret) {
++			dev_err(upd->dev, "failed to power down pd\n");
++			return ret;
++		}
++	}
++
++	if (upd->parent_booted) {
++		rproc_shutdown(rpd_rproc);
++		upd->parent_booted = false;
++	}
 +
 +	return 0;
 +}
@@ -489,10 +430,13 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +static int share_upd_bootinfo_to_q6(struct rproc *rproc)
 +{
 +	int i, ret;
++	u32 rd_val;
 +	size_t size;
 +	u16 cnt = 0, version;
 +	void *ptr;
++	u8 *bootargs_arr;
 +	struct q6_wcss *wcss = rproc->priv;
++	struct device_node *np = wcss->dev->of_node;
 +	struct userpd *upd;
 +	struct userpd_boot_info upd_bootinfo = {0};
 +	const struct firmware *fw;
@@ -514,9 +458,46 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	}
 +
 +	/*Version*/
-+	version = VERSION2;
++	version = (wcss->desc->bootargs_version) ? wcss->desc->bootargs_version : VERSION2;
 +	memcpy_toio(ptr, &version, sizeof(version));
 +	ptr += sizeof(version);
++
++	cnt = ret = of_property_count_u32_elems(np, "boot-args");
++	if (ret < 0) {
++		if (ret == -ENODATA) {
++			dev_err(wcss->dev, "failed to read boot args ret:%d\n", ret);
++			return ret;
++		}
++		cnt = 0;
++	}
++
++	/* No of elements */
++	memcpy_toio(ptr, &cnt, sizeof(u16));
++	ptr += sizeof(u16);
++
++	bootargs_arr = kzalloc(cnt, GFP_KERNEL);
++	if (!bootargs_arr) {
++		dev_err(wcss->dev, "failed to allocate memory\n");
++		return PTR_ERR(bootargs_arr);
++	}
++
++	for (i = 0; i < cnt; i++) {
++		ret = of_property_read_u32_index(np, "boot-args", i, &rd_val);
++		if (ret) {
++			dev_err(wcss->dev, "failed to read boot args\n");
++			kfree(bootargs_arr);
++			return ret;
++		}
++		bootargs_arr[i] = (u8)rd_val;
++	}
++
++	/* Copy bootargs */
++	memcpy_toio(ptr, bootargs_arr, cnt);
++	ptr += (cnt);
++
++	of_node_put(np);
++	kfree(bootargs_arr);
++	cnt = 0;
 +
 +	for (i = 0; i < ARRAY_SIZE(wcss->upd); i++)
 +		if (wcss->upd[i])
@@ -573,12 +554,14 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +
 +	/* Share user pd boot info to Q6 remote processor */
 +	if (desc->share_upd_info_to_q6) {
-+		ret = share_upd_bootinfo_to_q6(rproc);
-+		if (ret) {
-+			dev_err(wcss->dev,
-+				"user pd boot info sharing with q6 failed %d\n",
-+				ret);
-+			return ret;
++		if (of_property_present(wcss->dev->of_node, "boot-args")) {
++			ret = share_upd_bootinfo_to_q6(rproc);
++			if (ret) {
++				dev_err(wcss->dev,
++					"user pd boot info sharing with q6 failed %d\n",
++					ret);
++				return ret;
++			}
 +		}
 +	}
 +
@@ -646,17 +629,21 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	struct userpd *upd = rproc->priv;
 +	struct rproc *rpd_rproc = dev_get_drvdata(upd->dev->parent);
 +	struct q6_wcss *wcss = rpd_rproc->priv;
-+	u32 pasid = (upd->pd_asid << 8) | UPD_SWID;
 +	int ret;
 +
 +	ret = rproc_boot(rpd_rproc);
 +	if (ret)
 +		return ret;
++	upd->parent_booted = true;
 +
-+	return qcom_mdt_load(upd->dev, fw, rproc->firmware,
-+			     pasid, wcss->mem_region,
-+			     wcss->mem_phys, wcss->mem_size,
-+			     NULL);
++	ret = qcom_mdt_load_pd_seg(upd->dev, fw, rproc->firmware,
++				 wcss->desc->pasid, upd->pd_asid, wcss->mem_region,
++				 wcss->mem_phys, wcss->mem_size, NULL);
++	if (ret) {
++		rproc_shutdown(rpd_rproc);
++		upd->parent_booted = false;
++	}
++	return ret;
 +}
 +
 +static unsigned long q6_wcss_panic(struct rproc *rproc)
@@ -967,6 +954,11 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	if (ret)
 +		goto free_rproc;
 +
++	wcss->num_clks = devm_clk_bulk_get_all_enabled(wcss->dev, &wcss->clks);
++	if (wcss->num_clks < 0)
++		return dev_err_probe(wcss->dev, wcss->num_clks,
++				     "failed to acquire and enable clocks\n");
++
 +	ret = qcom_q6v5_init(&wcss->q6, pdev, rproc,
 +			     WCSS_CRASH_REASON, NULL, NULL);
 +	if (ret)
@@ -1018,9 +1010,18 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	platform_set_drvdata(pdev, NULL);
 +}
 +
++static const struct wcss_data q6_ipq5018_res_init = {
++	.pasid = MPD_WCNSS_PAS_ID,
++	.share_upd_info_to_q6 = true,
++	.skip_msa_lock_internal_radio = true,
++	.bootargs_version = VERSION1,
++	// .mdt_load_sec = qcom_mdt_load_pd_seg,
++};
++
 +static const struct wcss_data q6_ipq5332_res_init = {
 +	.pasid = MPD_WCNSS_PAS_ID,
 +	.share_upd_info_to_q6 = true,
++	.bootargs_version = VERSION2,
 +};
 +
 +static const struct wcss_data q6_ipq9574_res_init = {
@@ -1028,6 +1029,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +};
 +
 +static const struct of_device_id q6_wcss_of_match[] = {
++	{ .compatible = "qcom,ipq5018-q6-mpd", .data = &q6_ipq5018_res_init },
 +	{ .compatible = "qcom,ipq5332-q6-mpd", .data = &q6_ipq5332_res_init },
 +	{ .compatible = "qcom,ipq9574-q6-mpd", .data = &q6_ipq9574_res_init },
 +	{ },
