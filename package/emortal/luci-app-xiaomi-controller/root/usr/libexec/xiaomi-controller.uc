@@ -20,11 +20,11 @@ const CHANNELS = [ 'red', 'green', 'blue' ];
 const WHEEL = [ [255, 0, 0], [255, 255, 0], [0, 255, 0],
 	[0, 255, 255], [0, 0, 255], [255, 0, 255], [255, 0, 0] ];
 
-let uci = cursor();
-let cfg = uci.get_all('xiaomi-controller', 'settings') || {};
-let profile_name = PROFILES[cfg.profile] ? cfg.profile : 'auto';
+let cfg = cursor().get_all('xiaomi-controller', 'settings');
+let profile_name = cfg?.profile;
 let profile = PROFILES[profile_name];
-let mode = index(MODES, cfg.mode) >= 0 ? cfg.mode : 'breathe';
+let mode = cfg?.mode;
+let lighting;
 let fan_path, fan_timer, led_timer, status_timer, bus;
 let sample, last_cpu, last_traffic, last_rgb;
 let phase = 0;
@@ -36,13 +36,18 @@ function clamp(value, low, high) {
 	return min(high, max(low, int(value)));
 }
 
-function number_option(name, fallback, low, high) {
+function number_option(name, low, high) {
 	let value = cfg[name];
-	return clamp(match('' + value, /^-?[0-9]+$/) ? value : fallback, low, high);
+	let n = int(value, 10);
+	if (type(value) != 'string' || !match(value, /^[0-9]+$/) || n < low || n > high)
+		die('Invalid lighting setting: ' + name);
+	return n;
 }
 
-function enabled(name, fallback) {
-	return cfg[name] == null ? fallback : index([ '1', 'true', 'yes', 'on' ], cfg[name]) >= 0;
+function enabled(name) {
+	if (cfg[name] !== '1' && cfg[name] !== '0')
+		die('Invalid lighting flag: ' + name);
+	return cfg[name] === '1';
 }
 
 function read_number(path) {
@@ -114,7 +119,9 @@ function update_fan() {
 	let error = '';
 	let target = 255;
 
-	if (!fan_path)
+	if (!profile)
+		error = 'fan-control-failed';
+	else if (!fan_path)
 		error = 'fan-unavailable';
 	else if (sample.temperature == null)
 		error = 'temperature-unavailable';
@@ -145,9 +152,9 @@ function update_fan() {
 	fan_timer.set(delay);
 }
 
-function color(value, fallback) {
+function color(value) {
 	if (type(value) != 'string' || !match(value, /^#[0-9a-fA-F]{6}$/))
-		value = fallback;
+		die('Invalid lighting configuration');
 	return map([ 1, 3, 5 ], (offset) => int(substr(value, offset, 2), 16));
 }
 
@@ -170,30 +177,47 @@ function write_rgb(rgb, level) {
 	led.error = ok ? '' : 'led-write-failed';
 }
 
-function minute(value, fallback) {
+function minute(value) {
 	if (type(value) != 'string' || !match(value, /^([01][0-9]|2[0-3]):[0-5][0-9]$/))
-		value = fallback;
+		die('Invalid lighting configuration');
 	let parts = split(value, ':');
-	return int(parts[0]) * 60 + int(parts[1]);
+	return int(parts[0], 10) * 60 + int(parts[1], 10);
 }
 
 function in_window(start, end, now) {
 	return start == end || (start < end ? now >= start && now < end : now >= start || now < end);
 }
 
+// procd restarts the worker when its configuration changes. Parse the
+// lighting settings once, outside the animation timer and the fan loop.
+function parse_lighting() {
+	if (!enabled('enabled')) return { level: 0 };
+	if (index(MODES, mode) < 0) die('Invalid lighting mode');
+	let light = {
+		level: number_option('brightness', 0, 255),
+		animated: index([ 'breathe', 'duotone', 'rainbow' ], mode) >= 0
+	};
+	if (light.animated) light.step = number_option('speed', 1, 10) * 4;
+	if (mode == 'breathe') light.minimum = number_option('minimum_brightness', 0, 255);
+	if (mode == 'duotone') light.second = color(cfg.second_color);
+	if (index([ 'static', 'breathe', 'duotone' ], mode) >= 0) light.rgb = color(cfg.color);
+	if (index([ 'temperature', 'cpu', 'traffic' ], mode) >= 0)
+		light.sensitivity = number_option('sensitivity', 1, 10);
+	if (enabled('schedule_enabled')) light.schedule = [minute(cfg.on_time), minute(cfg.off_time)];
+	if (enabled('night_enabled')) {
+		light.night = [minute(cfg.night_start), minute(cfg.night_end)];
+		light.limit = number_option('night_brightness', 0, 255);
+	}
+	return light;
+}
+
 function brightness() {
-	if (!enabled('enabled', true))
-		return 0;
+	if (!lighting.schedule && !lighting.night) return lighting.level;
 	let now = localtime();
 	let clock = now.hour * 60 + now.min;
-	if (enabled('schedule_enabled', false) &&
-	    !in_window(minute(cfg.on_time, '07:00'), minute(cfg.off_time, '23:30'), clock))
-		return 0;
-	let level = number_option('brightness', 96, 0, 255);
-	if (enabled('night_enabled', false) &&
-	    in_window(minute(cfg.night_start, '22:00'), minute(cfg.night_end, '07:00'), clock))
-		level = min(level, number_option('night_brightness', 24, 0, 255));
-	return level;
+	if (lighting.schedule && !in_window(...lighting.schedule, clock)) return 0;
+	if (lighting.night && in_window(...lighting.night, clock)) return min(lighting.level, lighting.limit);
+	return lighting.level;
 }
 
 function cpu_usage() {
@@ -212,26 +236,27 @@ function cpu_usage() {
 }
 
 function traffic_usage() {
-	let device = cfg.traffic_interface || 'wan';
-	if (!match(device, /^[A-Za-z0-9_+.:@-]{1,15}$/))
-		return 0;
+	let device = cfg.traffic_interface;
+	if (type(device) != 'string' || !match(device, /^[A-Za-z0-9_+.:@-]{1,15}$/))
+		die('Traffic interface unavailable');
 	// Resolve logical interfaces at runtime, including PPPoE and VLAN devices.
 	try {
 		bus = bus || connect();
 		let info = bus ? bus.call('network.interface.' + device, 'status', {}) : null;
-		device = info?.l3_device || info?.device || device;
+		if (info) device = info.l3_device;
 	}
 	catch (e) {
 		bus = null;
+		die('Network status unavailable');
 	}
-	if (!match(device, /^[A-Za-z0-9_+.:@-]{1,15}$/))
-		return 0;
+	if (type(device) != 'string' || !match(device, /^[A-Za-z0-9_+.:@-]{1,15}$/))
+		die('Traffic interface unavailable');
 	let path = '/sys/class/net/' + device + '/statistics/';
 	let rx = read_number(path + 'rx_bytes');
 	let tx = read_number(path + 'tx_bytes');
 	if (rx == null || tx == null) {
 		last_traffic = null;
-		return 0;
+		die('Traffic counters unavailable');
 	}
 	let current = { bytes: rx + tx, time: time(), device };
 	let previous = last_traffic;
@@ -239,24 +264,24 @@ function traffic_usage() {
 	if (!previous || previous.device != device || current.time <= previous.time)
 		return 0;
 	return clamp((current.bytes - previous.bytes) * 1000 / (current.time - previous.time) /
-		(12500000 / number_option('sensitivity', 5, 1, 10)), 0, 1000);
+		(12500000 / lighting.sensitivity), 0, 1000);
 }
 
 function update_led() {
 	let level = brightness();
-	let rgb = color(cfg.color, '#0000ff');
+	let rgb = lighting.rgb;
 	let amount = phase <= 1000 ? phase : 2000 - phase;
-	let sensitivity = number_option('sensitivity', 5, 1, 10);
+	let sensitivity = lighting.sensitivity;
 	led = { mode, brightness: level, error: '' };
 
 	if (level > 0) {
 		switch (mode) {
 		case 'breathe':
-			let low = number_option('minimum_brightness', 8, 0, level);
+			let low = min(level, lighting.minimum);
 			level = low + int((level - low) * amount / 1000);
 			break;
 		case 'duotone':
-			rgb = mix(rgb, color(cfg.second_color, '#ff00aa'), amount);
+			rgb = mix(rgb, lighting.second, amount);
 			break;
 		case 'rainbow':
 			let position = phase * 3;
@@ -265,13 +290,10 @@ function update_led() {
 			break;
 		case 'temperature':
 			let temp = sample?.temperature;
-			if (temp == null)
-				rgb = [0, 64, 255];
-			else {
-				temp = int(temp / 1000) + (sensitivity - 5) * 2;
-				rgb = temp <= 55 ? mix([0, 255, 80], [255, 128, 0], (temp - 35) * 50)
-					: mix([255, 128, 0], [255, 0, 0], (temp - 55) * 50);
-			}
+			if (temp == null) die('Temperature unavailable');
+			temp = int(temp / 1000) + (sensitivity - 5) * 2;
+			rgb = temp <= 55 ? mix([0, 255, 80], [255, 128, 0], (temp - 35) * 50)
+				: mix([255, 128, 0], [255, 0, 0], (temp - 55) * 50);
 			break;
 		case 'cpu':
 		case 'traffic':
@@ -282,9 +304,9 @@ function update_led() {
 		}
 	}
 
-	write_rgb(rgb, level);
-	phase = (phase + number_option('speed', 5, 1, 10) * 4) % 2000;
-	led_timer.set(level > 0 && index([ 'breathe', 'duotone', 'rainbow' ], mode) >= 0 ? 100 : 1000);
+	write_rgb(level ? rgb : [0, 0, 0], level);
+	if (lighting.animated) phase = (phase + lighting.step) % 2000;
+	led_timer.set(level > 0 && lighting.animated ? 100 : 1000);
 }
 
 function save_status() {
@@ -316,15 +338,20 @@ fan_timer = uloop.timer(1, () => {
 	}
 });
 led_timer = uloop.timer(1, () => {
-	try { update_led(); }
+	let previous = led.error;
+	try {
+		lighting ??= parse_lighting();
+		update_led();
+	}
 	catch (e) {
+		write_rgb([0, 0, 0], 0);
 		led.error = 'led-control-failed';
-		warn('xiaomi-controller: ' + e + '\n');
-		led_timer.set(1000);
+		if (previous != led.error) warn('xiaomi-controller: ' + e + '\n');
+		if (lighting) led_timer.set(1000);
 	}
 });
 status_timer = uloop.timer(10, save_status);
-let signals = [ uloop.signal('SIGTERM', shutdown), uloop.signal('SIGINT', shutdown) ];
+let signals = [ uloop.signal('SIGTERM', () => uloop.end()), uloop.signal('SIGINT', () => uloop.end()) ];
 try { uloop.run(); }
 catch (e) {
 	shutdown();

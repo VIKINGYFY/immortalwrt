@@ -1,15 +1,43 @@
 #!/bin/sh
 
-old=/etc/config/xiaomi-control
-new=/etc/config/xiaomi-controller
-
-[ -s "$old" ] || exit 0
-if [ ! -s "$new" ] || cmp -s "$new" /rom/etc/config/xiaomi-controller; then
-	uci -q show xiaomi-control >/dev/null || exit 1
-	cp -p "$old" "$new" || exit 1
+dir=/etc/config
+old=$dir/xiaomi-control
+new=$dir/xiaomi-controller
+[ ! -s /tmp/.uci/xiaomi-controller ] && [ ! -s /tmp/.uci/xiaomi-control ] || exit 1
+work="$(mktemp -d "$dir/.xiaomi.XXXXXX")" || exit 1
+trap 'rm -rf "$work"' EXIT
+source=$new
+if [ -s "$old" ] && { [ ! -s "$new" ] || cmp -s "$new" /usr/share/xiaomi-controller/defaults; }; then
+	source=$old
 fi
-if [ -x /etc/init.d/xiaomi-control ]; then
-	/etc/init.d/xiaomi-control stop
-	/etc/init.d/xiaomi-control disable
+cp -p "$source" "$work/xiaomi-controller" || exit 1
+mkdir "$work/delta" || exit 1
+# Seed missing fields from the package template in one UCI transaction.
+/usr/bin/ucode - "$work" <<'EOF' || exit 1
+import { cursor } from 'uci';
+let config = 'xiaomi-controller';
+let uci = cursor(ARGV[0], ARGV[0] + '/delta', '');
+let defaults = cursor('/usr/share/xiaomi-controller', ARGV[0] + '/delta', '').get_all('defaults', 'settings');
+let saved = uci.get_all(config, 'settings');
+if (defaults?.['.type'] != 'control' || saved?.['.type'] != 'control') die('Invalid Xiaomi controller settings');
+let changed = false;
+for (let key, value in defaults) {
+	if (substr(key, 0, 1) == '.') continue;
+	let v = saved[key] ?? value;
+	if (key == 'enabled' || match(key, /_enabled$/)) {
+		if (v in [ 'on', 'true', 'yes' ]) v = '1';
+		if (v in [ 'off', 'false', 'no' ]) v = '0';
+		if (v !== '0' && v !== '1') die('Invalid flag: ' + key);
+	}
+	if (saved[key] === v) continue;
+	if (!uci.set(config, 'settings', key, v)) die('Cannot initialize ' + key);
+	changed = true;
+}
+if (changed && !uci.commit(config)) die('Cannot save Xiaomi controller settings');
+EOF
+if [ -s "$old" ] && [ -x /etc/init.d/xiaomi-control ]; then
+	/etc/init.d/xiaomi-control stop || exit 1
+	/etc/init.d/xiaomi-control disable || exit 1
 fi
+cmp -s "$new" "$work/xiaomi-controller" || mv "$work/xiaomi-controller" "$new" || exit 1
 exit 0

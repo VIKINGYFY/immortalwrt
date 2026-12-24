@@ -75,7 +75,7 @@ function nfcOptions(section) {
 
 const ColorValue = form.Value.extend({
 	renderWidget: function(section_id, option_index, cfgvalue) {
-		const value = /^#[0-9a-fA-F]{6}$/.test(cfgvalue || '') ? cfgvalue : this.default;
+		const value = cfgvalue ?? this.default;
 		const widget = this.super('renderWidget', [ section_id, option_index, value ]);
 		const input = widget.querySelector('input') || widget;
 		const picker = E('input', {
@@ -211,9 +211,11 @@ return view.extend({
 			].forEach(function(entry) { o.value(entry[0], entry[1]); });
 			o.default = 'breathe';
 			o.rmempty = false;
+			o.retain = true;
 			o.depends('enabled', '1');
 
 			function modes(option, values) {
+				option.retain = true;
 				values.forEach(function(mode) { option.depends({ enabled: '1', mode: mode }); });
 			}
 			function slider(name, title, value, low, high, values) {
@@ -222,6 +224,7 @@ return view.extend({
 				option.max = high;
 				option.step = 1;
 				option.default = value;
+				option.retain = true;
 				option.rmempty = false;
 				// Keep default values for these required settings.
 				option.formvalue = function(section_id) {
@@ -236,6 +239,7 @@ return view.extend({
 			function timeOption(name, title, value, flag) {
 				const option = s.taboption('led', form.Value, name, title);
 				option.default = value;
+				option.retain = true;
 				option.rmempty = false;
 				option.validate = validateTime;
 				const dependency = { enabled: '1' };
@@ -269,11 +273,13 @@ return view.extend({
 			o = s.taboption('led', form.Flag, 'schedule_enabled', _('Scheduled lighting'),
 				_('Equal start and end times cover the whole day. Time ranges may cross midnight.'));
 			o.rmempty = false;
+			o.retain = true;
 			o.depends('enabled', '1');
 			timeOption('on_time', _('On time'), '07:00', 'schedule_enabled');
 			timeOption('off_time', _('Off time'), '23:30', 'schedule_enabled');
 			o = s.taboption('led', form.Flag, 'night_enabled', _('Night brightness'));
 			o.rmempty = false;
+			o.retain = true;
 			o.depends('enabled', '1');
 			timeOption('night_start', _('Night start'), '22:00', 'night_enabled');
 			timeOption('night_end', _('Night end'), '07:00', 'night_enabled');

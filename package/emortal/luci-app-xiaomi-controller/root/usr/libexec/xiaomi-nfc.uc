@@ -9,8 +9,10 @@ const CONFIG = '/etc/config/xiaomi-controller';
 const WIRELESS = '/etc/config/wireless';
 const STATUS = '/var/run/xiaomi-nfc.json';
 const EMPTY = chr(3, 0, 254, 0);
-const FIELDS = { iface: '', mode: 'wifi', text: '', uri: '',
-	manual_ssid: '', manual_key: '', security: 'wpa2' };
+const FIELDS = {
+	wifi: [ 'iface' ], text: [ 'text' ], uri: [ 'uri' ],
+	manual: [ 'manual_ssid', 'security' ]
+};
 let work, uci, settings, wireless, original, radio_config, lock, bus;
 
 // LuCI translates status messages in the browser; mark literals for i18n-scan.
@@ -117,7 +119,7 @@ function message(cfg) {
 		return EMPTY;
 	let kind = 'T', payload, header = 0xd1;
 	if (cfg.mode == 'wifi') {
-		let ap = uci.get_all(wireless, cfg.iface);
+		let ap = cfg.iface ? uci.get_all(wireless, cfg.iface) : null;
 		ap = ap && ap['.type'] == 'wifi-iface' && ap.mode == 'ap' ? ap_info(ap) : null;
 		if (!ap || !ap.compatible)
 			die(_('Selected AP is unavailable or uses unsupported security.'));
@@ -199,19 +201,21 @@ try {
 	if (!lock || !lock.lock('x'))
 		die(_('Unable to lock NFC update.'));
 	snapshot();
-	let saved = uci.get_all(settings, 'settings') || {};
-	let cfg = { enabled: saved.nfc_enabled == '1' };
-	for (let name, fallback in FIELDS) {
-		let value = saved['nfc_' + name] ?? fallback;
-		if (type(value) != 'string' || length(value) > 1900 || index(value, chr(0)) >= 0) {
-			if (cfg.enabled) die('Invalid NFC option: ' + name);
-			value = fallback;
+	let saved = uci.get_all(settings, 'settings');
+	if (saved?.nfc_enabled !== '0' && saved?.nfc_enabled !== '1')
+		die('Invalid NFC enable flag');
+	let cfg = { enabled: saved.nfc_enabled === '1', mode: saved.nfc_mode };
+	if (cfg.enabled) {
+		if (!exists(FIELDS, cfg.mode)) die(_('Unsupported NFC mode.'));
+		let fields = [ ...FIELDS[cfg.mode] ];
+		if (cfg.mode == 'manual' && saved.nfc_security == 'wpa2') push(fields, 'manual_key');
+		for (let name in fields) {
+			let value = saved['nfc_' + name];
+			if (name == 'iface' && value == null) continue;
+			if (type(value) != 'string' || length(value) > 1900 || index(value, chr(0)) >= 0)
+				die('Invalid NFC option: ' + name);
+			cfg[name] = value;
 		}
-		cfg[name] = value;
-	}
-	if (index([ 'wifi', 'text', 'uri', 'manual' ], cfg.mode) < 0) {
-		if (cfg.enabled) die(_('Unsupported NFC mode.'));
-		cfg.mode = 'wifi';
 	}
 	status = { available: discover(), enabled: cfg.enabled, mode: cfg.mode };
 	if (status.available) {

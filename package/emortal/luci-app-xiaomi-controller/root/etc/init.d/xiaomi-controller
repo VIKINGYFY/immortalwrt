@@ -31,11 +31,13 @@ service_triggers() {
 }
 
 service_stopped() {
-	local path
+	local path chip
 
 	supported_board || return 0
 	for path in /sys/bus/i2c/devices/*-002f/hwmon/hwmon*/pwm1; do
-		[ ! -e "$path" ] || echo 255 > "$path"
+		[ -e "$path" ] || continue
+		read -r chip < "${path%/*}/name" && [ "$chip" = emc2305 ] || continue
+		echo 255 > "$path"
 	done
 	for path in /sys/class/leds/*:ambient/brightness; do
 		[ ! -e "$path" ] || echo 0 > "$path"
