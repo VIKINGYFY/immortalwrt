@@ -1,0 +1,70 @@
+From: Christian Marangi <ansuelsmth@gmail.com>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] clk: qcom: attach IPQ9574 NSSNOC clocks to the power domain
+
+Retain the NSS interconnect clocks while the networking power domain is
+in use.
+
+Split from:
+  0352-clk-ipq9574-nssnoc-power-domain.patch - [PATCH] clk: qcom: attach IPQ9574 NSSNOC clocks to the power domain
+
+Previous sources (0352-clk-ipq9574-nssnoc-power-domain.patch):
+  Merged from:
+    0352-clk-qcom-nsscc-Attach-required-NSSNOC-clock-to-PM-do.patch
+    0353-arm64-dts-qcom-ipq9574-add-NSSNOC-clock-to-nss-node.patch
+  Based on work by:
+    Alexandru Gagniuc <mr.nuke.me@gmail.com>
+    Christian Marangi <ansuelsmth@gmail.com>
+  Original-commit: acbd594bd043db9df90394f40e503143637a5f3e
+  Original-commit: 7767d4651734a63576282cdbd93a5a7e7318d557
+
+Signed-off-by: Christian Marangi <ansuelsmth@gmail.com>
+Signed-off-by: Alexandru Gagniuc <mr.nuke.me@gmail.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/clk/qcom/nsscc-ipq9574.c
++++ b/drivers/clk/qcom/nsscc-ipq9574.c
+@@ -3060,6 +3060,7 @@
+ 
+ static int nss_cc_ipq9574_probe(struct platform_device *pdev)
+ {
++	struct device *dev = &pdev->dev;
+ 	struct regmap *regmap;
+ 	int ret;
+ 
+@@ -3075,6 +3076,18 @@
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret, "Fail to add bus clock\n");
+ 
++	ret = pm_clk_add(&pdev->dev, "nssnoc");
++	if (ret)
++		return dev_err_probe(dev, ret,"failed to acquire nssnoc clock\n");
++
++	ret = pm_clk_add(&pdev->dev, "snoc");
++	if (ret)
++		return dev_err_probe(dev, ret,"failed to acquire snoc clock\n");
++
++	ret = pm_clk_add(&pdev->dev, "snoc_1");
++	if (ret)
++		return dev_err_probe(dev, ret,"failed to acquire snoc_1 clock\n");
++
+ 	ret = pm_runtime_resume_and_get(&pdev->dev);
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret, "Fail to resume\n");
+@@ -3089,8 +3102,16 @@
+ 	clk_alpha_pll_configure(&ubi32_pll_main, regmap, &ubi32_pll_config);
+ 
+ 	ret = qcom_cc_really_probe(&pdev->dev, &nss_cc_ipq9574_desc, regmap);
++	if (ret)
++		goto err_put_pm;
++
+ 	pm_runtime_put(&pdev->dev);
+ 
++	return 0;
++
++err_put_pm:
++	pm_runtime_put_sync(dev);
++
+ 	return ret;
+ }
+ 
