@@ -5,7 +5,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=firewall4
-PKG_RELEASE:=7
+PKG_RELEASE:=9
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL=$(PROJECT_GIT)/project/firewall4.git
@@ -14,6 +14,8 @@ PKG_SOURCE_VERSION:=3722eadc088c3ab81389596ca9796112b436583a
 PKG_MIRROR_HASH:=a95c6cfe419c7d4e22bda5608aa6e46c67dadc9c7096879702d614cc498759d0
 PKG_MAINTAINER:=
 PKG_LICENSE:=ISC
+
+PKG_CONFIG_DEPENDS:=CONFIG_PACKAGE_fullconenat-sonic
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -46,6 +48,7 @@ endef
 define Package/firewall4/install
 	$(CP) -a $(PKG_BUILD_DIR)/root/* $(1)/
 	$(CP) -a ./files/* $(1)/
+	$(if $(CONFIG_PACKAGE_fullconenat-sonic),,$(SED) '/^[[:space:]]*option[[:space:]]*fullcone[[:space:]]/d' $(1)/etc/config/firewall)
 endef
 
 define Build/Compile
