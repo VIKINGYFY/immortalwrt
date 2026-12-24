@@ -28,8 +28,7 @@ Existing radios retain their settings on repeated discovery and configuration-
 preserving upgrades.
 
 Router Tool displays the running channel plan and handles explicit edits in
-the Wireless form. The form reads `channels`, `channel_list`, and `chanlist`
-in that order and saves explicit edits to `channels`.
+the Wireless form. The form and apply validator use only the space-separated `channels` value.
 
 ## Saving and applying network presets
 
@@ -50,7 +49,9 @@ before the base system generates a prefix. Explicit ULA prefixes and IPv6
 prefix delegation remain available.
 
 `/etc/uci-defaults/90-router-tool-migrate` normalizes historical settings and
-snapshots. It removes the unchanged, owned `wan6`/`local` prefix filter,
+snapshots. It imports `channel_list` and `chanlist` when `channels` is absent,
+normalizes lists and country codes, seeds platform defaults and records checked
+uplinks in version 2 snapshots. It removes the unchanged, owned `wan6`/`local` prefix filter,
 including its saved routed value when AP mode is active. Custom filters remain
 intact.
 

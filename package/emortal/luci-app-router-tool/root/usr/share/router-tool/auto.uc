@@ -73,7 +73,7 @@ function overlaps(a, b) {
 	return (a.address & mask) == (b.address & mask);
 }
 
-export function synchronize(uci, data, leases, target) {
+export function synchronize(uci, data, leases) {
 	let changed = {};
 	if (uci.get_all('router-tool', 'main')?.['.type'] != 'settings')
 		die('Invalid router-tool.main settings section');
@@ -86,9 +86,8 @@ export function synchronize(uci, data, leases, target) {
 			// Preserve an explicit deletion recorded by the ownership snapshot.
 			// Recreating an empty managed section loses both user intent and the
 			// preset values needed by the new role.
-			let owned = length(filter(previous_state?.options || [], o => o.config == config && o.sid == sid)) ||
-				length(filter(previous_state?.created || [], s => s.config == config && s.sid == sid));
-			if (recorder?.mode != 'ap' && owned) return null;
+			if (length(filter(previous_state?.options || [], o => o.config == config && o.sid == sid)))
+				return null;
 			if (!uci.set(config, sid, type_name)) die(`Cannot create ${config}.${sid}`);
 			changed[config] = true;
 			if (recorder) push(recorder.created, { config, sid });
@@ -108,26 +107,21 @@ export function synchronize(uci, data, leases, target) {
 		if (sid == null) return;
 		for (let key, value in values) {
 			if (recorder) {
-				let custom = recorder.mode != 'ap' && custom_option(uci, previous_state, config, sid, key);
+				let custom = custom_option(uci, previous_state, config, sid, key);
 				let option = record_option(uci, recorder, config, sid, key);
 				if (custom) {
 					if (option) option.custom = true;
 					continue;
 				}
-				if (option && recorder.mode != 'ap') option.expected = value;
-				else if (!option && recorder.mode != 'ap')
-					for (let section in recorder.created)
-						if (section.config == config && section.sid == sid && section.values) section.values[key] = value;
+				if (option) option.expected = value;
 			}
 			let previous = uci.get(config, sid, key);
-			if (value == null && previous == null) continue;
-			if (sprintf('%J', value) == sprintf('%J', previous)) continue;
+			if (equal(value, previous)) continue;
 			let ok = value == null ? uci.delete(config, sid, key) : uci.set(config, sid, key, value);
 			if (!ok) die(`Cannot set ${config}.${sid}.${key}`);
 			changed[config] = true;
 		}
 	}
-	let sid = sections(uci, 'network', 'globals')[0]?.['.name'] || ensure('network', 'globals', 'globals');
 	let ap = uci.get('router-tool', 'main', 'ap_mode') == '1';
 	let wans = wan_names();
 	let primary = wans[0];
@@ -135,42 +129,26 @@ export function synchronize(uci, data, leases, target) {
 	let previous = uci.get('router-tool', 'main', 'auto_role');
 	let saved = uci.get('router-tool', 'main', 'state');
 	let state = previous || saved ? read_snapshot(saved, previous) : null;
-	let context = state?.lan;
-	if (context && !equal(context, lan_context(uci))) state.manual_lan = true;
+	if (ap) return [];
 	previous_state = state;
-	// Apply platform defaults once; preserve explicit user choices on reload
-	// and role changes, including disabled RPS/RFS and all-CPU steering.
-	let defaults = data.platform_defaults?.[target] || data.platform_defaults?.[split(target || '', '/')[0]];
-	if (defaults?.network && uci.get('router-tool', 'main', 'steering_defaults_done') != '1') {
-		for (let option, value in defaults.network)
-			if (uci.get('network', sid, option) == null)
-				set('network', sid, { [option]: value });
-		set('router-tool', 'main', { steering_defaults_done: '1' });
-	}
-	if (defaults?.firewall && uci.get('router-tool', 'main', 'offload_defaults_done') != '1') {
-		let firewall = sections(uci, 'firewall', 'defaults')[0]?.['.name'] || ensure('firewall', 'defaults', 'defaults');
-		// An explicit setting on either option also describes the intended
-		// offload mode when the other option is absent.
-		if (uci.get('firewall', firewall, 'flow_offloading') == null &&
-		    uci.get('firewall', firewall, 'flow_offloading_hw') == null)
-			set('firewall', firewall, defaults.firewall);
-		set('router-tool', 'main', { offload_defaults_done: '1' });
-	}
-	if (ap) return keys(changed);
-	let managed = [];
-	for (let name in wans) {
-		let v6 = wan6_name(name);
-		if (name == 'wan' || uci.get_all('network', name)) push(managed, name);
-		if (name == 'wan' || uci.get_all('network', v6)) push(managed, v6);
+	let dirty = previous != role;
+	let lan = lan_context(uci);
+	if (state && !state.manual_lan && !equal(state.lan, lan)) {
+		state.manual_lan = true;
+		dirty = true;
 	}
 	if (previous != role) {
-		let context = previous_state?.lan;
-		let manual_lan = !!previous_state?.manual_lan || context && !equal(context, lan_context(uci));
+		let managed = [];
+		for (let name in wans) {
+			let v6 = wan6_name(name);
+			if (name == 'wan' || uci.get_all('network', name)) push(managed, name);
+			if (name == 'wan' || uci.get_all('network', v6)) push(managed, v6);
+		}
 		// Carry missing managed sections forward as deletion markers across
 		// role changes, instead of recreating an explicitly removed section.
 		let deleted = map(filter(previous_state?.options || [], o => !uci.get_all(o.config, o.sid)), option => ({ ...option }));
-		state = { version: 1, mode: role, options: deleted, created: [], manual_lan: !!manual_lan,
-			subnet_done: role != 'sub' || !!manual_lan, lan: lan_context(uci) };
+		state = { version: 2, mode: role, options: deleted, created: [], manual_lan: !!previous_state?.manual_lan,
+			checked_wans: [], lan };
 		recorder = state;
 		// The WAN keys in auto.json are templates. The primary uplink
 		// determines the router role and is the only IPv6 relay master.
@@ -223,17 +201,15 @@ export function synchronize(uci, data, leases, target) {
 	}
 	// Check each WAN's first lease, including links plugged in later.
 	let active = keys(leases || {});
-	let checked = state.checked_wans || (state.subnet_done ? [ primary ] : []);
-	let dirty = previous != role;
-	if (role == 'sub' && !state.manual_lan && length(filter(active, name => index(checked, name) < 0))) {
+	let checked = state.checked_wans;
+	let unchecked = filter(active, name => index(checked, name) < 0);
+	if (role == 'sub' && !state.manual_lan && length(unchecked)) {
 		let upstream4 = [];
 		for (let name in active) push(upstream4, ...leases[name]);
-		let context = state.lan;
-		if (context && !equal(context, lan_context(uci))) state.manual_lan = true;
 		recorder = state;
 		let upstream = filter(map(upstream4 || [], address => subnet(address)), address => address != null);
-		let lan = filter(map(array(uci.get('network', 'lan', 'ipaddr')), address => subnet(address, uci.get('network', 'lan', 'netmask'))), address => address != null);
-		if (!state.manual_lan && uci.get('network', 'lan', 'proto') == 'static' && length(filter(lan, a => length(filter(upstream, b => overlaps(a, b)))))) {
+		let local = filter(map(array(lan.ipaddr), address => subnet(address, lan.netmask)), address => address != null);
+		if (lan.proto == 'static' && length(filter(local, a => length(filter(upstream, b => overlaps(a, b)))))) {
 			let occupied = [ ...upstream ];
 			for (let section in sections(uci, 'network', 'interface'))
 				if (section['.name'] != 'lan')
@@ -250,8 +226,7 @@ export function synchronize(uci, data, leases, target) {
 			set('network', 'lan', { ipaddr: address, netmask: null });
 		}
 		recorder = null;
-		state.subnet_done = true;
-		state.checked_wans = [ ...checked, ...filter(active, name => index(checked, name) < 0) ];
+		push(checked, ...unchecked);
 		dirty = true;
 	}
 	if (previous == role) {

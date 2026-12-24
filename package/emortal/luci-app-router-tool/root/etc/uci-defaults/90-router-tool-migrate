@@ -7,17 +7,20 @@
 import { cursor } from 'uci';
 import { open, mkdir, stat, readfile, unlink } from 'fs';
 import { configuration, transaction, save_transaction, commit_transaction } from '/usr/share/router-tool/transaction.uc';
-import { read_snapshot, tracked_option, section_values, option_equal, equal } from '/usr/share/router-tool/snapshot.uc';
+import { wan_names } from '/usr/share/router-tool/auto.uc';
+import { read_snapshot, validate_entries, tracked_option, section_values, option_equal, equal } from '/usr/share/router-tool/snapshot.uc';
 
+const packages = [ 'network', 'dhcp', 'firewall', 'wireless', 'router-tool' ];
+const wans = wan_names();
 const path = '/etc/router-tool/pending.json';
 let lock = open('/var/lock/network-config.lock', 'a');
 if (!lock || !lock.lock('x')) die('Cannot lock router tool configuration migration');
-for (let config in [ 'network', 'dhcp', 'firewall', 'wireless', 'router-tool' ])
+for (let config in packages)
 	if (stat('/tmp/.uci/' + config)?.size)
 		die('Unapplied UCI changes defer router tool configuration migration');
 
 mkdir('/var/run/router-tool-migration-delta', 0700);
-for (let config in [ 'network', 'dhcp', 'firewall', 'wireless', 'router-tool' ])
+for (let config in packages)
 	unlink('/var/run/router-tool-migration-delta/' + config);
 let uci = cursor('/etc/config', '/var/run/router-tool-migration-delta', '');
 function commit(state) {
@@ -34,15 +37,32 @@ function ensure(sid, type_name) {
 	if (!section && !uci.set('router-tool', sid, type_name))
 		die(`Cannot create router-tool.${sid}`);
 }
+function set(config, sid, key, value) {
+	if (!uci.set(config, sid, key, value)) die(`Cannot set ${config}.${sid}.${key}`);
+}
 function move(config, sid, option, target, name) {
 	let value = uci.get(config, sid, option);
 	if (value == null) return;
 	let saved = uci.get('router-tool', target, name);
-	if (saved != null && sprintf('%J', saved) != sprintf('%J', value))
+	if (saved != null && !equal(saved, value))
 		die(`Conflicting legacy router tool setting at ${config}.${sid}.${option}`);
-	if (saved == null && !uci.set('router-tool', target, name, value))
-		die(`Cannot migrate ${config}.${sid}.${option}`);
+	if (saved == null) set('router-tool', target, name, value);
 	if (!uci.delete(config, sid, option)) die(`Cannot remove ${config}.${sid}.${option}`);
+}
+
+function remove(config, sid, key) {
+	if (uci.get(config, sid, key) != null && !uci.delete(config, sid, key))
+		die(`Cannot remove ${config}.${sid}.${key}`);
+}
+function load(text, mode) {
+	let state = json(text);
+	if (state?.version === 2) return read_snapshot(text, mode);
+	if (type(state) != 'object' || (exists(state, 'manual_lan') && type(state.manual_lan) != 'bool') ||
+	    state?.version !== 1 || index([ 'main', 'sub', 'ap' ], mode) < 0 || state.mode != mode ||
+	    type(state.subnet_done) != 'bool' ||
+	    (exists(state, 'dhcpv4_defaults') && type(state.dhcpv4_defaults) != 'bool'))
+		die('Invalid router tool snapshot');
+	return validate_entries(state, mode);
 }
 
 ensure('main', 'settings');
@@ -54,29 +74,75 @@ let fields = {
 };
 uci.foreach('network', 'globals', section => {
 	for (let old, name in fields) move('network', section['.name'], old, 'main', name);
-	if (section.router_tool_ula_cleanup_done != null &&
-	    !uci.delete('network', section['.name'], 'router_tool_ula_cleanup_done'))
-		die('Cannot remove legacy ULA cleanup marker');
+	remove('network', section['.name'], 'router_tool_ula_cleanup_done');
 });
-if (uci.get('router-tool', 'main', 'ula_cleanup_done') != null &&
-    !uci.delete('router-tool', 'main', 'ula_cleanup_done'))
-	die('Cannot remove legacy ULA cleanup marker');
+remove('router-tool', 'main', 'ula_cleanup_done');
+// Convert single-device interface bindings. Multi-port switch and bridge
+// definitions need their own topology and must not be flattened here.
+uci.foreach('network', 'interface', iface => {
+	let sid = iface['.name'];
+	if (iface.ifname == null || iface.type == 'bridge' ||
+	    (sid != 'lan' && index(wans, sid) < 0)) return;
+	let devices = type(iface.ifname) == 'array' ? iface.ifname : split(trim(iface.ifname), /\s+/);
+	if (length(devices) != 1 || !devices[0]) return;
+	if (iface.device == null) set('network', sid, 'device', devices[0]);
+	if (iface.device == null || iface.device == devices[0]) remove('network', sid, 'ifname');
+});
+uci.foreach('wireless', 'wifi-device', radio => {
+	let sid = radio['.name'];
+	let configured = radio.channels ?? radio.channel_list ?? radio.chanlist;
+	if (configured != null) {
+		let text = type(configured) == 'array' ? join(' ', configured) : configured;
+		let channels = join(' ', filter(split(text, /[ ,\t]+/), entry => length(entry)));
+		if (!length(channels)) remove('wireless', sid, 'channels');
+		else if (!equal(radio.channels, channels)) set('wireless', sid, 'channels', channels);
+		remove('wireless', sid, 'channel_list');
+		remove('wireless', sid, 'chanlist');
+	}
+	if (radio.country_code != null) {
+		if (radio.country == null) set('wireless', sid, 'country', radio.country_code);
+		remove('wireless', sid, 'country_code');
+	}
+});
+
+// Seed platform settings only at installation. A user may intentionally
+// delete either option later. Do not recreate it on interface events.
+let target = match(readfile('/etc/openwrt_release') || '', /(^|\n)DISTRIB_TARGET=['"]?([^'"\r\n]+)/)?.[2];
+let presets = json(readfile('/usr/share/router-tool/auto.json')).platform_defaults;
+let defaults = presets[target] ?? presets[split(target || '', '/')[0]];
+function first(config, kind) {
+	let sid;
+	uci.foreach(config, kind, item => { if (!sid) sid = item['.name']; });
+	if (sid) return sid;
+	if (uci.get_all(config, kind) || !uci.set(config, kind, kind)) die(`Cannot create ${config}.${kind}`);
+	return kind;
+}
+if (defaults?.network && uci.get('router-tool', 'main', 'steering_defaults_done') != '1') {
+	let sid = first('network', 'globals');
+	for (let key, value in defaults.network)
+		if (uci.get('network', sid, key) == null) set('network', sid, key, value);
+	set('router-tool', 'main', 'steering_defaults_done', '1');
+}
+if (defaults?.firewall && uci.get('router-tool', 'main', 'offload_defaults_done') != '1') {
+	let sid = first('firewall', 'defaults');
+	if (uci.get('firewall', sid, 'flow_offloading') == null && uci.get('firewall', sid, 'flow_offloading_hw') == null)
+		for (let key, value in defaults.firewall) set('firewall', sid, key, value);
+	set('router-tool', 'main', 'offload_defaults_done', '1');
+}
+
 // Retire the old uplink-name restriction once, without changing manual filters
 // or teaching the regular save/interface-event paths about legacy defaults.
 let saved = uci.get('router-tool', 'main', 'state');
+let ap_mode = uci.get('router-tool', 'main', 'ap_mode') == '1';
 let ap_text = uci.get('router-tool', 'main', 'ap_state');
-let ap = ap_text ? read_snapshot(ap_text, 'ap', true) : null;
-if (ap && exists(ap, 'dhcpv4_defaults')) {
-	delete ap.dhcpv4_defaults;
-	uci.set('router-tool', 'main', 'ap_state', sprintf('%J', ap));
-}
-if (saved) {
-	let state = read_snapshot(saved, uci.get('router-tool', 'main', 'auto_role'), true);
+let ap = ap_text ? load(ap_text, 'ap') : null;
+let state = saved ? load(saved, uci.get('router-tool', 'main', 'auto_role')) : null;
+if (state?.version === 1) {
 	let owned = tracked_option(state, 'network', 'lan', 'ip6class');
 	let legacy = [ 'wan6', 'local' ];
 	let changed = false;
 	if (owned && !owned.custom && equal(owned.expected, legacy)) {
-		if (uci.get('router-tool', 'main', 'ap_mode') == '1') {
+		if (ap_mode) {
 			// The routed value is saved in the AP snapshot, not the active LAN.
 			// Updating only that value also preserves edits made while in AP mode.
 			for (let option in ap?.options || [])
@@ -85,7 +151,6 @@ if (saved) {
 					option.value = null;
 					changed = true;
 				}
-			if (changed) uci.set('router-tool', 'main', 'ap_state', sprintf('%J', ap));
 		}
 		else if (uci.get_all('network', 'lan')?.['.type'] == 'interface' &&
 			equal(uci.get('network', 'lan', 'ip6class'), legacy)) {
@@ -103,58 +168,63 @@ if (saved) {
 	}
 	// Normalize historical routed snapshots once. Predict AP restoration in
 	// memory so active AP settings never become the routed ownership baseline.
-	let normalized = !exists(state, 'lan') || !exists(state, 'proto') ||
-		!exists(state, 'manual_lan') || exists(state, 'dhcpv4_defaults') || length(state.created);
-	if (normalized) {
-		if (uci.get('router-tool', 'main', 'ap_mode') == '1' && !ap)
-			die('Cannot migrate routed metadata while the AP restoration snapshot is missing');
-		let configs = configuration(uci);
-		if (uci.get('router-tool', 'main', 'ap_mode') == '1' && ap) {
-			for (let option in ap.options) {
-				let section = configs[option.config]?.[option.sid];
-				if (!section || section['.type'] != option.type || !option_equal(option, section[option.key], option.expected)) continue;
-				if (option.value == null) delete section[option.key];
-				else section[option.key] = option.value;
-			}
-			for (let section in ap.created)
-				if (equal(section_values(configs[section.config]?.[section.sid]), section.values))
-					delete configs[section.config][section.sid];
+	if (ap_mode && !ap)
+		die('Cannot migrate routed metadata while the AP restoration snapshot is missing');
+	let configs = configuration(uci);
+	if (ap_mode) {
+		for (let option in ap.options) {
+			let section = configs[option.config]?.[option.sid];
+			if (!section || section['.type'] != option.type || !option_equal(option, section[option.key], option.expected)) continue;
+			if (option.value == null) delete section[option.key];
+			else section[option.key] = option.value;
 		}
-		function value(config, sid, key) { return configs[config]?.[sid]?.[key]; }
-		if (!exists(state, 'lan')) {
-			let context = {}, known = true;
-			for (let key in [ 'proto', 'ipaddr', 'netmask' ]) {
-				let option = tracked_option(state, 'network', 'lan', key);
-				if (!option) known = false;
-				context[key] = option ? option.expected : value('network', 'lan', key);
-			}
-			state.lan = context;
-			if (!known) state.manual_lan = true;
-		}
-		if (!exists(state, 'manual_lan')) state.manual_lan = false;
-		if (!equal(state.lan, { proto: value('network', 'lan', 'proto'), ipaddr: value('network', 'lan', 'ipaddr'), netmask: value('network', 'lan', 'netmask') })) state.manual_lan = true;
-		if (!exists(state, 'proto')) {
-			let protocol = tracked_option(state, 'network', 'wan', 'proto');
-			state.proto = protocol ? protocol.expected : value('network', 'wan', 'proto');
-		}
-		for (let section in state.created) {
-			let current = configs[section.config]?.[section.sid];
-			if (current && current['.type'] != section.type) die(`Cannot migrate retyped section ${section.config}.${section.sid}`);
-			let values = section_values(current);
-			for (let key in uniq([ ...keys(section.values), ...keys(values) ])) {
-				let option = { config: section.config, sid: section.sid, type: section.type, key, expected: values[key] };
-				if (!option_equal(option, section.values[key], values[key])) option.custom = true;
-				push(state.options, option);
-			}
-		}
-		state.created = [];
-		delete state.dhcpv4_defaults;
+		for (let section in ap.created)
+			if (equal(section_values(configs[section.config]?.[section.sid]), section.values))
+				delete configs[section.config][section.sid];
 	}
-	if (changed || normalized) {
-		let text = sprintf('%J', state);
-		read_snapshot(text, state.mode);
-		uci.set('router-tool', 'main', 'state', text);
+	function value(config, sid, key) { return configs[config]?.[sid]?.[key]; }
+	if (!exists(state, 'lan')) {
+		let context = {}, known = true;
+		for (let key in [ 'proto', 'ipaddr', 'netmask' ]) {
+			let option = tracked_option(state, 'network', 'lan', key);
+			if (!option) known = false;
+			context[key] = option ? option.expected : value('network', 'lan', key);
+		}
+		state.lan = context;
+		if (!known) state.manual_lan = true;
 	}
+	if (!exists(state, 'manual_lan')) state.manual_lan = false;
+	if (!equal(state.lan, { proto: value('network', 'lan', 'proto'), ipaddr: value('network', 'lan', 'ipaddr'), netmask: value('network', 'lan', 'netmask') })) state.manual_lan = true;
+	if (!exists(state, 'proto')) {
+		let protocol = tracked_option(state, 'network', wans[0], 'proto');
+		state.proto = protocol ? protocol.expected : value('network', wans[0], 'proto');
+	}
+	for (let section in state.created) {
+		let current = configs[section.config]?.[section.sid];
+		if (current && current['.type'] != section.type) die(`Cannot migrate retyped section ${section.config}.${section.sid}`);
+		let values = section_values(current);
+		for (let key in uniq([ ...keys(section.values), ...keys(values) ])) {
+			let option = { config: section.config, sid: section.sid, type: section.type, key, expected: values[key] };
+			if (!option_equal(option, section.values[key], values[key])) option.custom = true;
+			push(state.options, option);
+		}
+	}
+	state.created = [];
+	if (!exists(state, 'checked_wans')) state.checked_wans = state.subnet_done ? [ wans[0] ] : [];
+	delete state.subnet_done;
+	delete state.dhcpv4_defaults;
+	state.version = 2;
+	let text = sprintf('%J', state);
+	read_snapshot(text, state.mode);
+	set('router-tool', 'main', 'state', text);
+}
+
+if (ap) {
+	ap.version = 2;
+	delete ap.subnet_done;
+	delete ap.dhcpv4_defaults;
+	let text = sprintf('%J', ap);
+	if (text != ap_text) set('router-tool', 'main', 'ap_state', text);
 }
 
 let pending = transaction(uci, before);

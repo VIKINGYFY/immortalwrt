@@ -137,16 +137,13 @@ function readSnapshot(option, mode) {
 		const validValue = v => v == null || typeof v == 'string' || Array.isArray(v) && v.every(x => typeof x == 'string');
 		const validSection = s => s && [ 'network', 'dhcp', 'firewall', 'wireless' ].includes(s.config) && typeof s.sid == 'string' && s.sid.length && typeof s.type == 'string' && s.type.length;
 		const seen = new Set();
-		if (state?.version != 1 || ![ 'main', 'sub', 'ap' ].includes(mode) || state.mode != mode || typeof state.subnet_done != 'boolean' ||
-			(Object.hasOwn(state, 'manual_lan') && typeof state.manual_lan != 'boolean') ||
-			(Object.hasOwn(state, 'checked_wans') && (!Array.isArray(state.checked_wans) || state.checked_wans.some(name => typeof name != 'string'))) ||
-			(Object.hasOwn(state, 'dhcpv4_defaults') && typeof state.dhcpv4_defaults != 'boolean') ||
-			(Object.hasOwn(state, 'proto') && state.proto != null && typeof state.proto != 'string') ||
-			(Object.hasOwn(state, 'lan') && (!state.lan || Array.isArray(state.lan) || typeof state.lan != 'object' ||
-				Object.keys(state.lan).some(key => ![ 'proto', 'ipaddr', 'netmask' ].includes(key)) || !Object.values(state.lan).every(validValue))) ||
+		if (state?.version !== 2 || ![ 'main', 'sub', 'ap' ].includes(mode) || state.mode != mode ||
 			!Array.isArray(state.options) || !Array.isArray(state.created) || !state.options.length && !state.created.length) return null;
-		if (Object.hasOwn(state, 'dhcpv4_defaults') || mode != 'ap' &&
-			(!state.lan || typeof state.lan != 'object' || !Object.hasOwn(state, 'proto') || typeof state.manual_lan != 'boolean' || state.created.length)) return null;
+		if (mode != 'ap' && (typeof state.manual_lan != 'boolean' || !Array.isArray(state.checked_wans) ||
+			state.checked_wans.some(name => typeof name != 'string') || !Object.hasOwn(state, 'proto') ||
+			state.proto != null && typeof state.proto != 'string' || state.created.length ||
+			!state.lan || Array.isArray(state.lan) || typeof state.lan != 'object' ||
+			Object.keys(state.lan).some(key => ![ 'proto', 'ipaddr', 'netmask' ].includes(key)) || !Object.values(state.lan).every(validValue))) return null;
 		for (const s of state.created) {
 			const id = `${s.config}/${s.sid}`;
 			if (!validSection(s) || !s.values || Array.isArray(s.values) || typeof s.values != 'object' || !Object.values(s.values).every(validValue) || seen.has(id)) return null;
@@ -284,7 +281,7 @@ function topology(context) {
 	const bridge = bridgeId ? uci.get('network', bridgeId) : null;
 	const bridgeName = bridge ? device : 'br-lan';
 	const names = wanNames(context.board);
-	const devices = names.map(name => uci.get('network', name, 'device') || boardPorts(context.board, name)[0]);
+	const devices = names.map(name => uci.get('network', name, 'device'));
 	const uplinks = names.flatMap(name => [ name, wan6Name(name) ]);
 	const ports = bridge ? L.toArray(uci.get('network', bridge['.name'], 'ports')) :
 		boardPorts(context.board, 'lan').concat(device != bridgeName ? [ device ] : []);
@@ -303,14 +300,16 @@ function validateAp(topo, context) {
 	const vlanOnManagedDevice = name => typeof name == 'string' && managed.some(port => name.startsWith(port + '.'));
 	const links = (type, option) => uci.sections('network', type).flatMap(section =>
 		L.toArray(uci.get('network', section['.name'], option)).map(device => [ section['.name'], device ]));
-	const dependent = links('interface', 'device').concat(links('interface', 'ifname'))
+	const dependent = links('interface', 'device')
 		.find(([ name, device ]) => vlanOnManagedDevice(device) ||
 			!interfaces.includes(name) && interfaces.some(n => device == '@' + n));
 	const vlan = devices.find(section => [ '8021q', '8021ad', 'vlan' ].includes(section.type) &&
 		[ section.ifname, section.device ].some(device => managed.includes(device) || vlanOnManagedDevice(device)));
 	if (dependent || vlan)
 		throw new Error(_('Automatic AP conversion conflicts with network section:') + ' ' + (dependent?.[0] ?? vlan['.name']));
-	if (uci.sections('network', 'switch').length || uci.sections('network', 'switch_vlan').length ||
+	if (uci.sections('network', 'interface').some(s => s.ifname && (interfaces.includes(s['.name']) ||
+		L.toArray(s.ifname).some(name => managed.includes(name) || vlanOnManagedDevice(name)))) ||
+		uci.sections('network', 'switch').length || uci.sections('network', 'switch_vlan').length ||
 		uci.sections('network', 'bridge-vlan').some(s => s.device == topo.bridgeName) ||
 		devices.some(s => s.name != topo.bridgeName && L.toArray(s.ports).some(port => topo.ports.includes(port))) ||
 		devices.some(s => topo.ports.includes(s.name) && s.type && ![ '8023', 'ethernet' ].includes(s.type)) ||
@@ -363,7 +362,7 @@ function enableAp(context) {
 	const topo = topology(context);
 	validateAp(topo, context);
 	console.info(`[router-tool] Preparing AP mode on ${topo.bridgeName}; Ethernet ports: ${topo.ports.join(' ')}`);
-	const state = { version: 1, mode: 'ap', options: [], created: [], subnet_done: true };
+	const state = { version: 2, mode: 'ap', options: [], created: [] };
 	recorder = state;
 	try {
 		const management6 = topo.uplinks[1];
@@ -376,7 +375,7 @@ function enableAp(context) {
 		const managed = new Set([ 'lan', ...topo.uplinks ]);
 		for (const section of uci.sections('network', 'interface')) {
 			const name = section['.name'];
-			const devices = L.toArray(uci.get('network', name, 'device') || uci.get('network', name, 'ifname'));
+			const devices = L.toArray(uci.get('network', name, 'device'));
 			if (!managed.has(name) && devices.some(device => topo.ports.includes(device))) {
 				setOptions('network', name, { disabled: '1', auto: '0' });
 				managed.add(name);
@@ -579,22 +578,10 @@ return baseclass.extend({
 	},
 
 	addAcsChannelList(section) {
-		const options = [ 'channels', 'channel_list', 'chanlist' ];
 		const list = section.taboption('advanced', form.Value, 'channels', _('ACS channel list'),
 			_('Separate channels with spaces. Use a hyphen for a range. Leave empty to use every channel compatible with the selected bandwidth.'));
 		list.placeholder = '36 40 44 48';
-		list.load = sid => {
-			const value = options.map(name => uci.get('wireless', sid, name)).find(value => value != null);
-			return value == null ? null : L.toArray(value).join(' ').trim().replace(/[ ,\t]+/g, ' ');
-		};
-		list.write = (sid, value) => {
-			uci.set('wireless', sid, 'channels', value.trim());
-			for (const name of options.slice(1)) uci.unset('wireless', sid, name);
-		};
-		list.remove = sid => {
-			if (list.cfgvalue(sid))
-				for (const name of options) uci.unset('wireless', sid, name);
-		};
+		list.write = (sid, value) => uci.set('wireless', sid, 'channels', value.trim());
 		list.validate = (section_id, value) => {
 			const text = value?.trim();
 			if (!text) return true;
