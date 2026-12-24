@@ -21,24 +21,24 @@ function formatReading(value, digits, unit) {
 
 function statusError(error) {
 	if (error === 'chip-no-response')
-		return _('PoE chip unresponsive');
+		return _('PoE chip unresponsive', 'poe-controller');
 	if (error === 'initialization-failed')
-		return _('PoE initialization failed');
+		return _('PoE initialization failed', 'poe-controller');
 	if (error === 'firmware-missing')
-		return _('PoE controller firmware missing');
-	return _('PoE status read failed');
+		return _('PoE controller firmware missing', 'poe-controller');
+	return _('PoE status read failed', 'poe-controller');
 }
 
 function controllerSummary(status) {
 	if (!status)
-		return _('Unable to read PoE status. The controller may be unavailable or still initializing.');
+		return _('Unable to read PoE status. The controller may be unavailable or still initializing.', 'poe-controller');
 	const chip = status.controller || '--';
 	if (status.status_error) {
-		const message = _('PoE controller: %s, %s.').format(chip, statusError(status.status_error));
+		const message = _('PoE controller: %s, %s.', 'poe-controller').format(chip, statusError(status.status_error));
 		return status.init_failed ? message + ' ' +
-			_('PoE initialization will not retry automatically until reboot.') : message;
+			_('PoE initialization will not retry automatically until reboot.', 'poe-controller') : message;
 	}
-	return _('PoE controller: %s, input voltage: %s, output current: %s, output power: %s').format(
+	return _('PoE controller: %s, input voltage: %s, output current: %s, output power: %s', 'poe-controller').format(
 		chip, formatReading(status.input_mv, 2, 'V'),
 		formatReading(status.current_ua, 3, 'mA'),
 		formatReading(status.power_mw, 2, 'W'));
@@ -48,14 +48,14 @@ function powerState(port, error) {
 	if (error)
 		return [ statusError(error), ' poe-controller-red' ];
 	if (!port)
-		return [ _('PoE unknown'), '' ];
+		return [ _('PoE unknown', 'poe-controller'), '' ];
 	if (port.powered && port.power_good && port.mode !== 'shutdown')
-		return [ _('PoE power good'), ' poe-controller-green' ];
+		return [ _('PoE power good', 'poe-controller'), ' poe-controller-green' ];
 	if (port.powered || port.power_good)
-		return [ _('PoE power fault'), ' poe-controller-red' ];
+		return [ _('PoE power fault', 'poe-controller'), ' poe-controller-red' ];
 	if (port.mode === 'shutdown')
-		return [ _('PoE power off'), ' poe-controller-orange' ];
-	return [ _('PoE not powered'), '' ];
+		return [ _('PoE power off', 'poe-controller'), ' poe-controller-orange' ];
+	return [ _('PoE not powered', 'poe-controller'), '' ];
 }
 
 return view.extend({
@@ -69,44 +69,25 @@ return view.extend({
 		let logGeneration = 0, clearingLog = false;
 		let rows = [];
 		const ports = status?.ports ?? [];
-		const m = new form.Map('poe-controller', _('PoE Control'));
+		const m = new form.Map('poe-controller', _('PoE Control', 'poe-controller'));
 		const s = m.section(form.NamedSection, 'main', 'poe');
 		s.anonymous = true;
 
-		const enabled = s.option(form.Flag, 'enabled', _('Enable PoE'));
+		const enabled = s.option(form.Flag, 'enabled', _('Enable PoE', 'poe-controller'));
 		enabled.rmempty = false;
 		enabled.default = '1';
 
 		const outputs = ports.map(function(port) {
 			const option = 'port_lan%d'.format(port.port);
-			const lan = 'lan%d'.format(port.port);
-			const o = s.option(form.ListValue, option, _('PoE output'));
-			o.value('1', _('PoE output enabled'));
-			o.value('0', _('PoE output disabled'));
+			const o = s.option(form.ListValue, option, _('PoE output', 'poe-controller'));
+			o.value('1', _('PoE output enabled', 'poe-controller'));
+			o.value('0', _('PoE output disabled', 'poe-controller'));
 			o.rmempty = false;
 			o.default = '1';
-			o.cfgvalue = function(section_id) {
-				const disabled = L.toArray(uci.get('poe-controller', section_id, 'disabled_ports'));
-				if (disabled.indexOf(lan) !== -1)
-					return '0';
-				return uci.get('poe-controller', section_id, option) || '1';
-			};
-			o.write = function(section_id, value) {
-				// Migrate this port's legacy disable entry only when saving a change.
-				const disabled = L.toArray(uci.get('poe-controller', section_id, 'disabled_ports'));
-				if (disabled.indexOf(lan) !== -1) {
-					const remaining = disabled.filter(name => name !== lan);
-					if (remaining.length)
-						uci.set('poe-controller', section_id, 'disabled_ports', remaining);
-					else
-						uci.unset('poe-controller', section_id, 'disabled_ports');
-				}
-				return uci.set('poe-controller', section_id, option, value);
-			};
 			return o;
 		});
 
-		const debug = s.option(form.Flag, 'debug', _('PoE debug logging'));
+		const debug = s.option(form.Flag, 'debug', _('PoE debug logging', 'poe-controller'));
 		debug.rmempty = false;
 		debug.default = '0';
 
@@ -134,10 +115,10 @@ return view.extend({
 			logGeneration++;
 			return fs.exec(clearLogCommand, []).then(function(result) {
 				if (result.code !== 0)
-					throw new Error(result.stderr || _('PoE log clear failed.'));
+					throw new Error(result.stderr || _('PoE log clear failed.', 'poe-controller'));
 				logNode.value = '';
 			}).catch(function(error) {
-				ui.addNotification(null, E('p', {}, _('Unable to clear PoE log: %s').format(error.message)));
+				ui.addNotification(null, E('p', {}, _('Unable to clear PoE log: %s', 'poe-controller').format(error.message)));
 			}).finally(function() {
 				clearingLog = false;
 				button.disabled = m.readonly;
@@ -149,21 +130,21 @@ return view.extend({
 			if (!summaryNode)
 				return;
 			dom.content(summaryNode, [ controllerSummary(status) +
-				(status && status.enabled === null ? ' · ' + _('Invalid configuration') : '') ]);
+				(status && status.enabled === null ? ' · ' + _('Invalid configuration', 'poe-controller') : '') ]);
 			rows.forEach(function(row) {
 				const port = status && (status.ports || []).find(p => p.port === row.port);
 				row.link.className = 'td' + (port && port.connected === true ? ' poe-controller-blue' : '');
 				const [powerText, powerColor] = powerState(port, status && status.status_error);
 				row.state.className = 'td' + powerColor;
-				dom.content(row.link, [ port && port.connected === true ? _('PoE LAN link connected') :
-					port && port.connected === false ? _('PoE LAN link disconnected') : _('PoE unknown') ]);
+				dom.content(row.link, [ port && port.connected === true ? _('PoE LAN link connected', 'poe-controller') :
+					port && port.connected === false ? _('PoE LAN link disconnected', 'poe-controller') : _('PoE unknown', 'poe-controller') ]);
 				const protocol = port && port.protocol;
-				const unconfirmed = protocol === 'unconfirmed' || protocol === 'PoE (unconfirmed)';
+				const unconfirmed = protocol === 'unconfirmed';
 				let label = protocol || '--';
 				if (unconfirmed)
-					label = _('PoE protocol unconfirmed');
+					label = _('PoE protocol unconfirmed', 'poe-controller');
 				else if (protocol === '802.3af/at')
-					label = _('802.3af/at (class unknown)');
+					label = _('802.3af/at (class unknown)', 'poe-controller');
 				else if ((protocol === '802.3af' || protocol === '802.3at') && port.pd_class != null)
 					label = '%s (Class %s)'.format(protocol, port.pd_class);
 				row.protocol.className = 'td' + (protocol && !unconfirmed ? ' poe-controller-green' : '');
@@ -182,21 +163,21 @@ return view.extend({
 				enabled.render(0, 'main'), debug.render(1, 'main'),
 				...outputs.map((o, i) => o.render(i + 2, 'main', true))
 			]).then(function(nodes) {
-				const headers = [ _('PoE LAN port'), _('PoE LAN link status'), _('PoE output'),
-					_('PoE status'), _('PoE power'), _('PoE protocol') ]
+				const headers = [ _('PoE LAN port', 'poe-controller'), _('PoE LAN link status', 'poe-controller'), _('PoE output', 'poe-controller'),
+					_('PoE status', 'poe-controller'), _('PoE power', 'poe-controller'), _('PoE protocol', 'poe-controller') ]
 					.map(title => E('th', { 'class': 'th' }, [ title ]));
 				const table = E('table', { 'class': 'table cbi-section-table poe-controller-ports' }, [
 					E('tr', { 'class': 'tr table-titles' }, headers)
 				]);
 				rows = ports.map(function(port, i) {
 					const row = { port: port.port };
-					[ [ 'link', _('PoE LAN link status') ], [ 'state', _('PoE status') ],
-						[ 'power', _('PoE power') ],
-						[ 'protocol', _('PoE protocol') ] ].forEach(function(cell) {
+					[ [ 'link', _('PoE LAN link status', 'poe-controller') ], [ 'state', _('PoE status', 'poe-controller') ],
+						[ 'power', _('PoE power', 'poe-controller') ],
+						[ 'protocol', _('PoE protocol', 'poe-controller') ] ].forEach(function(cell) {
 						row[cell[0]] = E('td', { 'class': 'td', 'data-title': cell[1] });
 					});
 					table.appendChild(E('tr', { 'class': 'tr' }, [
-						E('td', { 'class': 'td', 'data-title': _('PoE LAN port') }, [ 'LAN%d'.format(port.port) ]),
+						E('td', { 'class': 'td', 'data-title': _('PoE LAN port', 'poe-controller') }, [ 'LAN%d'.format(port.port) ]),
 						row.link, nodes[i + 2], row.state, row.power, row.protocol
 					]));
 					return row;
@@ -209,7 +190,7 @@ return view.extend({
 				const clear = E('button', {
 					'type': 'button', 'class': 'cbi-button cbi-button-action',
 					'disabled': m.readonly || null, 'click': clearLog
-				}, [ _('Clear PoE log') ]);
+				}, [ _('Clear PoE log', 'poe-controller') ]);
 				nodes[1].classList.add('poe-controller-debug');
 				updateTelemetry();
 				updateLog();
@@ -218,7 +199,7 @@ return view.extend({
 					E('div', { 'class': 'cbi-section' }, [ summaryNode, table ]),
 					E('div', { 'class': 'cbi-section', 'id': 'poe-controller-log' }, [
 						E('div', { 'class': 'poe-controller-log-header' }, [
-						E('h3', {}, [ _('PoE log') ]), clear, nodes[1]
+						E('h3', {}, [ _('PoE log', 'poe-controller') ]), clear, nodes[1]
 						]), logNode
 					])
 				]);
