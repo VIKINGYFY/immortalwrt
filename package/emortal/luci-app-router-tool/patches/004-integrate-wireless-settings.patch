@@ -1,13 +1,16 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Thu, 24 Dec 2026 02:29:24 +0800
-Subject: [PATCH] luci-app-router-tool: render wireless drafts and status with ui.itemlist
+Date: Fri, 25 Dec 2026 02:06:25 +0800
+Subject: [PATCH] luci-app-router-tool: preserve wireless drafts and show per-radio status
 
-Track wireless form saves through the existing UCI baseline. Display the
-radio and network status once below the channel. Show current standard,
-region, and transmit power beneath the BSSID after the interface is up.
-Check ACS syntax in the form and keep an absent cell density implicit.
+Track wireless form saves through the UCI baseline. Display radio and
+network status with ui.itemlist and show the active standard, region
+and transmit power beneath the BSSID. Check ACS syntax in the form
+and keep an absent cell density implicit.
+Skip rows missing from a poll while the radio is being reconfigured.
 
-Use ui.itemlist for wireless status and draft previews.
+Keep the configured band and channel when a regulatory change removes
+the available frequencies. This lets the user change the country back
+without clearing the frequency settings or enabling a blocked channel.
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
@@ -110,18 +113,95 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  function render_modal_status(node, radioNet) {
-@@ -644,6 +630,10 @@
+@@ -438,30 +424,33 @@
+ 				]
+ 			};
+ 
+-			// Define available bands for widget selection based on channel availability
+-			// AX and BE are available on 2/5/6G bands
++			// A country with no permitted channels must still be editable.
++			const configuredBand = uci.get('wireless', section_id, 'band');
++			const hasBand = band => band == configuredBand ||
++				this.channels[band].length > (band == '60g' ? 0 : 3);
++
+ 			this.bands = {
+ 				'': [
+-					'2g', '2.4 GHz', { available: this.channels['2g'].length > 3 },
+-					'5g', '5 GHz', { available: this.channels['5g'].length > 3 },
+-					'60g', '60 GHz', { available: this.channels['60g'].length > 0 }
++					'2g', '2.4 GHz', { available: hasBand('2g') },
++					'5g', '5 GHz', { available: hasBand('5g') },
++					'60g', '60 GHz', { available: hasBand('60g') }
+ 				],
+ 				'n': [
+-					'2g', '2.4 GHz', { available: this.channels['2g'].length > 3 },
+-					'5g', '5 GHz', { available: this.channels['5g'].length > 3 }
++					'2g', '2.4 GHz', { available: hasBand('2g') },
++					'5g', '5 GHz', { available: hasBand('5g') }
+ 				],
+ 				'ac': [
+ 					'5g', '5 GHz', { available: true }
+ 				],
+ 				'ax': [
+-					'2g', '2.4 GHz', { available: this.channels['2g'].length > 3 },
+-					'5g', '5 GHz', { available: this.channels['5g'].length > 3 },
+-					'6g', '6 GHz', { available: this.channels['6g'].length > 3 }
++					'2g', '2.4 GHz', { available: hasBand('2g') },
++					'5g', '5 GHz', { available: hasBand('5g') },
++					'6g', '6 GHz', { available: hasBand('6g') }
+ 				],
+ 				'be': [
+-					'2g', '2.4 GHz', { available: this.channels['2g'].length > 3 },
+-					'5g', '5 GHz', { available: this.channels['5g'].length > 3 },
+-					'6g', '6 GHz', { available: this.channels['6g'].length > 3 }
++					'2g', '2.4 GHz', { available: hasBand('2g') },
++					'5g', '5 GHz', { available: hasBand('5g') },
++					'6g', '6 GHz', { available: hasBand('6g') }
+ 				]
+ 			};
+ 		}, this));
+@@ -512,8 +501,10 @@
+ 		const restricted_chan = elem.querySelector('.restricted_channel');
+ 		const channels = this.channels[band.value];
+ 
+-		if (chan.selectedIndex < 0)
++		if (chan.selectedIndex < 0 || chan.options[chan.selectedIndex].disabled) {
++			restricted_chan.style.display = 'none';
+ 			return;
++		}
+ 
+ 		const no_outdoor = channels[(chan.selectedIndex*3)+2].no_outdoor;
+ 		restricted_chan.style.display = no_outdoor ? '': 'none';
+@@ -569,6 +560,10 @@
+ 		this.toggleWifiBand(elem);
+ 
+ 		bwdt.value = htval;
++		if (chval && band.value == bandval && !Array.from(chan.options).some(o => o.value == chval)) {
++			chan.add(E('option', { value: chval, disabled: true }, [ chval ]));
++			chan.parentNode.style.display = '';
++		}
+ 		chan.value = chval ?? (chan.options[0] ? chan.options[0].value : 'auto');
+ 
+ 		this.checkWifiChannelRestriction(elem);
+@@ -644,6 +639,10 @@
  	},
  
  	write: function(section_id, value) {
 +		const old = this.cfgvalue(section_id);
-+		if (value.some((option, index) => option != old[index]))
++		if (value[0] != old[0] || value[1] != old[1])
 +			uci.unset('wireless', section_id, 'auto_htmode');
 +
  		uci.set('wireless', section_id, 'htmode', value[0] || null);
  
  		this.useBandOption ?
-@@ -741,11 +731,12 @@
+@@ -736,16 +735,18 @@
+ 			const badge = row.querySelector('[data-name="_badge"] > div');
+ 			const stat = row.querySelector('[data-name="_stat"]');
+ 			const btns = row.querySelectorAll('.cbi-section-actions button');
+-			if (btns.length < 3) return;
++			// The form can outlive an interface while a radio is being reconfigured.
++			if (btns.length < 3 || (!radioDev && !radioNet)) return;
+ 			const busy = btns[0].classList.contains('spinning') || btns[1].classList.contains('spinning') || btns[2].classList.contains('spinning');
  
  			if (radioDev) {
  				dom.content(badge, render_radio_badge(radioDev));
@@ -136,7 +216,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			}
  
  			if (stat.hasAttribute('restart'))
-@@ -919,6 +910,7 @@
+@@ -919,6 +920,7 @@
  		let m, s, o;
  
  		m = new form.Map('wireless');
@@ -144,7 +224,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		m.chain('network');
  		m.chain('firewall');
  
-@@ -1030,6 +1022,7 @@
+@@ -1030,6 +1032,7 @@
  		};
  
  		s.addModalOptions = function(s) {
@@ -152,7 +232,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			return network.getWifiNetwork(s.section).then(function(radioNet) {
  				const hwtype = uci.get('wireless', radioNet.getWifiDeviceName(), 'type');
  				const have_mesh = L.hasSystemFeature('hostapd', 'mesh') || L.hasSystemFeature('wpasupplicant', 'mesh');
-@@ -1072,11 +1065,14 @@
+@@ -1072,11 +1075,14 @@
  					o = ss.taboption('general', CBIWifiCountryValue, 'country', _('Country Code'));
  					o.wifiNetwork = radioNet;
  
@@ -167,7 +247,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  					o = ss.taboption('advanced', form.Value, 'distance', _('Distance Optimization'), _('Distance to farthest network member in meters. Set only for distances above one kilometer; otherwise it is harmful.'));
  					o.datatype = 'or(range(0,114750),"auto")';
-@@ -2545,6 +2541,7 @@
+@@ -2545,6 +2551,7 @@
  			if (this.pollFn)
  				poll.remove(this.pollFn);
  			const m2 = new form.Map('wireless');
@@ -175,7 +255,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			const s2 = m2.section(form.NamedSection, '_new_');
  			const enc = L.isObject(bss.encryption) ? bss.encryption : null;
  			const is_wep = (enc && Array.isArray(enc.wep));
-@@ -2724,6 +2721,10 @@
+@@ -2724,6 +2731,10 @@
  						data.push(zones);
  						return data;
  					}, network, zones))
