@@ -35,7 +35,7 @@ return baseclass.extend({
 
 	addGlobal(section) {
 		const o = section.option(form.Flag, 'fullcone', _('Fullcone NAT'));
-		o.default = '1';
+		o.default = '0';
 		o.rmempty = false;
 		return o;
 	},

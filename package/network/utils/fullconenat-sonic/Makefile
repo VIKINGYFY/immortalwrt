@@ -3,7 +3,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=fullconenat-sonic
-PKG_VERSION:=20261116
+PKG_VERSION:=20261224
 PKG_RELEASE:=1
 
 PKG_URL:=https://github.com/mufeng05/openwrt-sonic-fullcone
@@ -39,6 +39,8 @@ endef
 
 define Package/fullconenat-sonic/install
 	$(INSTALL_DIR) $(1)/usr/share/fullconenat-sonic
+	$(INSTALL_DIR) $(1)/etc/uci-defaults
+	$(INSTALL_BIN) ./files/90-fullconenat-sonic $(1)/etc/uci-defaults/
 	echo '$(SONIC_SOURCE_VERSION)' > $(1)/usr/share/fullconenat-sonic/version
 endef
 

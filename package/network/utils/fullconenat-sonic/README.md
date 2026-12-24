@@ -55,8 +55,7 @@ the common LuCI rules; no custom translation or refresh commands are needed.
 The copied view removes legacy fullcone controls and uses the SONiC helper.
 The original feed and its feature probe remain unchanged.
 
-Both legacy `fullconenat-nft` and `fullconenat` source packages are removed.
-The package rejects installation alongside their old binary packages.
+The package conflicts with the separate legacy fullcone kernel modules.
 For APK builds this is also encoded as negative dependencies, since this
 tree's APK packer does not translate `CONFLICTS` into package metadata.
 `CONFIG_NF_NAT_FULLCONE` enables the SONiC core and frontends through normal
@@ -98,10 +97,11 @@ reach an existing fullcone mapping without a destination restriction;
 ordinary NAT bindings are not exposed by that lookup. Explicit port
 forwards run first. The default translated port range is `1024-65535`.
 The kernel also checks endpoint reservations when no range is supplied.
-If the nft expression or range attributes are unavailable, fw4 disables
-fullcone and generates ordinary masquerade rules. fw3 uses the `FULLCONE`
-iptables target in both PREROUTING and POSTROUTING, and probes its kernel
-availability before generating rules. fw3 itself generates IPv4 masquerade
+fw4 submits enabled fullcone rules in the atomic nft batch. If the expression
+or port range is unsupported, the batch fails and a reload preserves the
+active rules. fw3 checks the `FULLCONE` target before changing IPv4 rules.
+An unavailable target fails the requested operation. To use ordinary
+masquerading explicitly, disable the fullcone switch. fw3 itself generates IPv4 masquerade
 only. Its UI reflects that scope. The iptables target supports both families;
 IPv6 rules can be added with `ip6tables` and `kmod-ipt-nat6`:
 
@@ -116,11 +116,12 @@ no separate iptables extension package is needed.
 The nft expression supports `ip`, `ip6` and `inet` NAT tables, including
 JSON rule import/export through the patched nftables package.
 
-Existing firewall configurations remain under package-manager conffile
-handling. Upgrades from the old global-only switch require enabling the
-zone switch. The LuCI package carries a one-time uci-defaults migration that
-maps an enabled legacy `fullcone6` value to `fullcone` when needed and then
-removes the obsolete option; the normal settings page has no legacy fallback.
+The backend installs `90-fullconenat-sonic` in `/etc/uci-defaults` for both
+headless and LuCI systems. It seeds missing global and masquerading WAN
+switches, imports an enabled `fullcone6` when the current option is absent,
+and removes obsolete settings and snapshots. It preserves explicit fullcone
+choices and never enables IPv4 or IPv6 masquerading during installation.
+
 The integrated form and its add/edit dialogs use the standard staged save/apply
 flow. Enabling a zone's Fullcone NAT enables IPv4 masquerading. Turning off
 IPv4 masquerading also disables the
@@ -128,10 +129,17 @@ corresponding zone's Fullcone NAT when saving, preserving that mask-off choice.
 IPv6 masquerading and other zones are unaffected. Enabling IPv4 masquerading alone does not enable
 Fullcone NAT. Disabling a zone's Fullcone NAT or the global switch leaves the
 current masquerading settings unchanged; no restore snapshots are kept.
-New zones include the switch, initially off. The same one-time migration script
-enables the global and WAN switches only if absent, enables IPv4 masquerading for
-active zones, and removes the obsolete fullconenat_sonic snapshot configuration.
-The normal form only reads and writes the firewall configuration.
+New zones start with the switch off.
+
+## Interpreting a UDP NAT test
+
+Test mapping and filtering separately using fresh source ports. A fullcone
+gateway reuses the same public endpoint across destinations and passes a
+reply from a previously uncontacted IP and port. Verify this with a controlled
+peer on the WAN side before measuring the entire Internet path. Compare the
+actual uplink address with the mapped address returned by STUN. If another
+NAT translates it, that device can still filter new remote peers. A client
+firewall can also discard packets already delivered to the LAN.
 
 ## Mapping and offload behavior
 
@@ -174,7 +182,7 @@ They use prepared kernel/firewall sources and isolated host fixtures; they do
 not contact a router. The recorded checks cover endpoint isolation, bounded
 allocation, mixed NAT policies, concurrent retirement/reuse, compilation
 without fullcone state, all supported protocols, address restrictions, DNAT
-precedence, unavailable-kernel fallback, IPv4 masquerading coupling, IPv6
+precedence, missing target handling, IPv4 masquerading coupling, IPv6
 independence and idempotent migration.
 
 Compile the affected target modules with the kernel option both on and off,

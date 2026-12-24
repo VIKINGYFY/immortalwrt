@@ -1,0 +1,46 @@
+#!/bin/sh
+# Shared by headless and LuCI installs. The defaults runner removes this
+# script after a successful conversion. Never commit an operator's draft.
+. /lib/functions.sh
+
+[ ! -s /tmp/.uci/firewall ] || exit 1
+config_load firewall || exit 1
+delta="$(mktemp -d /tmp/fullconenat.XXXXXX)" || exit 1
+trap 'rm -rf "$delta"' EXIT
+
+edit() {
+	uci -c "${UCI_CONFIG_DIR:-/etc/config}" -t "$delta" -q "$@" || exit 1
+}
+
+convert() {
+	local sid="$1" type name enabled old masq
+	config_get type "$sid" TYPE
+	config_get enabled "$sid" fullcone
+	config_get old "$sid" fullcone6
+	config_get name "$sid" name
+	config_get_bool masq "$sid" masq 0
+
+	# A missing masq means off, including a zone temporarily in AP mode.
+	# Never turn IPv4 NAT on while importing an IPv6 setting.
+	if [ -z "$enabled" ]; then
+		if [ "$type" = defaults ] || [ "$(get_bool "$old")" = 1 ] ||
+		   { [ "$name" = wan ] && [ "$masq" = 1 ]; }; then
+			edit set "firewall.$sid.fullcone=1"
+		fi
+	fi
+	if uci -c "${UCI_CONFIG_DIR:-/etc/config}" -q get "firewall.$sid.fullcone6" >/dev/null; then
+		edit delete "firewall.$sid.fullcone6"
+	fi
+	if [ "$type" = zone ] && uci -c "${UCI_CONFIG_DIR:-/etc/config}" -q get "firewall.$sid.fullcone_proto" >/dev/null; then
+		edit delete "firewall.$sid.fullcone_proto"
+	fi
+}
+
+config_foreach convert defaults
+config_foreach convert zone
+[ ! -s "$delta/firewall" ] || edit commit firewall
+
+for suffix in '' .apk-new .apk-save; do
+	rm -f "${UCI_CONFIG_DIR:-/etc/config}/fullconenat_sonic$suffix" || exit 1
+done
+exit 0
