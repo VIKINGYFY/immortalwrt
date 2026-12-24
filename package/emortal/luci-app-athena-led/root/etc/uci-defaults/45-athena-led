@@ -1,0 +1,28 @@
+#!/bin/sh
+. /lib/functions.sh
+
+[ ! -s /tmp/.uci/athena_led ] || exit 1
+config_load athena_led || exit 1
+[ "$CONFIG_config_TYPE" = athena_led ] || exit 1
+config_get_bool enabled config enable 0
+delta="$(mktemp -d /tmp/athena.XXXXXX)" || exit 1
+trap 'rm -rf "$delta"' EXIT
+
+seed() {
+	local key="$1" current
+	config_get current config "$key"
+	if [ "$key" = enable ]; then
+		[ "$current" != "$enabled" ] || return 0
+	else
+		[ -z "$current" ] || return 0
+	fi
+	uci -t "$delta" set "athena_led.config.$key=$2" || exit 1
+}
+
+seed enable "$enabled"
+seed seconds 5
+seed lightLevel 5
+seed option 'date timeBlink'
+seed tempFlag 4
+[ ! -s "$delta/athena_led" ] || uci -t "$delta" commit athena_led || exit 1
+exit 0
