@@ -1,0 +1,88 @@
+From: JiaY-shi <shi05275@163.com>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] soc: qcom: expose MDT information for user domains
+
+Provide the loader interface used to prepare boot arguments for WCSS
+user domains.
+
+Split from:
+  2010-03-remoteproc-qcom-wcss-userpd-bootargs.patch - [PATCH] remoteproc: qcom: prepare UserPD boot metadata before loading WCSS
+
+Previous sources (2010-03-remoteproc-qcom-wcss-userpd-bootargs.patch):
+  Split from:
+    2010-02-remoteproc-qcom-secure-wcss-startup-signaling.patch
+  Original-patch: 2010-03-remoteproc-qcom-wcss-refresh-userpd-bootargs.patch
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/soc/qcom/mdt_loader.c
++++ b/drivers/soc/qcom/mdt_loader.c
+@@ -139,6 +139,45 @@
+ EXPORT_SYMBOL_GPL(qcom_mdt_get_size);
+ 
+ /**
++ * qcom_mdt_get_file_size() - acquire the file-backed MDT image span
++ * @fw: firmware object for the MDT header
++ *
++ * Return: file-backed firmware span, or a negative errno on failure.
++ */
++ssize_t qcom_mdt_get_file_size(const struct firmware *fw)
++{
++	const struct elf32_phdr *phdrs;
++	const struct elf32_phdr *phdr;
++	const struct elf32_hdr *ehdr;
++	phys_addr_t min_addr = PHYS_ADDR_MAX;
++	phys_addr_t max_addr = 0;
++	int i;
++
++	if (!mdt_header_valid(fw))
++		return -EINVAL;
++
++	ehdr = (const struct elf32_hdr *)fw->data;
++	phdrs = (const struct elf32_phdr *)(fw->data + ehdr->e_phoff);
++
++	for (i = 0; i < ehdr->e_phnum; i++) {
++		phdr = &phdrs[i];
++
++		if (!mdt_phdr_loadable(phdr))
++			continue;
++
++		if (phdr->p_paddr < min_addr)
++			min_addr = phdr->p_paddr;
++
++		if (phdr->p_filesz &&
++		    phdr->p_paddr + phdr->p_filesz > max_addr)
++			max_addr = phdr->p_paddr + phdr->p_filesz;
++	}
++
++	return min_addr < max_addr ? max_addr - min_addr : -EINVAL;
++}
++EXPORT_SYMBOL_GPL(qcom_mdt_get_file_size);
++
++/**
+  * qcom_mdt_read_metadata() - read header and metadata from mdt or mbn
+  * @fw:		firmware of mdt header or mbn
+  * @data_len:	length of the read metadata blob
+--- a/include/linux/soc/qcom/mdt_loader.h
++++ b/include/linux/soc/qcom/mdt_loader.h
+@@ -15,6 +15,7 @@
+ #if IS_ENABLED(CONFIG_QCOM_MDT_LOADER)
+ 
+ ssize_t qcom_mdt_get_size(const struct firmware *fw);
++ssize_t qcom_mdt_get_file_size(const struct firmware *fw);
+ int qcom_mdt_pas_init(struct device *dev, const struct firmware *fw,
+ 		      const char *fw_name, int pas_id, phys_addr_t mem_phys,
+ 		      struct qcom_scm_pas_metadata *pas_metadata_ctx);
+@@ -36,6 +37,11 @@
+ {
+ 	return -ENODEV;
+ }
++
++static inline ssize_t qcom_mdt_get_file_size(const struct firmware *fw)
++{
++	return -ENODEV;
++}
+ 
+ static inline int qcom_mdt_pas_init(struct device *dev, const struct firmware *fw,
+ 				    const char *fw_name, int pas_id, phys_addr_t mem_phys,

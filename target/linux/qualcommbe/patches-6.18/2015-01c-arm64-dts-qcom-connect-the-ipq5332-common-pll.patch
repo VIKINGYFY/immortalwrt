@@ -1,0 +1,133 @@
+From: Luo Jie <jie.luo@oss.qualcomm.com>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] arm64: dts: qcom: connect the IPQ5332 common PLL
+
+Describe the common PLL and its reference clock for IPQ5332 reference
+boards.
+
+Split from:
+  2015-01-clk-ipq5332-common-pll.patch - [PATCH] clk: qcom: implement IPQ5332 common PLL and reference clock topology
+
+Previous sources (2015-01-clk-ipq5332-common-pll.patch):
+  Merged from:
+    2015-01-dt-bindings-clock-qcom-Add-CMN-PLL-support-for-IPQ53.patch
+    2015-02-clk-qcom-cmnpll-Add-IPQ5332-SoC-support.patch
+    2015-03-arm64-dts-ipq5332-Add-CMN-PLL-node-for-networking-ha.patch
+    2015-04-arm64-dts-qcom-Represent-xo_board-as-fixed-factor-cl.patch
+  Based on work by:
+    Luo Jie <jie.luo@oss.qualcomm.com>
+  Original-commit: daa0d5ebf197b482ad93fe368a5dc7a36e389245
+  Original-commit: 5a530992faaa219956c1004c9dc00c359d7ace1e
+  Original-commit: 243cf94b46e9c7962ba2818d678aea9a5a6e84cc
+  Original-commit: bdb4b6b30ba61da75108a49bfcd2de20d949f248
+
+Signed-off-by: Luo Jie <jie.luo@oss.qualcomm.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/arch/arm64/boot/dts/qcom/ipq5332-rdp-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/ipq5332-rdp-common.dtsi
+@@ -2,7 +2,7 @@
+ /*
+  * IPQ5332 RDP board common device tree source
+  *
+- * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ 
+ /dts-v1/;
+@@ -55,12 +55,32 @@
+ 	status = "okay";
+ };
+ 
++/*
++ * The bootstrap pins for the board select the XO clock frequency that
++ * supports 48 MHZ or 96 MHZ. This setting automatically enables the
++ * right dividers, to ensure the reference clock output from WiFi to
++ * the CMN PLL is 48 MHZ.
++ */
++&ref_48mhz_clk {
++	clock-div = <1>;
++	clock-mult = <1>;
++};
++
+ &sleep_clk {
+ 	clock-frequency = <32000>;
+ };
+ 
++/*
++ * The frequency of xo_board is fixed to 24 MHZ, which is routed
++ * from WiFi output clock 48 MHZ divided by 2.
++ */
+ &xo_board {
+-	clock-frequency = <24000000>;
++	clock-div = <2>;
++	clock-mult = <1>;
++};
++
++&xo_clk {
++	clock-frequency = <48000000>;
+ };
+ 
+ /* PINCTRL */
+--- a/arch/arm64/boot/dts/qcom/ipq5332.dtsi
++++ b/arch/arm64/boot/dts/qcom/ipq5332.dtsi
+@@ -2,10 +2,11 @@
+ /*
+  * IPQ5332 device tree source
+  *
+- * Copyright (c) 2022-2025 Qualcomm Innovation Center, Inc. All rights reserved.
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ 
+ #include <dt-bindings/clock/qcom,apss-ipq.h>
++#include <dt-bindings/clock/qcom,ipq5332-cmn-pll.h>
+ #include <dt-bindings/clock/qcom,ipq5332-gcc.h>
+ #include <dt-bindings/clock/qcom,ipq5332-nsscc.h>
+ #include <dt-bindings/interconnect/qcom,ipq5332.h>
+@@ -17,6 +18,12 @@
+ 	#size-cells = <2>;
+ 
+ 	clocks {
++		ref_48mhz_clk: ref-48mhz-clk {
++			compatible = "fixed-factor-clock";
++			clocks = <&xo_clk>;
++			#clock-cells = <0>;
++		};
++
+ 		cmn_pll_nss_200m_clk: cmn-pll-nss-200m-clk {
+ 			compatible = "fixed-clock";
+ 			clock-frequency = <200000000>;
+@@ -35,6 +42,12 @@
+ 		};
+ 
+ 		xo_board: xo-board-clk {
++			compatible = "fixed-factor-clock";
++			clocks = <&ref_48mhz_clk>;
++			#clock-cells = <0>;
++		};
++
++		xo_clk: xo-clk {
+ 			compatible = "fixed-clock";
+ 			#clock-cells = <0>;
+ 		};
+@@ -209,6 +222,20 @@
+ 			status = "disabled";
+ 		};
+ 
++		cmn_pll: clock-controller@9b000 {
++			compatible = "qcom,ipq5332-cmn-pll";
++			reg = <0x0009b000 0x800>;
++			clocks = <&ref_48mhz_clk>,
++				 <&gcc GCC_CMN_12GPLL_AHB_CLK>,
++				 <&gcc GCC_CMN_12GPLL_SYS_CLK>;
++			clock-names = "ref",
++				      "ahb",
++				      "sys";
++			#clock-cells = <1>;
++			assigned-clocks = <&cmn_pll IPQ5332_CMN_PLL_CLK>;
++			assigned-clock-rates-u64 = /bits/ 64 <6000000000>;
++		};
++
+ 		qfprom: efuse@a4000 {
+ 			compatible = "qcom,ipq5332-qfprom", "qcom,qfprom";
+ 			reg = <0x000a4000 0x721>;

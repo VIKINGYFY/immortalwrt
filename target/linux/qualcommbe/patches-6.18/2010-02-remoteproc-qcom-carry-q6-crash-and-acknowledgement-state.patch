@@ -1,21 +1,25 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Tue, 27 Oct 2026 12:46:53 +0800
-Subject: [PATCH] remoteproc: qcom: distinguish Q6 crash wakeups from acknowledgements
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] remoteproc: qcom: carry Q6 crash and acknowledgement state
 
-Read crash reasons from the correct SMEM host and propagate boot/shutdown acknowledgement state through all Q6 consumers.
+Propagate the SMEM host and shutdown acknowledgement state to Q6 users
+and separate crash wakeups from normal acknowledgements.
 
 Split from:
-  2010-02-remoteproc-qcom-secure-wcss-startup-signaling.patch
+  2010-02-remoteproc-qcom-q6v5-crash-signaling.patch - [PATCH] remoteproc: qcom: distinguish Q6 crash wakeups from acknowledgements
 
-Merged from:
-  2010-02-remoteproc-qcom-q6v5-read-crash-reason-from-remote-smem.patch
-  2010-04-remoteproc-qcom-q6v5-distinguish-crash-completions.patch
+Previous sources (2010-02-remoteproc-qcom-q6v5-crash-signaling.patch):
+  Split from:
+    2010-02-remoteproc-qcom-secure-wcss-startup-signaling.patch
+  Merged from:
+    2010-02-remoteproc-qcom-q6v5-read-crash-reason-from-remote-smem.patch
+    2010-04-remoteproc-qcom-q6v5-distinguish-crash-completions.patch
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/remoteproc/qcom_q6v5.c
 +++ b/drivers/remoteproc/qcom_q6v5.c
-@@ -61,6 +61,8 @@ int qcom_q6v5_prepare(struct qcom_q6v5 *
+@@ -61,6 +61,8 @@
  	reinit_completion(&q6v5->start_done);
  	reinit_completion(&q6v5->stop_done);
  
@@ -24,7 +28,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	q6v5->running = true;
  	q6v5->handover_issued = false;
  
-@@ -96,17 +98,23 @@ static irqreturn_t q6v5_wdog_interrupt(i
+@@ -96,17 +98,23 @@
  
  	/* Sometimes the stop triggers a watchdog rather than a stop-ack */
  	if (!q6v5->running) {
@@ -49,7 +53,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	rproc_report_crash(q6v5->rproc, RPROC_WATCHDOG);
  
  	return IRQ_HANDLED;
-@@ -121,13 +129,18 @@ static irqreturn_t q6v5_fatal_interrupt(
+@@ -121,13 +129,18 @@
  	if (!q6v5->running)
  		return IRQ_HANDLED;
  
@@ -69,7 +73,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	rproc_report_crash(q6v5->rproc, RPROC_FATAL_ERROR);
  
  	return IRQ_HANDLED;
-@@ -137,6 +150,7 @@ static irqreturn_t q6v5_ready_interrupt(
+@@ -137,6 +150,7 @@
  {
  	struct qcom_q6v5 *q6v5 = data;
  
@@ -77,7 +81,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	complete(&q6v5->start_done);
  
  	return IRQ_HANDLED;
-@@ -149,14 +163,19 @@ static irqreturn_t q6v5_ready_interrupt(
+@@ -149,14 +163,19 @@
   *
   * qcom_q6v5_unprepare() should not be called when this function fails.
   *
@@ -99,7 +103,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  EXPORT_SYMBOL_GPL(qcom_q6v5_wait_for_start);
  
-@@ -183,6 +202,7 @@ static irqreturn_t q6v5_stop_interrupt(i
+@@ -183,6 +202,7 @@
  {
  	struct qcom_q6v5 *q6v5 = data;
  
@@ -107,7 +111,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	complete(&q6v5->stop_done);
  
  	return IRQ_HANDLED;
-@@ -199,6 +219,7 @@ int qcom_q6v5_request_stop(struct qcom_q
+@@ -199,6 +219,7 @@
  {
  	int ret;
  
@@ -115,7 +119,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	q6v5->running = false;
  
  	/* Don't perform SMP2P dance if remote isn't running */
-@@ -212,7 +233,10 @@ int qcom_q6v5_request_stop(struct qcom_q
+@@ -212,7 +233,10 @@
  
  	qcom_smem_state_update_bits(q6v5->state, BIT(q6v5->stop_bit), 0);
  
@@ -127,7 +131,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  EXPORT_SYMBOL_GPL(qcom_q6v5_request_stop);
  
-@@ -239,6 +263,7 @@ EXPORT_SYMBOL_GPL(qcom_q6v5_panic);
+@@ -239,6 +263,7 @@
   * @q6v5:	handle to be initialized
   * @pdev:	platform_device reference for acquiring resources
   * @rproc:	associated remoteproc instance
@@ -135,7 +139,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
   * @crash_reason: SMEM id for crash reason string, or 0 if none
   * @load_state: load state resource string
   * @handover:	function to be called when proxy resources should be released
-@@ -246,13 +271,15 @@ EXPORT_SYMBOL_GPL(qcom_q6v5_panic);
+@@ -246,13 +271,15 @@
   * Return: 0 on success, negative errno on failure
   */
  int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
@@ -154,7 +158,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
 --- a/drivers/remoteproc/qcom_q6v5.h
 +++ b/drivers/remoteproc/qcom_q6v5.h
-@@ -34,6 +34,9 @@ struct qcom_q6v5 {
+@@ -34,6 +34,9 @@
  	struct completion start_done;
  	struct completion stop_done;
  
@@ -164,7 +168,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	int crash_reason;
  
  	bool running;
-@@ -43,7 +46,8 @@ struct qcom_q6v5 {
+@@ -43,7 +46,8 @@
  };
  
  int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
@@ -176,7 +180,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
 --- a/drivers/remoteproc/qcom_q6v5_adsp.c
 +++ b/drivers/remoteproc/qcom_q6v5_adsp.c
-@@ -717,7 +717,8 @@ static int adsp_probe(struct platform_de
+@@ -717,7 +717,8 @@
  	if (ret)
  		goto disable_pm;
  
@@ -196,7 +200,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #include <linux/iopoll.h>
  #include <linux/slab.h>
  
-@@ -2164,7 +2165,8 @@ static int q6v5_probe(struct platform_de
+@@ -2164,7 +2165,8 @@
  	qproc->need_mem_protection = desc->need_mem_protection;
  	qproc->has_mba_logs = desc->has_mba_logs;
  
@@ -208,7 +212,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		goto detach_proxy_pds;
 --- a/drivers/remoteproc/qcom_q6v5_pas.c
 +++ b/drivers/remoteproc/qcom_q6v5_pas.c
-@@ -763,7 +763,8 @@ static int qcom_pas_probe(struct platfor
+@@ -763,7 +763,8 @@
  		goto unassign_mem;
  	pas->proxy_pd_count = ret;
  
@@ -228,7 +232,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #include "qcom_common.h"
  #include "qcom_pil_info.h"
  #include "qcom_q6v5.h"
-@@ -1015,7 +1016,8 @@ static int q6v5_wcss_probe(struct platfo
+@@ -1015,7 +1016,8 @@
  	if (ret)
  		return ret;
  
@@ -238,46 +242,3 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (ret)
  		return ret;
  
---- a/drivers/remoteproc/qcom_q6v5_wcss_sec.c
-+++ b/drivers/remoteproc/qcom_q6v5_wcss_sec.c
-@@ -15,6 +15,7 @@
- #include "qcom_pil_info.h"
- 
- #define WCSS_CRASH_REASON		421
-+#define WCSS_SMEM_HOST			1
- 
- #define WCSS_PAS_ID			0x6
- #define MPD_WCSS_PAS_ID			0xd
-@@ -75,15 +76,18 @@ static int wcss_sec_stop(struct rproc *r
- {
- 	struct wcss_sec *wcss = rproc->priv;
- 	struct device *dev = wcss->dev;
--	int ret;
-+	int ret, shutdown_ret;
- 
- 	ret = qcom_q6v5_request_stop(&wcss->q6, NULL);
- 	if (ret == -ETIMEDOUT)
- 		dev_err(dev, "timed out on wait\n");
- 
--	ret = qcom_scm_pas_shutdown(wcss->desc->pasid);
--	if (ret)
--		dev_err(dev, "Failed to shutdown %d\n", ret);
-+	shutdown_ret = qcom_scm_pas_shutdown(wcss->desc->pasid);
-+	if (shutdown_ret) {
-+		dev_err(dev, "Failed to shutdown %d\n", shutdown_ret);
-+		if (!ret)
-+			ret = shutdown_ret;
-+	}
- 
- 	qcom_q6v5_unprepare(&wcss->q6);
- 
-@@ -270,7 +274,9 @@ static int wcss_sec_probe(struct platfor
- 		return dev_err_probe(&pdev->dev, PTR_ERR(int_clk),
- 				     "Failed to get interconnect clock\n");
- 
-+	/* WCSS writes its crash reason to the remote SMEM region. */
- 	ret = qcom_q6v5_init(&wcss->q6, pdev, rproc,
-+			     WCSS_SMEM_HOST,
- 			     WCSS_CRASH_REASON, NULL, NULL);
- 	if (ret)
- 		return ret;

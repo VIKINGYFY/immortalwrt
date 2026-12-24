@@ -1,0 +1,80 @@
+From: Luo Jie <jie.luo@oss.qualcomm.com>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] clk: qcom: support the IPQ5332 CMN PLL
+
+Register the IPQ5332 clock data with the shared common PLL provider.
+
+Split from:
+  2015-01-clk-ipq5332-common-pll.patch - [PATCH] clk: qcom: implement IPQ5332 common PLL and reference clock topology
+
+Previous sources (2015-01-clk-ipq5332-common-pll.patch):
+  Merged from:
+    2015-01-dt-bindings-clock-qcom-Add-CMN-PLL-support-for-IPQ53.patch
+    2015-02-clk-qcom-cmnpll-Add-IPQ5332-SoC-support.patch
+    2015-03-arm64-dts-ipq5332-Add-CMN-PLL-node-for-networking-ha.patch
+    2015-04-arm64-dts-qcom-Represent-xo_board-as-fixed-factor-cl.patch
+  Based on work by:
+    Luo Jie <jie.luo@oss.qualcomm.com>
+  Original-commit: daa0d5ebf197b482ad93fe368a5dc7a36e389245
+  Original-commit: 5a530992faaa219956c1004c9dc00c359d7ace1e
+  Original-commit: 243cf94b46e9c7962ba2818d678aea9a5a6e84cc
+  Original-commit: bdb4b6b30ba61da75108a49bfcd2de20d949f248
+
+Signed-off-by: Luo Jie <jie.luo@oss.qualcomm.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/clk/qcom/ipq-cmn-pll.c
++++ b/drivers/clk/qcom/ipq-cmn-pll.c
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Copyright (c) 2024-2025 Qualcomm Innovation Center, Inc. All rights reserved.
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ 
+ /*
+@@ -20,6 +20,11 @@
+  * and an output clock to NSS (network subsystem) at 300 MHZ. The other output
+  * clocks from CMN PLL on IPQ5424 are the same as IPQ9574.
+  *
++ * On the IPQ5332 SoC, the CMN PLL provides a single 50 MHZ clock output to
++ * the Ethernet PHY (or switch) via the UNIPHY (PCS). It also supplies a 200
++ * MHZ clock to the PPE. The remaining fixed-rate clocks to the GCC and PCS
++ * are the same as those in the IPQ9574 SoC.
++ *
+  *               +---------+
+  *               |   GCC   |
+  *               +--+---+--+
+@@ -51,6 +56,7 @@
+ 
+ #include <dt-bindings/clock/qcom,ipq-cmn-pll.h>
+ #include <dt-bindings/clock/qcom,ipq5018-cmn-pll.h>
++#include <dt-bindings/clock/qcom,ipq5332-cmn-pll.h>
+ #include <dt-bindings/clock/qcom,ipq5424-cmn-pll.h>
+ 
+ #define CMN_PLL_REFCLK_SRC_SELECTION		0x28
+@@ -117,6 +123,16 @@
+ 	{ /* Sentinel */ }
+ };
+ 
++static const struct cmn_pll_fixed_output_clk ipq5332_output_clks[] = {
++	CLK_PLL_OUTPUT(IPQ5332_XO_24MHZ_CLK, "xo-24mhz", 24000000UL),
++	CLK_PLL_OUTPUT(IPQ5332_SLEEP_32KHZ_CLK, "sleep-32khz", 32000UL),
++	CLK_PLL_OUTPUT(IPQ5332_PCS_31P25MHZ_CLK, "pcs-31p25mhz", 31250000UL),
++	CLK_PLL_OUTPUT(IPQ5332_NSS_300MHZ_CLK, "nss-300mhz", 300000000UL),
++	CLK_PLL_OUTPUT(IPQ5332_PPE_200MHZ_CLK, "ppe-200mhz", 200000000UL),
++	CLK_PLL_OUTPUT(IPQ5332_ETH_50MHZ_CLK, "eth-50mhz", 50000000UL),
++	{ /* Sentinel */ }
++};
++
+ static const struct cmn_pll_fixed_output_clk ipq5424_output_clks[] = {
+ 	CLK_PLL_OUTPUT(IPQ5424_XO_24MHZ_CLK, "xo-24mhz", 24000000UL),
+ 	CLK_PLL_OUTPUT(IPQ5424_SLEEP_32KHZ_CLK, "sleep-32khz", 32000UL),
+@@ -455,6 +471,7 @@
+ 
+ static const struct of_device_id ipq_cmn_pll_clk_ids[] = {
+ 	{ .compatible = "qcom,ipq5018-cmn-pll", .data = &ipq5018_output_clks },
++	{ .compatible = "qcom,ipq5332-cmn-pll", .data = &ipq5332_output_clks },
+ 	{ .compatible = "qcom,ipq5424-cmn-pll", .data = &ipq5424_output_clks },
+ 	{ .compatible = "qcom,ipq9574-cmn-pll", .data = &ipq9574_output_clks },
+ 	{ }

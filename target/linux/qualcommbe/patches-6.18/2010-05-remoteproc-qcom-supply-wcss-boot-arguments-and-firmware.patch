@@ -1,0 +1,329 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] remoteproc: qcom: supply WCSS boot arguments and firmware
+
+Connect secure WCSS to the Q6 acknowledgement state, populate user
+domain boot arguments and load the auxiliary images.
+
+Split from:
+  2010-02-remoteproc-qcom-q6v5-crash-signaling.patch - [PATCH] remoteproc: qcom: distinguish Q6 crash wakeups from acknowledgements
+  2010-03-remoteproc-qcom-wcss-userpd-bootargs.patch - [PATCH] remoteproc: qcom: prepare UserPD boot metadata before loading WCSS
+  2010-04-remoteproc-qcom-wcss-auxiliary-firmware.patch - [PATCH] remoteproc: qcom: load auxiliary WCSS firmware and describe its bindings
+
+Merged from:
+  2010-02-remoteproc-qcom-q6v5-crash-signaling.patch - [PATCH] remoteproc: qcom: distinguish Q6 crash wakeups from acknowledgements
+  2010-03-remoteproc-qcom-wcss-userpd-bootargs.patch - [PATCH] remoteproc: qcom: prepare UserPD boot metadata before loading WCSS
+  2010-04-remoteproc-qcom-wcss-auxiliary-firmware.patch - [PATCH] remoteproc: qcom: load auxiliary WCSS firmware and describe its bindings
+
+Previous sources (2010-02-remoteproc-qcom-q6v5-crash-signaling.patch):
+  Split from:
+    2010-02-remoteproc-qcom-secure-wcss-startup-signaling.patch
+  Merged from:
+    2010-02-remoteproc-qcom-q6v5-read-crash-reason-from-remote-smem.patch
+    2010-04-remoteproc-qcom-q6v5-distinguish-crash-completions.patch
+
+Previous sources (2010-03-remoteproc-qcom-wcss-userpd-bootargs.patch):
+  Original-author: JiaY-shi <shi05275@163.com>
+  Split from:
+    2010-02-remoteproc-qcom-secure-wcss-startup-signaling.patch
+  Original-patch: 2010-03-remoteproc-qcom-wcss-refresh-userpd-bootargs.patch
+
+Previous sources (2010-04-remoteproc-qcom-wcss-auxiliary-firmware.patch):
+  Split from:
+    2010-02-remoteproc-qcom-secure-wcss-startup-signaling.patch
+  Merged from:
+    2010-05-remoteproc-qcom-wcss-sec-load-auxiliary-firmware.patch
+    2010-06-dt-bindings-remoteproc-describe-wcss-secure-pil.patch
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/remoteproc/qcom_q6v5_wcss_sec.c
++++ b/drivers/remoteproc/qcom_q6v5_wcss_sec.c
+@@ -3,23 +3,35 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ #include <linux/clk.h>
++#include <linux/elf.h>
++#include <linux/firmware.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/io.h>
+ #include <linux/mailbox_client.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
++#include <linux/slab.h>
+ #include <linux/soc/qcom/mdt_loader.h>
++#include <linux/soc/qcom/smem.h>
+ 
+ #include "qcom_common.h"
+ #include "qcom_q6v5.h"
+ #include "qcom_pil_info.h"
+ 
+ #define WCSS_CRASH_REASON		421
++#define WCSS_SMEM_HOST			1
++
++#define WCSS_BOOTARGS_SMEM_SIZE		4096
++#define WCSS_BOOTARGS_VERSION		2
++#define WCSS_USERPD_BOOTARGS_TYPE	2
++#define WCSS_USERPD_FIRST_PID		2
++#define WCSS_USERPD_MAX			16
+ 
+ #define WCSS_PAS_ID			0x6
+ #define MPD_WCSS_PAS_ID			0xd
+ 
+ #define Q6_WAIT_TIMEOUT			(5 * HZ)
++#define WCSS_MAX_FIRMWARE		3
+ 
+ struct wcss_sec {
+ 	struct device *dev;
+@@ -31,6 +43,7 @@
+ 	void *mem_region;
+ 	size_t mem_size;
+ 	const struct wcss_data *desc;
++	const char *firmware[WCSS_MAX_FIRMWARE];
+ };
+ 
+ struct wcss_data {
+@@ -39,6 +52,23 @@
+ 	bool auto_boot;
+ };
+ 
++struct wcss_bootargs_header {
++	__le16 version;
++	__le16 data_len;
++} __packed;
++
++struct wcss_bootargs_tlv {
++	u8 type;
++	u8 length;
++} __packed;
++
++struct wcss_userpd_bootargs {
++	struct wcss_bootargs_tlv header;
++	u8 pid;
++	__le32 boot_addr;
++	__le32 data_size;
++} __packed;
++
+ static int wcss_sec_start(struct rproc *rproc)
+ {
+ 	struct wcss_sec *wcss = rproc->priv;
+@@ -75,15 +105,18 @@
+ {
+ 	struct wcss_sec *wcss = rproc->priv;
+ 	struct device *dev = wcss->dev;
+-	int ret;
++	int ret, shutdown_ret;
+ 
+ 	ret = qcom_q6v5_request_stop(&wcss->q6, NULL);
+ 	if (ret == -ETIMEDOUT)
+ 		dev_err(dev, "timed out on wait\n");
+ 
+-	ret = qcom_scm_pas_shutdown(wcss->desc->pasid);
+-	if (ret)
+-		dev_err(dev, "Failed to shutdown %d\n", ret);
++	shutdown_ret = qcom_scm_pas_shutdown(wcss->desc->pasid);
++	if (shutdown_ret) {
++		dev_err(dev, "Failed to shutdown %d\n", shutdown_ret);
++		if (!ret)
++			ret = shutdown_ret;
++	}
+ 
+ 	qcom_q6v5_unprepare(&wcss->q6);
+ 
+@@ -106,17 +139,145 @@
+ 	return wcss->mem_region + offset;
+ }
+ 
++static int wcss_sec_prepare_userpd_bootargs(struct rproc *rproc)
++{
++	struct wcss_sec *wcss = rproc->priv;
++	struct wcss_bootargs_header *header;
++	struct wcss_userpd_bootargs *entry;
++	const struct elf32_hdr *ehdr;
++	const struct firmware *fw;
++	const char *fw_name;
++	ssize_t image_size;
++	size_t smem_size;
++	void *bootargs;
++	void *smem;
++	u32 smem_id;
++	int num_userpds;
++	int i;
++	int ret;
++
++	ret = of_property_read_u32(wcss->dev->of_node,
++				   "qcom,bootargs_smem", &smem_id);
++	if (ret)
++		return 0;
++
++	num_userpds = of_property_count_strings(wcss->dev->of_node,
++						 "upd-firmware-names");
++	if (num_userpds <= 0 || num_userpds > WCSS_USERPD_MAX)
++		return num_userpds < 0 ? num_userpds : -E2BIG;
++
++	bootargs = kzalloc(WCSS_BOOTARGS_SMEM_SIZE, GFP_KERNEL);
++	if (!bootargs)
++		return -ENOMEM;
++
++	header = bootargs;
++	header->version = cpu_to_le16(WCSS_BOOTARGS_VERSION);
++	header->data_len = cpu_to_le16(num_userpds * sizeof(*entry));
++	entry = bootargs + sizeof(*header);
++
++	for (i = 0; i < num_userpds; i++, entry++) {
++		ret = of_property_read_string_index(wcss->dev->of_node,
++						    "upd-firmware-names", i,
++						    &fw_name);
++		if (ret)
++			goto out_free;
++
++		ret = request_firmware(&fw, fw_name, wcss->dev);
++		if (ret)
++			goto out_free;
++
++		if (fw->size < sizeof(*ehdr)) {
++			ret = -EINVAL;
++			goto out_release;
++		}
++
++		ehdr = (const struct elf32_hdr *)fw->data;
++		if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) ||
++		    ehdr->e_ident[EI_CLASS] != ELFCLASS32) {
++			ret = -EINVAL;
++			goto out_release;
++		}
++
++		image_size = qcom_mdt_get_file_size(fw);
++		if (image_size <= 0 || image_size > U32_MAX) {
++			ret = image_size < 0 ? image_size : -EFBIG;
++			goto out_release;
++		}
++
++		entry->header.type = WCSS_USERPD_BOOTARGS_TYPE;
++		entry->header.length = sizeof(*entry) - sizeof(entry->header);
++		entry->pid = WCSS_USERPD_FIRST_PID + i;
++		entry->boot_addr = cpu_to_le32(ehdr->e_entry);
++		entry->data_size = cpu_to_le32(image_size);
++		dev_info(wcss->dev,
++			 "UserPD bootargs pid %u firmware %s addr 0x%x size 0x%x\n",
++			 entry->pid, fw_name, ehdr->e_entry, (u32)image_size);
++		release_firmware(fw);
++	}
++
++	ret = qcom_smem_alloc(WCSS_SMEM_HOST, smem_id,
++			      WCSS_BOOTARGS_SMEM_SIZE);
++	if (ret && ret != -EEXIST)
++		goto out_free;
++
++	smem = qcom_smem_get(WCSS_SMEM_HOST, smem_id, &smem_size);
++	if (IS_ERR(smem)) {
++		ret = PTR_ERR(smem);
++		goto out_free;
++	}
++	if (smem_size < WCSS_BOOTARGS_SMEM_SIZE) {
++		ret = -ENOSPC;
++		goto out_free;
++	}
++
++	memset_io(smem, 0, smem_size);
++	memcpy_toio(smem, bootargs, WCSS_BOOTARGS_SMEM_SIZE);
++	ret = 0;
++	goto out_free;
++
++out_release:
++	release_firmware(fw);
++out_free:
++	kfree(bootargs);
++	return ret;
++}
++
+ static int wcss_sec_load(struct rproc *rproc, const struct firmware *fw)
+ {
+ 	struct wcss_sec *wcss = rproc->priv;
+ 	struct device *dev = wcss->dev;
+-	int ret;
++	const struct firmware *aux_fw;
++	int i, ret;
++
++	ret = wcss_sec_prepare_userpd_bootargs(rproc);
++	if (ret) {
++		dev_err(dev, "failed to prepare UserPD bootargs: %d\n", ret);
++		return ret;
++	}
+ 
+ 	ret = qcom_mdt_load(dev, fw, rproc->firmware, wcss->desc->pasid, wcss->mem_region,
+ 			    wcss->mem_phys, wcss->mem_size, &wcss->mem_reloc);
+ 	if (ret)
+ 		return ret;
+ 
++	for (i = 1; i < ARRAY_SIZE(wcss->firmware); i++) {
++		if (!wcss->firmware[i])
++			break;
++
++		ret = request_firmware(&aux_fw, wcss->firmware[i], dev);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to request firmware %s\n",
++					     wcss->firmware[i]);
++
++		ret = qcom_mdt_load_no_init(dev, aux_fw, wcss->firmware[i],
++					    wcss->mem_region, wcss->mem_phys,
++					    wcss->mem_size, &wcss->mem_reloc);
++		release_firmware(aux_fw);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to load firmware %s\n",
++					     wcss->firmware[i]);
++	}
++
+ 	qcom_pil_info_store("wcss", wcss->mem_phys, wcss->mem_size);
+ 
+ 	return 0;
+@@ -233,20 +394,26 @@
+ static int wcss_sec_probe(struct platform_device *pdev)
+ {
+ 	const struct wcss_data *desc = of_device_get_match_data(&pdev->dev);
+-	const char *fw_name = NULL;
++	const char *firmware[WCSS_MAX_FIRMWARE] = {};
+ 	struct wcss_sec *wcss;
+ 	struct clk *sleep_clk;
+ 	struct clk *int_clk;
+ 	struct rproc *rproc;
+ 	int ret;
+ 
+-	ret = of_property_read_string(pdev->dev.of_node, "firmware-name",
+-				      &fw_name);
++	ret = of_property_count_strings(pdev->dev.of_node, "firmware-name");
++	if (ret < 0)
++		return ret;
++	if (!ret || ret > ARRAY_SIZE(firmware))
++		return -EINVAL;
++
++	ret = of_property_read_string_array(pdev->dev.of_node, "firmware-name",
++					    firmware, ret);
+ 	if (ret < 0)
+ 		return ret;
+ 
+ 	rproc = devm_rproc_alloc(&pdev->dev, desc->ss_name, &wcss_sec_ops,
+-				 fw_name, sizeof(*wcss));
++				 firmware[0], sizeof(*wcss));
+ 	if (!rproc) {
+ 		dev_err(&pdev->dev, "failed to allocate rproc\n");
+ 		return -ENOMEM;
+@@ -255,6 +422,7 @@
+ 	wcss = rproc->priv;
+ 	wcss->dev = &pdev->dev;
+ 	wcss->desc = desc;
++	memcpy(wcss->firmware, firmware, sizeof(firmware));
+ 
+ 	ret = wcss_sec_alloc_memory_region(wcss);
+ 	if (ret)
+@@ -270,7 +438,9 @@
+ 		return dev_err_probe(&pdev->dev, PTR_ERR(int_clk),
+ 				     "Failed to get interconnect clock\n");
+ 
++	/* WCSS writes its crash reason to the remote SMEM region. */
+ 	ret = qcom_q6v5_init(&wcss->q6, pdev, rproc,
++			     WCSS_SMEM_HOST,
+ 			     WCSS_CRASH_REASON, NULL, NULL);
+ 	if (ret)
+ 		return ret;
