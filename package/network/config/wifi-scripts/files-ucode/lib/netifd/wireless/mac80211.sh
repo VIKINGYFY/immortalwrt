@@ -8,9 +8,8 @@ import * as supplicant from 'wifi.supplicant';
 import * as hostapd from 'wifi.hostapd';
 import * as netifd from 'wifi.netifd';
 import * as iface from 'wifi.iface';
-import { resolve_radio, wiphy_info, wiphy_band, wiphy_country } from 'wifi.utils';
+import { resolve_radio, wiphy_info, wiphy_band, wiphy_country, set_wiphy_country } from 'wifi.utils';
 import { ap_channel_plan, dfs_idle_upgrade_allowed } from 'wifi.channels';
-import * as nl80211 from 'nl80211';
 import * as fs from 'fs';
 
 global.radio = ARGV[2];
@@ -214,15 +213,15 @@ function setup() {
 	let plan_ap = ap_only && config.band in [ '2g', '5g', '6g' ] &&
 	              !config.chanbw && !length(config.hostapd_options);
 	let country = uc(config.country_code || '');
-	let effective = plan_ap && country ? wiphy_country(data.phy) : null;
+	let effective = country ? wiphy_country(data.phy) : null;
+	let change_country = country && effective != country;
 	if (config.band == '6g' && has_ap && !match(country, /^[A-Z]{2}$/)) {
 		netifd.setup_failed('REGULATORY_COUNTRY_REQUIRED', true);
 		return 1;
 	}
 	if (country) {
-		let already_set = effective == country && wiphy_country() == country;
 		if (!match(country, /^([A-Z]{2}|00)$/) ||
-		    (!already_set && system([ 'iw', 'reg', 'set', country ]))) {
+		    (change_country && !set_wiphy_country(data.phy, country))) {
 			netifd.setup_failed('REGULATORY_COUNTRY_FAILED', true);
 			return 1;
 		}
@@ -239,14 +238,15 @@ function setup() {
 				effective = wiphy_country(data.phy);
 			}
 			if (effective != country) {
-				netifd.setup_failed('REGULATORY_COUNTRY_PENDING', true);
+				netifd.setup_failed('REGULATORY_COUNTRY_PENDING');
 				return 1;
 			}
 		}
 		phy = wiphy_info(data.phy);
 		let plan = ap_channel_plan(phy, wiphy_band(phy, config.band), config);
 		if (plan.error) {
-			netifd.setup_failed(plan.error, true);
+			// A different domain may have invalidated the previous AP channel.
+			netifd.setup_failed(plan.error, !change_country);
 			return 1;
 		}
 		if (dfs_idle_upgrade_allowed(config))
@@ -317,7 +317,7 @@ function setup() {
 	let ap = fs.access('/usr/sbin/hostapd', 'x') ? hostapd.prepare(data, phy) : { error: 'HOSTAPD_NOT_FOUND' };
 	let partial = ap.error == 'AP_NO_VALID_BSS' && !ap_only && !data.running;
 	if (has_ap && ap.error && !partial) {
-		netifd.setup_failed(ap.error, true);
+		netifd.setup_failed(ap.error, !change_country);
 		return 1;
 	}
 

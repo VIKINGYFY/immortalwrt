@@ -1200,10 +1200,15 @@ drv_mac80211_setup() {
 	[ "$auto_channel" -gt 0 ] || freq="$(get_freq "$phy" "$channel" "$band")"
 
 	[ -n "$country" ] && {
-		iw reg get | grep -q "^country $country:" || {
-			iw reg set "$country"
-			sleep 1
-		}
+		ucode -e '
+			import { wiphy_country, set_wiphy_country } from "wifi.utils";
+			let [phy, country] = ARGV;
+			if (wiphy_country(phy) != country) {
+				if (!set_wiphy_country(phy, country))
+					exit(1);
+				sleep(1000);
+			}
+		' "$phy" "$country" || return 1
 	}
 
 	hostapd_conf_file="/var/run/hostapd-$phy$vif_phy_suffix.conf"

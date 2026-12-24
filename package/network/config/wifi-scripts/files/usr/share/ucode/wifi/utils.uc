@@ -20,6 +20,17 @@ export function wiphy_band(info, band) {
 	return idx >= 0 ? info?.wiphy_bands?.[idx] : null;
 };
 
+export function set_wiphy_country(phy, country) {
+	let idx = readfile(`/sys/class/ieee80211/${phy}/index`);
+	if (idx == null)
+		return false;
+
+	return nl80211.request(nl80211.const.NL80211_CMD_REQ_SET_REG, 0, {
+		wiphy: +idx,
+		reg_alpha2: country
+	});
+};
+
 export function wiphy_country(phy) {
 	let args = {};
 	if (phy != null) {
