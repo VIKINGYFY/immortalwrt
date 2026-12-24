@@ -82,15 +82,23 @@ apply_policy() {
 	set_value "$dir/scaling_governor" "$governor" || return 1
 
 	if [ "$governor" = ondemand ]; then
+		# The governor exposes either one shared directory or per-policy
+		# directories. Conflicting settings must not silently overwrite it.
+		if [ -d "$CPUFREQ/ondemand" ]; then
+			[ -z "$factor" ] || [ -z "$shared_factor" ] || [ "$factor" = "$shared_factor" ] || return 1
+			[ -z "$threshold" ] || [ -z "$shared_threshold" ] || [ "$threshold" = "$shared_threshold" ] || return 1
+			[ -z "$factor" ] || shared_factor="$factor"
+			[ -z "$threshold" ] || shared_threshold="$threshold"
+			return 0
+		fi
 		tunables="$dir/ondemand"
-		[ -d "$tunables" ] || tunables="$CPUFREQ/ondemand"
 		set_value "$tunables/sampling_down_factor" "$factor" || return 1
 		set_value "$tunables/up_threshold" "$threshold" || return 1
 	fi
 }
 
 start_service() {
-	local policy rc=0
+	local policy rc=0 shared_factor= shared_threshold=
 
 	config_load cpufreq || return 1
 	for policy in "$CPUFREQ"/policy[0-9]*; do
@@ -100,7 +108,10 @@ start_service() {
 			rc=1
 		}
 	done
-	return "$rc"
+	[ "$rc" = 0 ] || return "$rc"
+	# Apply shared settings only after all policy requests agree.
+	set_value "$CPUFREQ/ondemand/sampling_down_factor" "$shared_factor" || return 1
+	set_value "$CPUFREQ/ondemand/up_threshold" "$shared_threshold"
 }
 
 reload_service() {
