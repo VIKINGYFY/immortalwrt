@@ -1,0 +1,314 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: unwind transmit rings and NAPI safely
+
+Release descriptor mappings and completion queues once, including short
+initialization paths.
+
+Split from:
+  0641-net-ethernet-qualcomm-ppe-fix-edma-tx-dma-lifecycle.patch - [PATCH] net: ethernet: qualcomm: ppe: fix EDMA TX DMA lifecycle
+  0642-03-net-ppe-edma-tx-ring-napi-lifetime.patch - [PATCH] net: ppe: unwind TX rings and NAPI safely
+
+Merged from:
+  0641-net-ethernet-qualcomm-ppe-fix-edma-tx-dma-lifecycle.patch - [PATCH] net: ethernet: qualcomm: ppe: fix EDMA TX DMA lifecycle
+  0642-03-net-ppe-edma-tx-ring-napi-lifetime.patch - [PATCH] net: ppe: unwind TX rings and NAPI safely
+
+Previous sources (0641-net-ethernet-qualcomm-ppe-fix-edma-tx-dma-lifecycle.patch):
+  Previous merged from (0641-net-ethernet-qualcomm-ppe-fix-edma-tx-dma-lifecycle.patch):
+    0641-net-ethernet-qualcomm-ppe-fix-edma-tx-dma-lifecycle.patch - net: ethernet: qualcomm: ppe: fix EDMA TX DMA lifecycle
+    0683-net-ppe-order-edma-dma-map-reuse.patch - net: ppe: order EDMA DMA map release and reuse
+    0667-net-ethernet-qualcomm-ppe-pad-short-TX-packets.patch - net: ethernet: qualcomm: ppe: pad short TX packets
+
+Previous sources (0642-03-net-ppe-edma-tx-ring-napi-lifetime.patch):
+  Previous split from (0642-03-net-ppe-edma-tx-ring-napi-lifetime.patch):
+    0642-net-ethernet-qualcomm-ppe-fix-edma-resource-lifecycle.patch - net: ethernet: qualcomm: ppe: fix EDMA resource lifecycle
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c
+@@ -24,8 +24,8 @@
+ 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
+ 	struct device *dev =  ppe_dev->dev;
+ 
+-	/* Free any buffers assigned to any descriptors. */
+-	edma_tx_complete(EDMA_TX_RING_SIZE - 1, txcmpl_ring);
++	if (!txcmpl_ring->desc)
++		return;
+ 
+ 	/* Free Tx cmpl ring descriptors. */
+ 	dma_free_coherent(dev, sizeof(struct edma_txcmpl_desc)
+@@ -55,45 +55,33 @@
+ static void edma_cfg_tx_desc_ring_cleanup(struct edma_txdesc_ring *txdesc_ring)
+ {
+ 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
+-	struct regmap *regmap = ppe_dev->regmap;
+-	struct edma_txdesc_pri *txdesc = NULL;
+ 	struct device *dev =  ppe_dev->dev;
+-	u32 prod_idx, cons_idx, data, reg;
+-	struct sk_buff *skb = NULL;
+-
+-	/* Free any buffers assigned to any descriptors. */
+-	reg = EDMA_BASE_OFFSET + EDMA_REG_TXDESC_PROD_IDX(txdesc_ring->id);
+-	regmap_read(regmap, reg, &data);
+-	prod_idx = data & EDMA_TXDESC_PROD_IDX_MASK;
+-
+-	reg = EDMA_BASE_OFFSET + EDMA_REG_TXDESC_CONS_IDX(txdesc_ring->id);
+-	regmap_read(regmap, reg, &data);
+-	cons_idx = data & EDMA_TXDESC_CONS_IDX_MASK;
+-
+-	/* Walk active list, obtain skb from descriptor and free it. */
+-	while (cons_idx != prod_idx) {
+-		txdesc = EDMA_TXDESC_PRI_DESC(txdesc_ring, cons_idx);
+-		skb = (struct sk_buff *)EDMA_TXDESC_OPAQUE_GET(txdesc);
+-		dev_kfree_skb_any(skb);
+ 
+-		cons_idx = ((cons_idx + 1) & EDMA_TX_RING_SIZE_MASK);
++	if (txdesc_ring->maps) {
++		edma_tx_desc_ring_cleanup(txdesc_ring);
++		kfree(txdesc_ring->maps);
++		txdesc_ring->maps = NULL;
+ 	}
+ 
+ 	/* Free Tx ring descriptors. */
+-	dma_free_coherent(dev, (sizeof(struct edma_txdesc_pri)
+-			  * txdesc_ring->count),
+-			  txdesc_ring->pdesc,
+-			  txdesc_ring->pdma);
+-	txdesc_ring->pdesc = NULL;
+-	txdesc_ring->pdma = (dma_addr_t)0;
++	if (txdesc_ring->pdesc) {
++		dma_free_coherent(dev, (sizeof(struct edma_txdesc_pri)
++				  * txdesc_ring->count),
++				  txdesc_ring->pdesc,
++				  txdesc_ring->pdma);
++		txdesc_ring->pdesc = NULL;
++		txdesc_ring->pdma = (dma_addr_t)0;
++	}
+ 
+ 	/* Free any buffers assigned to any secondary descriptors. */
+-	dma_free_coherent(dev, (sizeof(struct edma_txdesc_sec)
+-			  * txdesc_ring->count),
+-			  txdesc_ring->sdesc,
+-			  txdesc_ring->sdma);
+-	txdesc_ring->sdesc = NULL;
+-	txdesc_ring->sdma = (dma_addr_t)0;
++	if (txdesc_ring->sdesc) {
++		dma_free_coherent(dev, (sizeof(struct edma_txdesc_sec)
++				  * txdesc_ring->count),
++				  txdesc_ring->sdesc,
++				  txdesc_ring->sdma);
++		txdesc_ring->sdesc = NULL;
++		txdesc_ring->sdma = (dma_addr_t)0;
++	}
+ }
+ 
+ static int edma_cfg_tx_desc_ring_setup(struct edma_txdesc_ring *txdesc_ring)
+@@ -124,6 +112,24 @@
+ 		return -ENOMEM;
+ 	}
+ 
++	txdesc_ring->maps = kcalloc(txdesc_ring->count,
++				    sizeof(*txdesc_ring->maps), GFP_KERNEL);
++	if (unlikely(!txdesc_ring->maps)) {
++		dma_free_coherent(dev, (sizeof(struct edma_txdesc_sec)
++				  * txdesc_ring->count),
++				  txdesc_ring->sdesc,
++				  txdesc_ring->sdma);
++		txdesc_ring->sdesc = NULL;
++		txdesc_ring->sdma = (dma_addr_t)0;
++		dma_free_coherent(dev, (sizeof(struct edma_txdesc_pri)
++				  * txdesc_ring->count),
++				  txdesc_ring->pdesc,
++				  txdesc_ring->pdma);
++		txdesc_ring->pdesc = NULL;
++		txdesc_ring->pdma = (dma_addr_t)0;
++		return -ENOMEM;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -272,7 +278,6 @@
+ 		txdesc_ring = &edma_ctx->tx_rings[ring_idx];
+ 		u32 data;
+ 
+-		txdesc_ring = &edma_ctx->tx_rings[i];
+ 		reg = EDMA_BASE_OFFSET + EDMA_REG_TXDESC_CTRL(txdesc_ring->id);
+ 		regmap_read(regmap, reg, &data);
+ 		data &= ~EDMA_TXDESC_TX_ENABLE;
+@@ -374,8 +379,15 @@
+ 	struct edma_hw_info *hw_info = edma_ctx->hw_info;
+ 	struct edma_ring_info *txcmpl = hw_info->txcmpl;
+ 	struct edma_ring_info *tx = hw_info->tx;
++	int ret = -ENOMEM;
+ 	u32 i, j = 0;
+ 
++	if (tx->num_rings != txcmpl->num_rings) {
++		pr_err("Tx descriptor/completion ring count mismatch: %u/%u\n",
++		       tx->num_rings, txcmpl->num_rings);
++		return -EINVAL;
++	}
++
+ 	/* Set Txdesc flow control group id, same as port number. */
+ 	for (i = 0; i < hw_info->max_ports; i++) {
+ 		for_each_possible_cpu(j) {
+@@ -390,7 +402,6 @@
+ 	/* Allocate TxDesc ring descriptors. */
+ 	for (i = 0; i < tx->num_rings; i++) {
+ 		struct edma_txdesc_ring *txdesc_ring = NULL;
+-		int ret;
+ 
+ 		txdesc_ring = &edma_ctx->tx_rings[i];
+ 		txdesc_ring->count = EDMA_TX_RING_SIZE;
+@@ -398,30 +409,31 @@
+ 
+ 		ret = edma_cfg_tx_desc_ring_setup(txdesc_ring);
+ 		if (ret) {
+-			pr_err("Error in setting up %d txdesc ring. ret: %d",
++			pr_err("Error in setting up %d txdesc ring. ret: %d\n",
+ 			       txdesc_ring->id, ret);
+-			while (i-- >= 0)
+-				edma_cfg_tx_desc_ring_cleanup(&edma_ctx->tx_rings[i]);
++			while (i)
++				edma_cfg_tx_desc_ring_cleanup(&edma_ctx->tx_rings[--i]);
+ 
+-			return -ENOMEM;
++			return ret;
+ 		}
+ 	}
+ 
+ 	/* Allocate Tx cmpl ring descriptors. */
+ 	for (i = 0; i < txcmpl->num_rings; i++) {
+ 		struct edma_txcmpl_ring *txcmpl_ring = NULL;
+-		int ret;
+ 
+ 		txcmpl_ring = &edma_ctx->txcmpl_rings[i];
+ 		txcmpl_ring->count = EDMA_TX_RING_SIZE;
+ 		txcmpl_ring->id = txcmpl->ring_start + i;
++		spin_lock_init(&txcmpl_ring->irq_lock);
++		txcmpl_ring->txdesc_ring = &edma_ctx->tx_rings[i];
+ 
+ 		ret = edma_cfg_txcmpl_ring_setup(txcmpl_ring);
+-		if (ret != 0) {
+-			pr_err("Error in setting up %d Tx cmpl ring. ret: %d",
++		if (ret) {
++			pr_err("Error in setting up %d Tx cmpl ring. ret: %d\n",
+ 			       txcmpl_ring->id, ret);
+-			while (i-- >= 0)
+-				edma_cfg_txcmpl_ring_cleanup(&edma_ctx->txcmpl_rings[i]);
++			while (i)
++				edma_cfg_txcmpl_ring_cleanup(&edma_ctx->txcmpl_rings[--i]);
+ 
+ 			goto txcmpl_mem_alloc_fail;
+ 		}
+@@ -436,7 +448,7 @@
+ 	for (i = 0; i < tx->num_rings; i++)
+ 		edma_cfg_tx_desc_ring_cleanup(&edma_ctx->tx_rings[i]);
+ 
+-	return -ENOMEM;
++	return ret;
+ }
+ 
+ /**
+@@ -449,6 +461,7 @@
+ 	struct edma_hw_info *hw_info = edma_ctx->hw_info;
+ 	struct edma_ring_info *txcmpl = hw_info->txcmpl;
+ 	struct edma_ring_info *tx = hw_info->tx;
++	int ret = -ENOMEM;
+ 
+ 	edma_ctx->tx_rings = kzalloc((sizeof(*edma_ctx->tx_rings) * tx->num_rings),
+ 				     GFP_KERNEL);
+@@ -466,7 +479,8 @@
+ 		txcmpl->num_rings, txcmpl->ring_start,
+ 		(txcmpl->ring_start + txcmpl->num_rings - 1));
+ 
+-	if (edma_cfg_tx_rings_setup()) {
++	ret = edma_cfg_tx_rings_setup();
++	if (ret) {
+ 		pr_err("Error in setting up tx rings\n");
+ 		goto tx_rings_setup_fail;
+ 	}
+@@ -481,7 +495,7 @@
+ 	kfree(edma_ctx->tx_rings);
+ 	edma_ctx->tx_rings = NULL;
+ 
+-	return -ENOMEM;
++	return ret ?: -ENOMEM;
+ }
+ 
+ /**
+@@ -541,13 +555,17 @@
+ 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
+ 	struct regmap *regmap = ppe_dev->regmap;
+ 	struct edma_txcmpl_ring *txcmpl_ring;
++	unsigned long flags;
+ 	u32 i, ring_idx, reg;
+ 
+ 	for_each_possible_cpu(i) {
+ 		ring_idx = ((port_id - 1) * num_possible_cpus()) + i;
+ 		txcmpl_ring = &edma_ctx->txcmpl_rings[ring_idx];
++		spin_lock_irqsave(&txcmpl_ring->irq_lock, flags);
++		txcmpl_ring->irq_enabled = false;
+ 		reg = EDMA_BASE_OFFSET + EDMA_REG_TX_INT_MASK(txcmpl_ring->id);
+ 		regmap_write(regmap, reg, EDMA_MASK_INT_CLEAR);
++		spin_unlock_irqrestore(&txcmpl_ring->irq_lock, flags);
+ 	}
+ }
+ 
+@@ -561,13 +579,17 @@
+ 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
+ 	struct regmap *regmap = ppe_dev->regmap;
+ 	struct edma_txcmpl_ring *txcmpl_ring;
++	unsigned long flags;
+ 	u32 i, ring_idx, reg;
+ 
+ 	for_each_possible_cpu(i) {
+ 		ring_idx = ((port_id - 1) * num_possible_cpus()) + i;
+ 		txcmpl_ring = &edma_ctx->txcmpl_rings[ring_idx];
++		spin_lock_irqsave(&txcmpl_ring->irq_lock, flags);
++		txcmpl_ring->irq_enabled = true;
+ 		reg = EDMA_BASE_OFFSET + EDMA_REG_TX_INT_MASK(txcmpl_ring->id);
+ 		regmap_write(regmap, reg, edma_ctx->intr_info.intr_mask_txcmpl);
++		spin_unlock_irqrestore(&txcmpl_ring->irq_lock, flags);
+ 	}
+ }
+ 
+@@ -586,10 +608,11 @@
+ 	for_each_possible_cpu(i) {
+ 		ring_idx = ((port_id - 1) * num_possible_cpus()) + i;
+ 		txcmpl_ring = &edma_ctx->txcmpl_rings[ring_idx];
+-		if (!txcmpl_ring->napi_added)
++		if (!txcmpl_ring->napi_added || txcmpl_ring->napi_enabled)
+ 			continue;
+ 
+ 		napi_enable(&txcmpl_ring->napi);
++		txcmpl_ring->napi_enabled = true;
+ 	}
+ }
+ 
+@@ -608,10 +631,11 @@
+ 	for_each_possible_cpu(i) {
+ 		ring_idx = ((port_id - 1) * num_possible_cpus()) + i;
+ 		txcmpl_ring = &edma_ctx->txcmpl_rings[ring_idx];
+-		if (!txcmpl_ring->napi_added)
++		if (!txcmpl_ring->napi_enabled)
+ 			continue;
+ 
+ 		napi_disable(&txcmpl_ring->napi);
++		txcmpl_ring->napi_enabled = false;
+ 	}
+ }
+ 
+@@ -633,7 +657,10 @@
+ 		if (!txcmpl_ring->napi_added)
+ 			continue;
+ 
+-		napi_disable(&txcmpl_ring->napi);
++		if (txcmpl_ring->napi_enabled) {
++			napi_disable(&txcmpl_ring->napi);
++			txcmpl_ring->napi_enabled = false;
++		}
+ 		netif_napi_del(&txcmpl_ring->napi);
+ 		txcmpl_ring->napi_added = false;
+ 	}

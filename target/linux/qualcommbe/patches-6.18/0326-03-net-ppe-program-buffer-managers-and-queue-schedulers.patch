@@ -1,0 +1,593 @@
+From: Luo Jie <quic_luoj@quicinc.com>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: program buffer managers and queue schedulers
+
+Configure queue resources, service codes, port counters, packet
+distribution and receive ring selection.
+
+Split from:
+  0326-02-net-ppe-scheduler-configuration.patch - [PATCH] net: ppe: provide scheduler configuration
+  0515-net-ethernet-qualcomm-ppe-offload-TBF-with-shaper-precision.patch - [PATCH] net: ethernet: qualcomm: ppe: offload root TBF with precise shaper arithmetic
+  0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+  0620-net-ethernet-qualcomm-ppe-wait-for-FDB-results.patch - [PATCH] net: ethernet: qualcomm: ppe: wait for FDB results
+  0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch - [PATCH] net: ethernet: qualcomm: ppe: offload TBF queue limit
+  0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+  0650-net-ethernet-qualcomm-ppe-program-dual-vlan-transactions.patch - [PATCH] net: ethernet: qualcomm: ppe: program dual-VLAN transactions
+  0675-net-ppe-offload-pppoe-over-qca4b-vlans.patch - [PATCH] net: ppe: offload PPPoE over QCA4B customer VLANs
+  0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+
+Merged from:
+  0326-02-net-ppe-scheduler-configuration.patch - [PATCH] net: ppe: provide scheduler configuration
+  0515-net-ethernet-qualcomm-ppe-offload-TBF-with-shaper-precision.patch - [PATCH] net: ethernet: qualcomm: ppe: offload root TBF with precise shaper arithmetic
+  0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+  0620-net-ethernet-qualcomm-ppe-wait-for-FDB-results.patch - [PATCH] net: ethernet: qualcomm: ppe: wait for FDB results
+  0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch - [PATCH] net: ethernet: qualcomm: ppe: offload TBF queue limit
+  0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+  0650-net-ethernet-qualcomm-ppe-program-dual-vlan-transactions.patch - [PATCH] net: ethernet: qualcomm: ppe: program dual-VLAN transactions
+  0675-net-ppe-offload-pppoe-over-qca4b-vlans.patch - [PATCH] net: ppe: offload PPPoE over QCA4B customer VLANs
+  0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+
+Previous sources (0326-02-net-ppe-scheduler-configuration.patch):
+  Split from:
+    0342-net-qualcomm-Update-IPQ9574-PPE-driver.patch - net: qualcomm: Update IPQ9574 PPE driver
+  Merged from:
+    0326-net-ethernet-qualcomm-Add-PPE-scheduler-config.patch - net: ethernet: qualcomm: Add PPE scheduler config
+    0342-net-qualcomm-Update-IPQ9574-PPE-driver.patch - net: qualcomm: Update IPQ9574 PPE driver
+
+Previous sources (0515-net-ethernet-qualcomm-ppe-offload-TBF-with-shaper-precision.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+  Original-author: ViKing <viking.yfy@qq.com>
+  Source-patch: 0515-net-ethernet-qualcomm-ppe-offload-tbf-to-port-shapers.patch
+  Source-patch: 0614-net-ethernet-qualcomm-ppe-preserve-shaper-precision.patch
+
+Previous sources (0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch):
+  Original-author: JiaY-shi <shi05275@163.com>
+  Merged from:
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0590-net-ethernet-qualcomm-ppe-use-ipq5332-mppe-config.patch - net: ethernet: qualcomm: ppe: use IPQ5332 MPPE config
+
+Previous sources (0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch):
+  Previous merged from (0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch):
+    0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch - net: ethernet: qualcomm: ppe: offload TBF queue limit
+    0685-net-ppe-recompute-tbf-queues-after-mtu-changes.patch - net: ppe: recompute TBF queues after MTU changes
+
+Signed-off-by: Luo Jie <quic_luoj@quicinc.com>
+Signed-off-by: Alexandru Gagniuc <mr.nuke.me@gmail.com>
+Signed-off-by: Balsam CHIHI <balsam.chihi@moment.tech>
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_config.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_config.c
+@@ -8,14 +8,23 @@
+  */
+ 
+ #include <linux/bitfield.h>
++#include <linux/delay.h>
+ #include <linux/bitmap.h>
+ #include <linux/bits.h>
+ #include <linux/device.h>
++#include <linux/if_vlan.h>
++#include <linux/limits.h>
++#include <linux/math64.h>
++#include <linux/of.h>
++#include <linux/ratelimit.h>
+ #include <linux/regmap.h>
++#include <linux/string.h>
+ 
+ #include "ppe.h"
+ #include "ppe_config.h"
++#include "ppe_port.h"
+ #include "ppe_regs.h"
++#include "ppe_vp.h"
+ 
+ #define PPE_QUEUE_SCH_PRI_NUM		8
+ 
+@@ -30,6 +39,7 @@
+  * @resume_offset: Resume offset from the threshold value.
+  * @resume_ceil: Ceil to resume from the back pressure state.
+  * @dynamic: Dynamic threshold used or not.
++ * @flow_control: Enable flow control for this BM port range.
+  *
+  * The is for configuring the threshold that impacts the port
+  * flow control.
+@@ -44,6 +54,7 @@
+ 	unsigned int resume_offset;
+ 	unsigned int resume_ceil;
+ 	bool dynamic;
++	bool flow_control;
+ };
+ 
+ /**
+@@ -125,6 +136,7 @@
+  * @pri_max: Max priority configured.
+  * @flow_id: Strict priority ID.
+  * @drr_node_id: Node ID for scheduler.
++ * @qos_bands: Group the first twelve queues into four-bucket QoS bands.
+  *
+  * PPE port scheduler configuration which decides the priority in the
+  * packet scheduler for the egress port.
+@@ -137,6 +149,7 @@
+ 	unsigned int pri_max;
+ 	unsigned int flow_id;
+ 	unsigned int drr_node_id;
++	bool qos_bands;
+ };
+ 
+ /**
+@@ -167,12 +180,113 @@
+ 	unsigned int l1node_end;
+ };
+ 
++/* IPQ5332 contains the smaller MPPE block. Its buffer pool and arbitration
++ * tables differ from the APPE block in IPQ9574. These values match the MPPE
++ * hardware initialization in QSDK.
++ */
++
++static const struct ppe_bm_port_config ipq5332_ppe_bm_port_config[] = {
++	{
++		.port_id_start	= 0,
++		.port_id_end	= 7,
++		.pre_alloc	= 12,
++		.in_fly_buf	= 40,
++		.ceil		= 30,
++		.weight		= 7,
++		.resume_offset	= 5,
++		.resume_ceil	= 20,
++		.dynamic	= true,
++		.flow_control	= true,
++	},
++	{
++		.port_id_start	= 8,
++		.port_id_end	= 9,
++		.pre_alloc	= 12,
++		.in_fly_buf	= 128,
++		.ceil		= 48,
++		.weight		= 7,
++		.resume_offset	= 5,
++		.resume_ceil	= 20,
++		.dynamic	= true,
++		.flow_control	= false,
++	},
++};
++
++
++static const struct ppe_qm_queue_config ipq5332_ppe_qm_queue_config[] = {
++	{
++		.queue_start	= 0,
++		.queue_end	= 255,
++		.prealloc_buf	= 0,
++		.ceil		= 300,
++		.weight		= 7,
++		.resume_offset	= 18,
++		.dynamic	= true,
++	},
++	{
++		.queue_start	= 256,
++		.queue_end	= 299,
++		.prealloc_buf	= 0,
++		.ceil		= 50,
++		.weight		= 0,
++		.resume_offset	= 18,
++		.dynamic	= false,
++	},
++};
++
++static const struct ppe_scheduler_bm_config ipq5332_ppe_sch_bm_config[] = {
++	{true,  PPE_SCH_INGRESS, 2, false, 0},
++	{true,  PPE_SCH_EGRESS,  0, false, 0},
++	{true,  PPE_SCH_INGRESS, 1, false, 0},
++	{true,  PPE_SCH_EGRESS,  1, false, 0},
++	{true,  PPE_SCH_INGRESS, 2, false, 0},
++	{true,  PPE_SCH_EGRESS,  2, false, 0},
++	{true,  PPE_SCH_INGRESS, 0, false, 0},
++	{true,  PPE_SCH_EGRESS,  0, false, 0},
++	{true,  PPE_SCH_INGRESS, 2, false, 0},
++	{true,  PPE_SCH_EGRESS,  1, false, 0},
++	{true,  PPE_SCH_INGRESS, 1, false, 0},
++	{true,  PPE_SCH_EGRESS,  2, false, 0},
++	{true,  PPE_SCH_INGRESS, 0, false, 0},
++	{true,  PPE_SCH_EGRESS,  0, false, 0},
++	{true,  PPE_SCH_INGRESS, 1, false, 0},
++	{true,  PPE_SCH_EGRESS,  1, false, 0},
++	{true,  PPE_SCH_INGRESS, 2, false, 0},
++	{true,  PPE_SCH_EGRESS,  2, false, 0},
++	{true,  PPE_SCH_INGRESS, 1, false, 0},
++	{true,  PPE_SCH_EGRESS,  0, false, 0},
++	{true,  PPE_SCH_INGRESS, 2, false, 0},
++	{true,  PPE_SCH_EGRESS,  1, false, 0},
++	{true,  PPE_SCH_INGRESS, 0, false, 0},
++	{true,  PPE_SCH_EGRESS,  2, false, 0},
++	{true,  PPE_SCH_INGRESS, 2, false, 0},
++	{true,  PPE_SCH_EGRESS,  0, false, 0},
++	{true,  PPE_SCH_INGRESS, 1, false, 0},
++	{true,  PPE_SCH_EGRESS,  1, false, 0},
++	{true,  PPE_SCH_INGRESS, 0, false, 0},
++	{true,  PPE_SCH_EGRESS,  2, false, 0},
++	{true,  PPE_SCH_INGRESS, 1, false, 0},
++	{false, PPE_SCH_INGRESS, 0, false, 0},
++};
++
++static const struct ppe_scheduler_qm_config ipq5332_ppe_sch_qm_config[] = {
++	{0x0, 2, 0, false, 0},
++	{0x0, 1, 2, false, 0},
++	{0x0, 0, 1, false, 0},
++	{0x0, 0, 2, false, 0},
++	{0x0, 1, 0, false, 0},
++	{0x0, 2, 1, false, 0},
++	{0x0, 0, 2, false, 0},
++	{0x0, 0, 1, false, 0},
++	{0x0, 0, 2, false, 0},
++	{0x0, 0, 1, false, 0},
++};
++
+ /* There are total 2048 buffers available in PPE, out of which some
+  * buffers are reserved for some specific purposes per PPE port. The
+  * rest of the pool of 1550 buffers are assigned to the general 'group0'
+  * which is shared among all ports of the PPE.
+  */
+-static const int ipq9574_ppe_bm_group_config = 1550;
+ 
+ /* The buffer configurations per PPE port. There are 15 BM ports and
+  * 4 BM groups supported by PPE. BM port (0-7) is for EDMA port 0,
+@@ -191,6 +305,7 @@
+ 		.resume_offset	= 8,
+ 		.resume_ceil	= 0,
+ 		.dynamic	= true,
++		.flow_control	= true,
+ 	},
+ 	{
+ 		/* Buffer configuration for the BM port ID 1-7 of EDMA. */
+@@ -203,6 +318,7 @@
+ 		.resume_offset	= 36,
+ 		.resume_ceil	= 0,
+ 		.dynamic	= true,
++		.flow_control	= true,
+ 	},
+ 	{
+ 		/* Buffer configuration for the BM port ID 8-13 of PPE ports. */
+@@ -215,6 +331,7 @@
+ 		.resume_offset	= 36,
+ 		.resume_ceil	= 0,
+ 		.dynamic	= true,
++		.flow_control	= true,
+ 	},
+ 	{
+ 		/* Buffer configuration for the BM port ID 14 of EIP. */
+@@ -227,6 +344,7 @@
+ 		.resume_offset	= 36,
+ 		.resume_ceil	= 0,
+ 		.dynamic	= true,
++		.flow_control	= true,
+ 	},
+ };
+ 
+@@ -238,7 +356,6 @@
+  * assigned to the general 'group0', which is the group assigned to all
+  * queues by default.
+  */
+-static const int ipq9574_ppe_qm_group_config = 2000;
+ 
+ /* Default QM settings for unicast and multicast queues for IPQ9754. */
+ static const struct ppe_qm_queue_config ipq9574_ppe_qm_queue_config[] = {
+@@ -439,6 +556,45 @@
+ 	{0x98, 6, 5, true, 2},
+ };
+ 
++struct ppe_queue_profile {
++	const struct ppe_bm_port_config *bm_ports;
++	const struct ppe_qm_queue_config *qm_queues;
++	const struct ppe_scheduler_bm_config *bm_schedule;
++	const struct ppe_scheduler_qm_config *qm_schedule;
++	unsigned int bm_group_limit;
++	unsigned int qm_group_limit;
++	unsigned int num_bm_ports;
++	unsigned int num_qm_queues;
++	unsigned int num_bm_schedule;
++	unsigned int num_qm_schedule;
++};
++
++const struct ppe_queue_profile ppe_ipq5332_queue_profile = {
++	.bm_ports = ipq5332_ppe_bm_port_config,
++	.qm_queues = ipq5332_ppe_qm_queue_config,
++	.bm_schedule = ipq5332_ppe_sch_bm_config,
++	.qm_schedule = ipq5332_ppe_sch_qm_config,
++	.bm_group_limit = 360,
++	.qm_group_limit = 500,
++	.num_bm_ports = ARRAY_SIZE(ipq5332_ppe_bm_port_config),
++	.num_qm_queues = ARRAY_SIZE(ipq5332_ppe_qm_queue_config),
++	.num_bm_schedule = ARRAY_SIZE(ipq5332_ppe_sch_bm_config),
++	.num_qm_schedule = ARRAY_SIZE(ipq5332_ppe_sch_qm_config),
++};
++
++const struct ppe_queue_profile ppe_ipq9574_queue_profile = {
++	.bm_ports = ipq9574_ppe_bm_port_config,
++	.qm_queues = ipq9574_ppe_qm_queue_config,
++	.bm_schedule = ipq9574_ppe_sch_bm_config,
++	.qm_schedule = ipq9574_ppe_sch_qm_config,
++	.bm_group_limit = 1550,
++	.qm_group_limit = 2000,
++	.num_bm_ports = ARRAY_SIZE(ipq9574_ppe_bm_port_config),
++	.num_qm_queues = ARRAY_SIZE(ipq9574_ppe_qm_queue_config),
++	.num_bm_schedule = ARRAY_SIZE(ipq9574_ppe_sch_bm_config),
++	.num_qm_schedule = ARRAY_SIZE(ipq9574_ppe_sch_qm_config),
++};
++
+ static const struct ppe_scheduler_port_config ppe_port_sch_config[] = {
+ 	{
+ 		.port		= 0,
+@@ -544,7 +700,7 @@
+ 		.flow_level	= true,
+ 		.node_id	= 36,
+ 		.loop_num	= 2,
+-		.pri_max	= 0,
++		.pri_max	= 2,
+ 		.flow_id	= 1,
+ 		.drr_node_id	= 8,
+ 	},
+@@ -556,6 +712,7 @@
+ 		.pri_max	= 8,
+ 		.flow_id	= 36,
+ 		.drr_node_id	= 48,
++		.qos_bands	= true,
+ 	},
+ 	{
+ 		.port		= 1,
+@@ -571,7 +728,7 @@
+ 		.flow_level	= true,
+ 		.node_id	= 40,
+ 		.loop_num	= 2,
+-		.pri_max	= 0,
++		.pri_max	= 2,
+ 		.flow_id	= 2,
+ 		.drr_node_id	= 12,
+ 	},
+@@ -583,6 +740,7 @@
+ 		.pri_max	= 8,
+ 		.flow_id	= 40,
+ 		.drr_node_id	= 64,
++		.qos_bands	= true,
+ 	},
+ 	{
+ 		.port		= 2,
+@@ -598,7 +756,7 @@
+ 		.flow_level	= true,
+ 		.node_id	= 44,
+ 		.loop_num	= 2,
+-		.pri_max	= 0,
++		.pri_max	= 2,
+ 		.flow_id	= 3,
+ 		.drr_node_id	= 16,
+ 	},
+@@ -610,6 +768,7 @@
+ 		.pri_max	= 8,
+ 		.flow_id	= 44,
+ 		.drr_node_id	= 80,
++		.qos_bands	= true,
+ 	},
+ 	{
+ 		.port		= 3,
+@@ -625,7 +784,7 @@
+ 		.flow_level	= true,
+ 		.node_id	= 48,
+ 		.loop_num	= 2,
+-		.pri_max	= 0,
++		.pri_max	= 2,
+ 		.flow_id	= 4,
+ 		.drr_node_id	= 20,
+ 	},
+@@ -637,6 +796,7 @@
+ 		.pri_max	= 8,
+ 		.flow_id	= 48,
+ 		.drr_node_id	= 96,
++		.qos_bands	= true,
+ 	},
+ 	{
+ 		.port		= 4,
+@@ -652,7 +812,7 @@
+ 		.flow_level	= true,
+ 		.node_id	= 52,
+ 		.loop_num	= 2,
+-		.pri_max	= 0,
++		.pri_max	= 2,
+ 		.flow_id	= 5,
+ 		.drr_node_id	= 24,
+ 	},
+@@ -664,6 +824,7 @@
+ 		.pri_max	= 8,
+ 		.flow_id	= 52,
+ 		.drr_node_id	= 112,
++		.qos_bands	= true,
+ 	},
+ 	{
+ 		.port		= 5,
+@@ -679,7 +840,7 @@
+ 		.flow_level	= true,
+ 		.node_id	= 56,
+ 		.loop_num	= 2,
+-		.pri_max	= 0,
++		.pri_max	= 2,
+ 		.flow_id	= 6,
+ 		.drr_node_id	= 28,
+ 	},
+@@ -691,6 +852,7 @@
+ 		.pri_max	= 8,
+ 		.flow_id	= 56,
+ 		.drr_node_id	= 128,
++		.qos_bands	= true,
+ 	},
+ 	{
+ 		.port		= 6,
+@@ -706,7 +868,7 @@
+ 		.flow_level	= true,
+ 		.node_id	= 60,
+ 		.loop_num	= 2,
+-		.pri_max	= 0,
++		.pri_max	= 2,
+ 		.flow_id	= 7,
+ 		.drr_node_id	= 32,
+ 	},
+@@ -718,6 +880,7 @@
+ 		.pri_max	= 8,
+ 		.flow_id	= 60,
+ 		.drr_node_id	= 144,
++		.qos_bands	= true,
+ 	},
+ 	{
+ 		.port		= 7,
+@@ -889,6 +1052,51 @@
+ 				  val);
+ }
+ 
++/* Get the PPE queue level scheduler configuration. */
++static int ppe_scheduler_l0_queue_map_get(struct ppe_device *ppe_dev,
++					  int node_id, int *port,
++					  struct ppe_scheduler_cfg *scheduler_cfg)
++{
++	u32 val, reg;
++	int ret;
++
++	reg = PPE_L0_FLOW_MAP_TBL_ADDR + node_id * PPE_L0_FLOW_MAP_TBL_INC;
++	ret = regmap_read(ppe_dev->regmap, reg, &val);
++	if (ret)
++		return ret;
++
++	scheduler_cfg->flow_id = FIELD_GET(PPE_L0_FLOW_MAP_TBL_FLOW_ID, val);
++	scheduler_cfg->pri = FIELD_GET(PPE_L0_FLOW_MAP_TBL_C_PRI, val);
++	scheduler_cfg->drr_node_wt = FIELD_GET(PPE_L0_FLOW_MAP_TBL_C_NODE_WT, val);
++
++	reg = PPE_L0_C_FLOW_CFG_TBL_ADDR +
++	      (scheduler_cfg->flow_id * PPE_QUEUE_SCH_PRI_NUM + scheduler_cfg->pri) *
++	      PPE_L0_C_FLOW_CFG_TBL_INC;
++
++	ret = regmap_read(ppe_dev->regmap, reg, &val);
++	if (ret)
++		return ret;
++
++	scheduler_cfg->drr_node_id = FIELD_GET(PPE_L0_C_FLOW_CFG_TBL_NODE_ID, val);
++	scheduler_cfg->unit_is_packet = FIELD_GET(PPE_L0_C_FLOW_CFG_TBL_NODE_CREDIT_UNIT, val);
++
++	reg = PPE_L0_FLOW_PORT_MAP_TBL_ADDR + node_id * PPE_L0_FLOW_PORT_MAP_TBL_INC;
++	ret = regmap_read(ppe_dev->regmap, reg, &val);
++	if (ret)
++		return ret;
++
++	*port = FIELD_GET(PPE_L0_FLOW_PORT_MAP_TBL_PORT_NUM, val);
++
++	reg = PPE_L0_COMP_CFG_TBL_ADDR + node_id * PPE_L0_COMP_CFG_TBL_INC;
++	ret = regmap_read(ppe_dev->regmap, reg, &val);
++	if (ret)
++		return ret;
++
++	scheduler_cfg->frame_mode = FIELD_GET(PPE_L0_COMP_CFG_TBL_NODE_METER_LEN, val);
++
++	return 0;
++}
++
+ /* Set the PPE flow level scheduler configuration. */
+ static int ppe_scheduler_l1_queue_map_set(struct ppe_device *ppe_dev,
+ 					  int node_id, int port,
+@@ -941,6 +1149,50 @@
+ 	return regmap_update_bits(ppe_dev->regmap, reg, PPE_L1_COMP_CFG_TBL_NODE_METER_LEN, val);
+ }
+ 
++/* Get the PPE flow level scheduler configuration. */
++static int ppe_scheduler_l1_queue_map_get(struct ppe_device *ppe_dev,
++					  int node_id, int *port,
++					  struct ppe_scheduler_cfg *scheduler_cfg)
++{
++	u32 val, reg;
++	int ret;
++
++	reg = PPE_L1_FLOW_MAP_TBL_ADDR + node_id * PPE_L1_FLOW_MAP_TBL_INC;
++	ret = regmap_read(ppe_dev->regmap, reg, &val);
++	if (ret)
++		return ret;
++
++	scheduler_cfg->flow_id = FIELD_GET(PPE_L1_FLOW_MAP_TBL_FLOW_ID, val);
++	scheduler_cfg->pri = FIELD_GET(PPE_L1_FLOW_MAP_TBL_C_PRI, val);
++	scheduler_cfg->drr_node_wt = FIELD_GET(PPE_L1_FLOW_MAP_TBL_C_NODE_WT, val);
++
++	reg = PPE_L1_C_FLOW_CFG_TBL_ADDR +
++	      (scheduler_cfg->flow_id * PPE_QUEUE_SCH_PRI_NUM + scheduler_cfg->pri) *
++	      PPE_L1_C_FLOW_CFG_TBL_INC;
++	ret = regmap_read(ppe_dev->regmap, reg, &val);
++	if (ret)
++		return ret;
++
++	scheduler_cfg->drr_node_id = FIELD_GET(PPE_L1_C_FLOW_CFG_TBL_NODE_ID, val);
++	scheduler_cfg->unit_is_packet = FIELD_GET(PPE_L1_C_FLOW_CFG_TBL_NODE_CREDIT_UNIT, val);
++
++	reg = PPE_L1_FLOW_PORT_MAP_TBL_ADDR + node_id * PPE_L1_FLOW_PORT_MAP_TBL_INC;
++	ret = regmap_read(ppe_dev->regmap, reg, &val);
++	if (ret)
++		return ret;
++
++	*port = FIELD_GET(PPE_L1_FLOW_PORT_MAP_TBL_PORT_NUM, val);
++
++	reg = PPE_L1_COMP_CFG_TBL_ADDR + node_id * PPE_L1_COMP_CFG_TBL_INC;
++	ret = regmap_read(ppe_dev->regmap, reg, &val);
++	if (ret)
++		return ret;
++
++	scheduler_cfg->frame_mode = FIELD_GET(PPE_L1_COMP_CFG_TBL_NODE_METER_LEN, val);
++
++	return 0;
++}
++
+ /**
+  * ppe_queue_scheduler_set - Configure scheduler for PPE hardware queue
+  * @ppe_dev: PPE device
+@@ -1216,6 +1468,51 @@
+ 	return regmap_set_bits(ppe_dev->regmap, reg, PPE_PORT_EG_VLAN_TBL_TX_COUNTING_EN);
+ }
+ 
++/**
++ * ppe_port_vlan_ingress_type_set - Select the ingress QinQ role of a port
++ * @ppe_dev: PPE device
++ * @port: PPE port
++ * @core: Treat a single provider tag as an S-tag
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_port_vlan_ingress_type_set(struct ppe_device *ppe_dev, int port,
++				   bool core)
++{
++	u32 reg, role = core ? PPE_PORT_PARSING_REG_PORT_ROLE : 0;
++
++	if (port < 0 || port >= PPE_PORT_PARSING_REG_ENTRIES)
++		return -EINVAL;
++
++	reg = PPE_PORT_PARSING_REG_ADDR + PPE_PORT_PARSING_REG_INC * port;
++
++	return regmap_update_bits(ppe_dev->regmap, reg,
++				  PPE_PORT_PARSING_REG_PORT_ROLE, role);
++}
++
++/**
++ * ppe_port_vlan_egress_type_set - Select the egress QinQ role of a port
++ * @ppe_dev: PPE device
++ * @port: PPE port
++ * @core: Emit a single provider tag from the S-tag slot
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_port_vlan_egress_type_set(struct ppe_device *ppe_dev, int port,
++				  bool core)
++{
++	u32 reg;
++
++	if (port < 0 || port >= PPE_PORT_EG_VLAN_TBL_ENTRIES)
++		return -EINVAL;
++
++	reg = PPE_PORT_EG_VLAN_TBL_ADDR + PPE_PORT_EG_VLAN_TBL_INC * port;
++
++	return regmap_update_bits(ppe_dev->regmap, reg,
++				  PPE_PORT_EG_VLAN_TBL_VLAN_TYPE,
++				  core ? PPE_PORT_EG_VLAN_TBL_VLAN_TYPE : 0);
++}
++
+ static int ppe_rss_hash_ipv4_config(struct ppe_device *ppe_dev, int index,
+ 				    struct ppe_rss_hash_cfg cfg)
+ {

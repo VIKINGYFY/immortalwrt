@@ -1,0 +1,437 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: map bridge ports and VLANs to VSIs
+
+Track bridge instances and VLAN domains and program membership and
+translation rules for their ports.
+
+Split from:
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+  0502-net-ethernet-qualcomm-ppe-trap-bpdu-to-cpu.patch - [PATCH] net: ethernet: qualcomm: ppe: trap BPDUs to the CPU port
+  0503-net-ethernet-qualcomm-ppe-report-learned-fdb-to-bridge.patch - [PATCH] net: ethernet: qualcomm: ppe: report learned FDB entries to the bridge
+  0504-net-ethernet-qualcomm-ppe-offload-bridge-port-flags.patch - [PATCH] net: ethernet: qualcomm: ppe: offload bridge port flags
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch - [PATCH] net: ethernet: qualcomm: ppe: age out learned FDB entries
+  0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+
+Merged from:
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+  0502-net-ethernet-qualcomm-ppe-trap-bpdu-to-cpu.patch - [PATCH] net: ethernet: qualcomm: ppe: trap BPDUs to the CPU port
+  0503-net-ethernet-qualcomm-ppe-report-learned-fdb-to-bridge.patch - [PATCH] net: ethernet: qualcomm: ppe: report learned FDB entries to the bridge
+  0504-net-ethernet-qualcomm-ppe-offload-bridge-port-flags.patch - [PATCH] net: ethernet: qualcomm: ppe: offload bridge port flags
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch - [PATCH] net: ethernet: qualcomm: ppe: age out learned FDB entries
+  0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+
+Previous sources (0500-02-net-ppe-bridge-membership.patch):
+  Previous merged from (0500-02-net-ppe-bridge-membership.patch):
+    0500-02-net-ethernet-qualcomm-ppe-add-l2-bridge-config-helpers.patch
+    0500-03-net-ethernet-qualcomm-ppe-prepare-edma-for-bridge-offload.patch
+    0500-04-net-ethernet-qualcomm-ppe-add-switchdev-bridge-offload.patch
+
+Previous sources (0505-01-net-ppe-bridge-vlan-domains.patch):
+  Merged from:
+    0505-01-net-ethernet-qualcomm-ppe-add-vlan-config-helpers.patch
+    0505-02-net-ethernet-qualcomm-ppe-offload-vlan-aware-bridges.patch
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch):
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch):
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_bridge.c
+@@ -0,0 +1,367 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (c) 2026 Kenneth Kasilag <kenneth@kasilag.me>
++ */
++
++/* switchdev based offload of software bridges to the PPE L2 bridge.
++ *
++ * Offloaded software bridges are backed by VSIs (virtual switch
++ * instances) of the PPE, within which the hardware learns and forwards
++ * autonomously, with the aging of the learned entries driven by the
++ * FDB synchronization work. PPE ports joined to a VLAN-unaware bridge
++ * are bound directly to its single VSI. On a VLAN-aware bridge each
++ * VLAN is backed by its own VSI, and ingress VLAN translation rules
++ * assign the packets of the member ports to it, with the egress tag
++ * modes of the VSI providing tagged or untagged egress per port. The
++ * CPU port is a member of every VSI, so that unknown unicast,
++ * multicast and broadcast packets are flooded to the CPU and reach
++ * software ports (such as wireless interfaces) of the bridge.
++ */
++
++#include <linux/etherdevice.h>
++#include <linux/hashtable.h>
++#include <linux/if_bridge.h>
++#include <linux/jiffies.h>
++#include <linux/netdevice.h>
++#include <linux/notifier.h>
++#include <linux/rtnetlink.h>
++#include <linux/slab.h>
++#include <linux/workqueue.h>
++#include <net/switchdev.h>
++
++#include "edma_port.h"
++#include "ppe.h"
++#include "ppe_bridge.h"
++#include "ppe_config.h"
++#include "ppe_regs.h"
++
++/**
++ * struct ppe_bridge_vsi - State of a VSI backing an offloaded bridge.
++ * @br: Bridge device the VSI backs, NULL when the VSI is free. A
++ * VLAN-unaware bridge is backed by one VSI, a VLAN-aware bridge by
++ * one VSI per VLAN.
++ * @vid: VLAN ID the VSI carries, 0 for a VLAN-unaware bridge.
++ * @members: Bitmap of the PPE ports joined to the VSI, without the
++ * CPU port.
++ * @untagged: Bitmap of the member ports which egress untagged.
++ * @pvids: Bitmap of the member ports with this VLAN as their PVID.
++ * @xlt_tagged: Ingress translation rule index matching tagged packets
++ * of the VLAN on the member ports, negative when not allocated.
++ * @xlt_pvid: Ingress translation rule index matching untagged and
++ * priority-tagged packets on the PVID ports, negative when not
++ * allocated.
++ * @ageing_time: Ageing time of the bridge in jiffies, applied to the
++ * dynamic hardware FDB entries of the VSI.
++ * @poisoned: Hardware teardown failed; never allocate this slot again.
++ */
++struct ppe_bridge_vsi {
++	struct net_device *br;
++	u16 vid;
++	unsigned int members;
++	unsigned int untagged;
++	unsigned int pvids;
++	int xlt_tagged;
++	int xlt_pvid;
++	unsigned long ageing_time;
++	bool poisoned;
++};
++
++/**
++ * struct ppe_bridge_port - Bridge state of a PPE port.
++ * @bridge: Bridge device the port is offloaded to, NULL when the port
++ * is not offloaded.
++ * @dev: Net device of the port, valid while the port is offloaded.
++ * @vsi: VSI ID the port is bound to when offloaded to a VLAN-unaware
++ * bridge, negative otherwise. Ports of a VLAN-aware bridge are not
++ * bound to a VSI, the ingress translation rules assign one per VLAN.
++ * @pvid: PVID of the port on a VLAN-aware bridge, 0 when none.
++ * @flags: Offloaded bridge port flags of the port.
++ * @mrouter: Port leads to a multicast router and is included in the
++ * bitmap of every offloaded multicast group of its bridge.
++ */
++struct ppe_bridge_port {
++	struct net_device *bridge;
++	struct net_device *dev;
++	int vsi;
++	u16 pvid;
++	unsigned long flags;
++	bool mrouter;
++};
++
++/* The bridge port flags the offload supports, matching the defaults of
++ * a newly added bridge port.
++ */
++#define PPE_BRIDGE_SUPPORTED_FLAGS	(BR_LEARNING | BR_FLOOD | \
++					 BR_MCAST_FLOOD | BR_BCAST_FLOOD)
++
++/**
++ * struct ppe_bridge - Global PPE bridge offload state.
++ * @ppe_dev: Back pointer to the PPE device.
++ * @netdev_nb: Notifier for bridge join and leave events of the ports.
++ * @switchdev_nb: Notifier for atomic switchdev events (FDB).
++ * @switchdev_blocking_nb: Notifier for blocking switchdev events.
++ * @fdb_wq: Ordered workqueue processing the deferred FDB events.
++ * @fdb_sync: Delayed work synchronizing hardware-learned FDB entries
++ * to the bridge and aging them out, running while any port is
++ * offloaded.
++ * @fdb_ht: Shadow of the dynamic hardware FDB entries reported to the
++ * bridge, to tell new and aged-out entries apart while walking the
++ * hardware table.
++ * @mdb_ht: Offloaded multicast groups, hashed like @fdb_ht.
++ * @xlt_used: Allocation bitmap of the ingress VLAN translation rules.
++ * @shutdown: Tear-down in progress, stops the FDB synchronization from
++ * rescheduling itself.
++ * @vsis: State of the PPE VSIs.
++ * @ports: Bridge state of the PPE ports, indexed by port ID.
++ *
++ * All state is protected by RTNL: bridge join and leave events run
++ * under RTNL, and the deferred switchdev attribute events, the FDB
++ * work items and the FDB synchronization are processed under RTNL
++ * as well.
++ */
++struct ppe_bridge {
++	struct ppe_device *ppe_dev;
++	struct notifier_block netdev_nb;
++	struct notifier_block switchdev_nb;
++	struct notifier_block switchdev_blocking_nb;
++	struct workqueue_struct *fdb_wq;
++	struct delayed_work fdb_sync;
++	DECLARE_HASHTABLE(fdb_ht, 8);
++	DECLARE_HASHTABLE(mdb_ht, 6);
++	DECLARE_BITMAP(xlt_used, PPE_XLT_RULE_TBL_ENTRIES);
++	bool shutdown;
++	struct ppe_bridge_vsi vsis[PPE_VSI_TBL_ENTRIES];
++	struct ppe_bridge_port ports[];
++};
++
++/* Interval of the synchronization of hardware-learned FDB entries to
++ * the bridge. It bounds the staleness of the FDB listing of the bridge
++ * and the granularity of the aging of the hardware entries, the
++ * hardware forwards learned traffic on its own.
++ */
++#define PPE_BRIDGE_FDB_SYNC_INTERVAL	msecs_to_jiffies(5000)
++
++/* Ageing time of the dynamic hardware FDB entries until the bridge
++ * reports its own, matching the default of the software bridge.
++ */
++#define PPE_BRIDGE_DEFAULT_AGEING_TIME	(300 * HZ)
++
++/**
++ * struct ppe_bridge_fdb - Shadow of a dynamic hardware FDB entry.
++ * @node: Hash table node, hashed by MAC address and VSI.
++ * @addr: MAC address of the entry.
++ * @vsi: VSI of the entry.
++ * @port: Destination PPE port of the entry.
++ * @seen: Entry was found in the current hardware table walk.
++ * @last_used: Time the entry was last seen with a fresh hardware age
++ * value, aged out once it stays stale past the bridge ageing time.
++ */
++struct ppe_bridge_fdb {
++	struct hlist_node node;
++	unsigned char addr[ETH_ALEN];
++	u8 vsi;
++	u8 port;
++	bool seen;
++	unsigned long last_used;
++};
++
++/**
++ * struct ppe_bridge_fdb_work - Deferred FDB event of an offloaded port.
++ * @work: Work structure.
++ * @pb: Global PPE bridge offload state.
++ * @dev: PPE port net device the event applies to, held while queued.
++ * @event: SWITCHDEV_FDB_ADD_TO_DEVICE or SWITCHDEV_FDB_DEL_TO_DEVICE.
++ * @addr: MAC address of the FDB entry.
++ * @vid: VLAN ID of the FDB entry, 0 on VLAN-unaware bridges.
++ * @host_addr: Entry points to the CPU port instead of the PPE port,
++ * used for the addresses of the bridge itself and for addresses on
++ * software ports of the bridge (assisted learning).
++ * @notify_offloaded: Report the entry as offloaded to the bridge.
++ */
++struct ppe_bridge_fdb_work {
++	struct work_struct work;
++	struct ppe_bridge *pb;
++	struct net_device *dev;
++	unsigned long event;
++	unsigned char addr[ETH_ALEN];
++	u16 vid;
++	bool host_addr;
++	bool notify_offloaded;
++};
++
++static int ppe_bridge_port_id(struct net_device *dev)
++{
++	struct edma_port_priv *port_priv = netdev_priv(dev);
++
++	return port_priv->ppe_port->port_id;
++}
++
++/* Find the VSI backing (bridge, VID), negative when there is none. */
++static int ppe_bridge_vsi_find(struct ppe_bridge *pb, struct net_device *br,
++			       u16 vid)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(pb->vsis); i++)
++		if (pb->vsis[i].br == br && pb->vsis[i].vid == vid)
++			return i;
++
++	return -ENOENT;
++}
++
++/* Get the VSI backing (bridge, VID), allocating a free VSI when there
++ * is none. Negative when the VSIs are exhausted.
++ */
++static int ppe_bridge_vsi_get(struct ppe_bridge *pb, struct net_device *br,
++			      u16 vid)
++{
++	int i, vsi;
++
++	vsi = ppe_bridge_vsi_find(pb, br, vid);
++	if (vsi >= 0)
++		return vsi;
++
++	for (i = 0; i < ARRAY_SIZE(pb->vsis); i++) {
++		if (pb->vsis[i].br || pb->vsis[i].poisoned)
++			continue;
++
++		pb->vsis[i].br = br;
++		pb->vsis[i].vid = vid;
++		pb->vsis[i].members = 0;
++		pb->vsis[i].untagged = 0;
++		pb->vsis[i].pvids = 0;
++		pb->vsis[i].xlt_tagged = -1;
++		pb->vsis[i].xlt_pvid = -1;
++		pb->vsis[i].ageing_time = PPE_BRIDGE_DEFAULT_AGEING_TIME;
++
++		return i;
++	}
++
++	return -ENOSPC;
++}
++
++/* Update the member and flood bitmaps of a VSI from its members and
++ * their bridge port flags. The CPU port is always a member and a flood
++ * target, so that packets without a hit on a hardware FDB entry reach
++ * the software ports of the bridge.
++ */
++static int ppe_bridge_vsi_hw_update(struct ppe_bridge *pb, int vsi)
++{
++	unsigned int member, uuc, umc, bc;
++	int i;
++
++	member = BIT(0) | pb->vsis[vsi].members;
++	uuc = BIT(0);
++	umc = BIT(0);
++	bc = BIT(0);
++
++	for (i = 1; i < pb->ppe_dev->num_ports; i++) {
++		if (!(pb->vsis[vsi].members & BIT(i)))
++			continue;
++
++		if (pb->ports[i].flags & BR_FLOOD)
++			uuc |= BIT(i);
++		/* Multicast without an offloaded group entry floods to
++		 * the members, which is what the software bridge does
++		 * with groups outside its MDB, with or without
++		 * snooping. Snooped groups forward along their own FDB
++		 * entries instead.
++		 */
++		if (pb->ports[i].flags & BR_MCAST_FLOOD)
++			umc |= BIT(i);
++		if (pb->ports[i].flags & BR_BCAST_FLOOD)
++			bc |= BIT(i);
++	}
++
++	return ppe_vsi_members_set(pb->ppe_dev, vsi, member, uuc, umc, bc);
++}
++
++/* Update the per-port egress tag modes of a VSI. The VSI of a
++ * VLAN-unaware bridge leaves packets unmodified on all ports. On a
++ * VLAN VSI, member ports egress tagged or untagged as configured,
++ * non-member ports (which never see VSI-forwarded traffic) are left
++ * unmodified, and the CPU port egresses tagged, so that the software
++ * ports of the bridge see the VLAN of flooded packets.
++ */
++static int ppe_bridge_vsi_eg_update(struct ppe_bridge *pb, int vsi)
++{
++	struct ppe_bridge_vsi *v = &pb->vsis[vsi];
++	u32 modes = 0;
++	int i, mode;
++
++	for (i = 0; i < pb->ppe_dev->num_ports; i++) {
++		if (!v->vid)
++			mode = PPE_EG_VLAN_MODE_UNMODIFIED;
++		else if (i == 0)
++			mode = PPE_EG_VLAN_MODE_TAGGED;
++		else if (!(v->members & BIT(i)))
++			mode = PPE_EG_VLAN_MODE_UNMODIFIED;
++		else if (v->untagged & BIT(i))
++			mode = PPE_EG_VLAN_MODE_UNTAGGED;
++		else
++			mode = PPE_EG_VLAN_MODE_TAGGED;
++
++		modes |= mode << (i * 2);
++	}
++
++	return ppe_vsi_eg_mode_set(pb->ppe_dev, vsi, modes);
++}
++
++/* Keep the two ingress translation rules of a VLAN VSI in sync with
++ * its state: one rule assigning tagged packets of the VLAN on the
++ * member ports, one rule assigning untagged and priority-tagged
++ * packets on the ports with this VLAN as PVID. Rules are allocated
++ * and released as the port bitmaps become non-empty and empty.
++ */
++static int ppe_bridge_vsi_xlt_update(struct ppe_bridge *pb, int vsi)
++{
++	struct ppe_bridge_vsi *v = &pb->vsis[vsi];
++	struct {
++		unsigned int bitmap;
++		int vid;
++		int *index;
++	} rules[2] = {
++		{ v->members, v->vid, &v->xlt_tagged },
++		{ v->pvids, -1, &v->xlt_pvid },
++	};
++	int i, idx, ret;
++
++	/* The VSI of a VLAN-unaware bridge binds its ports directly
++	 * and has no translation rules.
++	 */
++	if (!v->vid)
++		return 0;
++
++	for (i = 0; i < ARRAY_SIZE(rules); i++) {
++		idx = *rules[i].index;
++
++		if (!rules[i].bitmap) {
++			if (idx < 0)
++				continue;
++
++			ret = ppe_ing_xlt_rule_clear(pb->ppe_dev, idx);
++			if (ret)
++				return ret;
++
++			clear_bit(idx, pb->xlt_used);
++			*rules[i].index = -1;
++			continue;
++		}
++
++		if (idx < 0) {
++			idx = find_first_zero_bit(pb->xlt_used,
++						  PPE_XLT_RULE_TBL_ENTRIES);
++			if (idx >= PPE_XLT_RULE_TBL_ENTRIES)
++				return -ENOSPC;
++		}
++
++		ret = ppe_ing_xlt_rule_set(pb->ppe_dev, idx, rules[i].bitmap,
++					   rules[i].vid, vsi, false);
++		if (ret)
++			return ret;
++
++		set_bit(idx, pb->xlt_used);
++		*rules[i].index = idx;
++	}
++
++	return 0;
++}
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_bridge.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Copyright (c) 2026 Kenneth Kasilag <kenneth@kasilag.me>
++ */
++
++#ifndef __PPE_BRIDGE_H__
++#define __PPE_BRIDGE_H__
++
++struct ppe_device;
++
++int ppe_bridge_setup(struct ppe_device *ppe_dev);
++void ppe_bridge_destroy(struct ppe_device *ppe_dev);
++#endif

@@ -1,0 +1,361 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: track flow dependencies and tunnel identities
+
+Track flow dependencies on PPPoE sessions, VLANs, virtual ports, tunnels
+and their underlay paths.
+
+Split from:
+  0514-01-net-ppe-tunnel-transactions.patch - [PATCH] net: ethernet: qualcomm: implement tunnel encap and decap transactions
+  0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch - [PATCH] net: ethernet: qualcomm: implement IPIP6 and DS-Lite tunnel rows
+  0514-04-net-ppe-tunnel-underlay-and-lwt.patch - [PATCH] net: ethernet: qualcomm: compose tunnel underlays and LWT routes
+  0518-net-ppe-virtual-port-forwarding.patch - [PATCH] net: ethernet: qualcomm: offload and deliver virtual port flows
+  0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+  0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+  0524-net-ethernet-qualcomm-ppe-configure-ingress-virtual-port-L3.patch - [PATCH] net: ethernet: qualcomm: ppe: configure ingress virtual port L3
+  0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - [PATCH] net: ethernet: qualcomm: ppe: report flow rejection stages
+  0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+
+Merged from:
+  0514-01-net-ppe-tunnel-transactions.patch - [PATCH] net: ethernet: qualcomm: implement tunnel encap and decap transactions
+  0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch - [PATCH] net: ethernet: qualcomm: implement IPIP6 and DS-Lite tunnel rows
+  0514-04-net-ppe-tunnel-underlay-and-lwt.patch - [PATCH] net: ethernet: qualcomm: compose tunnel underlays and LWT routes
+  0518-net-ppe-virtual-port-forwarding.patch - [PATCH] net: ethernet: qualcomm: offload and deliver virtual port flows
+  0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+  0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+  0524-net-ethernet-qualcomm-ppe-configure-ingress-virtual-port-L3.patch - [PATCH] net: ethernet: qualcomm: ppe: configure ingress virtual port L3
+  0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - [PATCH] net: ethernet: qualcomm: ppe: report flow rejection stages
+  0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+
+Previous sources (0514-01-net-ppe-tunnel-transactions.patch):
+  Merged from:
+    0514-01-net-ethernet-qualcomm-ppe-recognize-tunnel-flow-rules.patch
+    0514-02-net-ethernet-qualcomm-ppe-add-tunnel-decap-transactions.patch
+    0514-03-net-ethernet-qualcomm-ppe-add-tunnel-encap-transactions.patch
+    0514-04-net-ethernet-qualcomm-ppe-add-dedicated-tunnel-ports.patch
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch):
+  Merged from:
+    0514-05-net-ethernet-qualcomm-ppe-build-ipip6-tunnel-rows.patch
+    0514-06-net-ethernet-qualcomm-ppe-offload-ds-lite-flows.patch
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0514-04-net-ppe-tunnel-underlay-and-lwt.patch):
+  Merged from:
+    0514-04-net-ppe-tunnel-underlay-and-lwt.patch - net: ethernet: qualcomm: compose tunnel underlays and LWT routes
+    0682-net-ppe-avoid-rtnl-wait-in-tunnel-flow-add.patch - net: ppe: avoid waiting for RTNL during tunnel flow creation
+  Previous merged from (0514-04-net-ppe-tunnel-underlay-and-lwt.patch):
+    0514-08-net-ethernet-qualcomm-ppe-compose-tunnel-underlays.patch
+    0514-09-net-ethernet-qualcomm-ppe-offload-ip6-lwt-tunnels.patch
+
+Previous sources (0518-net-ppe-virtual-port-forwarding.patch):
+  Previous merged from (0518-net-ppe-virtual-port-forwarding.patch):
+    0518-01-net-ethernet-qualcomm-ppe-offload-flows-to-virtual-ports.patch
+    0518-02-net-ethernet-qualcomm-ppe-deliver-virtual-port-flows-on-rx.patch
+
+Previous sources (0520-net-ppe-virtual-port-redirect-ownership.patch):
+  Previous merged from (0520-net-ppe-virtual-port-redirect-ownership.patch):
+    0520-01-net-ethernet-qualcomm-ppe-intercept-virtual-port-uplink.patch
+    0520-02-net-ethernet-qualcomm-ppe-harden-virtual-port-rx-and-teardown.patch
+
+Previous sources (0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch):
+  Original-author: JiaY-shi <shi05275@163.com>
+  Merged from:
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0590-net-ethernet-qualcomm-ppe-use-ipq5332-mppe-config.patch - net: ethernet: qualcomm: ppe: use IPQ5332 MPPE config
+
+Previous sources (0524-net-ethernet-qualcomm-ppe-configure-ingress-virtual-port-L3.patch):
+  Original-author: JiaY-shi <shi05275@163.com>
+
+Previous sources (0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch):
+  Original-author: JiaY-shi <shi05275@163.com>
+  Merged from:
+    0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - net: ethernet: qualcomm: ppe: report flow rejection stages
+    0631-net-ethernet-qualcomm-ppe-label-drop-reason-counters.patch - net: ethernet: qualcomm: label PPE drop reason counters
+
+Previous sources (0526-02-net-ppe-dsa-l3-binding.patch):
+  Original-author: Akshay Kakatkar <me@kakatkarakshay.dev>
+  Merged from:
+    0526-02-net-ppe-dsa-l3-binding.patch - net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+    0621-net-ethernet-qualcomm-ppe-support-PPPoE-over-DSA.patch - net: ethernet: qualcomm: ppe: support PPPoE over DSA
+  Previous merged from (0526-02-net-ppe-dsa-l3-binding.patch):
+    0526-02-net-ethernet-qualcomm-ppe-offload-flows-to-dsa-user-ports.patch
+    0526-03-net-ethernet-qualcomm-ppe-write-complete-L3-binding-rows.patch
+  Link: https://github.com/openwrt/openwrt/commit/142104bb90b3d7685b2a96f04f29b76cbd1e5ee9
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: Akshay Kakatkar <me@kakatkarakshay.dev>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -16,6 +16,7 @@
+ 
+ #include <linux/atomic.h>
+ #include <linux/debugfs.h>
++#include <linux/dsa/8021q.h>
+ #include <linux/etherdevice.h>
+ #include <linux/hashtable.h>
+ #include <linux/if_arp.h>
+@@ -28,8 +29,14 @@
+ #include <linux/rhashtable.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/seq_file.h>
++#include <linux/tc_act/tc_csum.h>
+ #include <net/flow_offload.h>
++#include <net/ip6_tunnel.h>
++#include <net/ip6_route.h>
++#include <net/ip_tunnels.h>
+ #include <net/ipv6.h>
++#include <net/lwtunnel.h>
++#include <net/neighbour.h>
+ #include <net/tcp.h>
+ 
+ #include "edma_port.h"
+@@ -37,7 +44,9 @@
+ #include "ppe_config.h"
+ #include "ppe_flow.h"
+ #include "ppe_flowtable.h"
++#include "ppe_vp.h"
+ #include "ppe_regs.h"
++#include "ppe_tunnel.h"
+ 
+ /**
+  * struct ppe_ft_ref - Common head of a refcounted hardware-entry table.
+@@ -146,11 +155,14 @@
+  * @index: Hardware flow table index.
+  * @entry: The flow, kept for the delete command.
+  * @nexthop: Next hop index of the flow.
++ * @ingress_my_mac: Router MAC slot of an ingress virtual port.
+  * @my_mac: Router MAC slot held by the flow, negative when none.
+  * @pub_ip: Public IP slot held by the flow, negative when none.
+  * @pppoe: PPPoE session slot held by the flow, negative when none.
+  * @vlan: VLAN uplink slot held by the flow, negative when none.
+  * @eport: Egress PPE port of the flow.
++ * @egress_dev: DSA user netdev held for carrier and topology checks.
++ * @egress_vid: tag_8021q VID programmed for DSA egress.
+  * @packets: Hit packet count at the last stats read.
+  * @bytes: Hit byte count at the last stats read.
+  */
+@@ -162,17 +174,89 @@
+ 	int index;
+ 	struct ppe_flow_entry entry;
+ 	u16 nexthop;
++	int ingress_my_mac;
+ 	int my_mac;
+ 	int pub_ip;
+ 	int pppoe;
+ 	int vlan;
++	int tunnel;
++	int vp;
++	int ivp;
++	struct ppe_vp_flow vp_flow;
+ 	u8 eport;
++	struct net_device *egress_dev;
++	u16 egress_vid;
+ 	u32 packets;
+ 	u64 bytes;
+ };
+ 
++#define PPE_FT_TUNNELS	PPE_TUNNEL_ENTRIES
++
++struct ppe_ft_tunnel {
++	struct ppe_ft_ref ref;
++	bool poisoned;
++	struct net_device *dev;
++	struct in6_addr local;
++	struct in6_addr remote;
++	u8 local_mac[ETH_ALEN];
++	u8 remote_mac[ETH_ALEN];
++	u8 underlay_port;
++	u8 hop_limit;
++	u16 mtu;
++	__be16 vlan_proto;
++	u16 vlan_id;
++	int vlan;
++	int pppoe;
++	int encap_id;
++	int decap_index;
++	int vp;
++};
++
++struct ppe_ft_tunnel_underlay {
++	unsigned int refcnt;
++	bool poisoned;
++	int l3_if;
++};
++
++struct ppe_ft_tunnel_pppoe_port {
++	unsigned int refcnt;
++	bool poisoned;
++};
++
++static_assert(offsetof(struct ppe_ft_tunnel, ref) == 0);
++
++#define PPE_FT_TUNNEL_UNDERLAYS	(PPE_PORT_ID_COUNT + \
++				 PPE_FT_PPPOE_SESSIONS)
++
+ #define PPE_FT_HOST_HASH_BITS	8
+ 
++enum ppe_ft_reject_reason {
++	PPE_FT_REJECT_PARSE,
++	PPE_FT_REJECT_ACTION,
++	PPE_FT_REJECT_OUTPUT,
++	PPE_FT_REJECT_OUTPUT_DEVICE,
++	PPE_FT_REJECT_INGRESS_DEVICE,
++	PPE_FT_REJECT_INGRESS_VP,
++	PPE_FT_REJECT_EGRESS_VP,
++	PPE_FT_REJECT_NAT,
++	PPE_FT_REJECT_PPPOE,
++	PPE_FT_REJECT_RESOURCE,
++	PPE_FT_REJECT_MAX,
++};
++
++static const char * const ppe_ft_reject_names[PPE_FT_REJECT_MAX] = {
++	[PPE_FT_REJECT_PARSE] = "parse",
++	[PPE_FT_REJECT_ACTION] = "action",
++	[PPE_FT_REJECT_OUTPUT] = "output",
++	[PPE_FT_REJECT_OUTPUT_DEVICE] = "output_dev",
++	[PPE_FT_REJECT_INGRESS_DEVICE] = "input_dev",
++	[PPE_FT_REJECT_INGRESS_VP] = "input_vp",
++	[PPE_FT_REJECT_EGRESS_VP] = "output_vp",
++	[PPE_FT_REJECT_NAT] = "nat",
++	[PPE_FT_REJECT_PPPOE] = "pppoe",
++	[PPE_FT_REJECT_RESOURCE] = "resource",
++};
++
+ /* Refcounted hardware host entry. Its hardware-selected index is
+  * carried explicitly by every flow which references it.
+  */
+@@ -208,17 +292,22 @@
+ 	struct rhashtable flows;
+ 	struct list_head zombies;
+ 	struct dentry *debugfs;
++	struct dentry *debugfs_active;
+ 	struct dentry *debugfs_reasons;
+ 	atomic_long_t replace_calls;
+ 	atomic_long_t replace_unsupported;
+ 	atomic_long_t replace_failed;
+ 	atomic_long_t destroy_calls;
++	atomic_long_t rejects[PPE_FT_REJECT_MAX];
+ 	DECLARE_HASHTABLE(hosts, PPE_FT_HOST_HASH_BITS);
+ 	DECLARE_BITMAP(nexthop_used, PPE_NEXTHOP_TBL_ENTRIES);
+ 	struct ppe_ft_my_mac my_macs[PPE_MY_MAC_TBL_ENTRIES];
+ 	struct ppe_ft_pub_ip pub_ips[PPE_PUB_IP_TBL_ENTRIES];
+ 	struct ppe_ft_pppoe pppoe[PPE_FT_PPPOE_SESSIONS];
+ 	struct ppe_ft_vlan vlans[PPE_L3_VLAN_UPLINKS];
++	struct ppe_ft_tunnel tunnels[PPE_FT_TUNNELS];
++	struct ppe_ft_tunnel_underlay tunnel_underlays[PPE_FT_TUNNEL_UNDERLAYS];
++	struct ppe_ft_tunnel_pppoe_port tunnel_pppoe_ports[PPE_PORT_ID_COUNT];
+ 	struct notifier_block ppp_nb;
+ 	struct list_head block_cb_list;
+ };
+@@ -238,6 +327,7 @@
+ 	struct {
+ 		u8 dst[ETH_ALEN];
+ 		u8 src[ETH_ALEN];
++		u8 ingress[ETH_ALEN];
+ 	} eth;
+ 	__be32 sip;
+ 	__be32 dip;
+@@ -501,6 +591,7 @@
+ static int ppe_ft_vlan_get(struct ppe_flowtable *ft, int port, u16 vid,
+ 			   int mtu);
+ static void ppe_ft_vlan_put(struct ppe_flowtable *ft, int index);
++static int ppe_ft_dsa_port(struct net_device *dev, struct dsa_port **dpp);
+ 
+ static int ppe_ft_pppoe_path(struct net_device *ppp_dev,
+ 			     struct ppe_ft_pppoe_topo *topo)
+@@ -544,6 +635,20 @@
+ 			topo->vid = path->encap.id;
+ 			topo->vlan_mtu = path->dev->mtu;
+ 			break;
++		case DEV_PATH_DSA:
++			if (topo->vid >= 0) {
++				ret = -EOPNOTSUPP;
++				goto out_unlock;
++			}
++			ret = ppe_ft_dsa_port((struct net_device *)path->dev,
++					      NULL);
++			if (ret < 0)
++				goto out_unlock;
++			topo->vid = ret;
++			ret = 0;
++			topo->vlan_mtu = path->dev->mtu;
++			ether_addr_copy(topo->local, path->dev->dev_addr);
++			break;
+ 		case DEV_PATH_ETHERNET: {
+ 			struct edma_port_priv *port_priv;
+ 
+@@ -553,7 +658,8 @@
+ 			}
+ 			port_priv = netdev_priv(path->dev);
+ 			topo->port = port_priv->ppe_port->port_id;
+-			ether_addr_copy(topo->local, path->dev->dev_addr);
++			if (is_zero_ether_addr(topo->local))
++				ether_addr_copy(topo->local, path->dev->dev_addr);
+ 			break;
+ 		}
+ 		default:
+@@ -566,6 +672,7 @@
+ 	    !is_valid_ether_addr(topo->peer) ||
+ 	    !is_valid_ether_addr(topo->local))
+ 		ret = -EINVAL;
++
+ out_unlock:
+ 	rcu_read_unlock();
+ 	return ret;
+@@ -609,6 +716,33 @@
+ 	return -ENOENT;
+ }
+ 
++static int ppe_ft_pppoe_dev_get(struct ppe_flowtable *ft,
++				struct net_device *ppp_dev, u16 sid,
++				const u8 *peer, int port, int vid)
++{
++	int i;
++
++	for (i = 0; i < PPE_FT_PPPOE_SESSIONS; i++) {
++		struct ppe_ft_pppoe *session = &ft->pppoe[i];
++
++		if (!session->ref.refcnt || session->sid != sid ||
++		    !ether_addr_equal(session->peer, peer))
++			continue;
++		if (session->poisoned)
++			return -EIO;
++		if (!session->connected || session->ppp_dev != ppp_dev ||
++		    session->port != port ||
++		    (session->vlan < 0 && vid >= 0) ||
++		    (session->vlan >= 0 && vid < 0) ||
++		    (vid >= 0 && ft->vlans[session->vlan].vid != vid))
++			continue;
++		session->ref.refcnt++;
++		return i;
++	}
++
++	return -ENOENT;
++}
++
+ static void ppe_ft_pppoe_put(struct ppe_flowtable *ft, int index)
+ {
+ 	int vlan;
+@@ -816,6 +950,15 @@
+ 	return PPE_XLT_RULE_TBL_ENTRIES - PPE_L3_VLAN_UPLINKS + index;
+ }
+ 
++/* The egress L3 interface a virtual port owns; its region starts
++ * where the VLAN-uplink one ends.
++ */
++static int ppe_ft_vp_l3_if(struct ppe_flowtable *ft, int vp)
++{
++	return ppe_ft_vlan_l3_if(ft, PPE_L3_VLAN_UPLINKS) +
++	       (vp - PPE_VP_PORT_BASE);
++}
++
+ /* Get a refcounted VLAN uplink slot of (port, VID), programming its
+  * L3 interface, VSI binding and translation rule on first use. Must
+  * be called with the flowtable lock held.

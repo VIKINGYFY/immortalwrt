@@ -1,0 +1,311 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: resolve switch and bridge paths on refresh
+
+Resolve DSA ports, PVIDs and VLAN source ports and validate the topology
+of refreshed flows.
+
+Split from:
+  0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+  0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+  0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+  0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+  0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - [PATCH] net: ppe: offload cross-tree RTL837x bridge forwarding
+  0694-net-ppe-account-bridge-stats-before-flow-removal.patch - [PATCH] net: ethernet: qualcomm: ppe: account upper stats before flow removal
+  0704-net-ppe-handle-routed-QCA4B-and-RTL837x-bridge-PVIDs.patch - [PATCH] net: ppe: handle routed QCA4B and RTL837x bridge PVIDs
+
+Merged from:
+  0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+  0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+  0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+  0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+  0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - [PATCH] net: ppe: offload cross-tree RTL837x bridge forwarding
+  0694-net-ppe-account-bridge-stats-before-flow-removal.patch - [PATCH] net: ethernet: qualcomm: ppe: account upper stats before flow removal
+  0700-net-ppe-offload-QCA4B-wireless-bridge-flows.patch - [PATCH] net: ppe: offload QCA4B to wireless bridge flows
+  0704-net-ppe-handle-routed-QCA4B-and-RTL837x-bridge-PVIDs.patch - [PATCH] net: ppe: handle routed QCA4B and RTL837x bridge PVIDs
+
+Previous sources (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+  Merged from:
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - net: ppe: own flow identity and retirement lifecycle
+    0682-net-ppe-read-flow-byte-counters-consistently.patch - net: ppe: read flow byte counters consistently
+  Previous split from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+  Previous merged from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    0683-net-ppe-drain-flow-blocks-outside-rcu-walks.patch - net: ppe: drain flow blocks outside RCU hash walks
+  Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+    0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+    0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+
+Previous sources (0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch):
+  Link: https://github.com/everything411/qsdk/tree/21a8d13393aa8c7d2abf806e62a8dac2ba7af52f
+
+Previous sources (0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch):
+  Previous split from (0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Previous sources (0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch):
+  Merged from:
+    0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - net: ppe: offload cross-tree RTL837x bridge forwarding
+    0681-net-ppe-retire-bridge-flows-on-fdb-changes.patch - net: ppe: retire bridge flows after learned FDB changes
+  Previous split from (0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+  Previous split from (0681-net-ppe-retire-bridge-flows-on-fdb-changes.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -2929,9 +2929,12 @@
+ 	kfree(flow);
+ }
+ 
+-static int ppe_ft_dsa_port(struct net_device *dev, struct dsa_port **dpp)
++static int ppe_ft_dsa_resolve(struct net_device *dev,
++			      struct ppe_ft_dsa_path *path)
+ {
++	struct ppe_ft_dsa_path resolved = { .vid = -1 };
+ 	struct dsa_port *dp;
++	int mode;
+ 
+ 	if (!dev || !dsa_user_dev_check(dev))
+ 		return -EOPNOTSUPP;
+@@ -2940,22 +2943,230 @@
+ 	if (IS_ERR(dp))
+ 		return PTR_ERR(dp);
+ 
+-	if (dp->cpu_dp->tag_ops->proto != DSA_TAG_PROTO_VSC73XX_8021Q)
++	if (!dp->cpu_dp || !dp->cpu_dp->tag_ops)
+ 		return -EOPNOTSUPP;
+ 
+ 	if (!edma_port_dev_check(dsa_port_to_conduit(dp)))
+ 		return -EOPNOTSUPP;
+ 
+-	if (dsa_port_is_vlan_filtering(dp))
++	resolved.dp = dp;
++	switch (dp->cpu_dp->tag_ops->proto) {
++	case DSA_TAG_PROTO_QCA_4B:
++		resolved.qca4b_pvid = dsa_port_is_vlan_filtering(dp);
++		mode = PPE_FT_DSA_QCA4B;
++		break;
++	case DSA_TAG_PROTO_QCA_8021Q:
++		if (dsa_port_is_vlan_filtering(dp))
++			return -EOPNOTSUPP;
++		fallthrough;
++	case DSA_TAG_PROTO_RTL837X_8021AD:
++		mode = PPE_FT_DSA_VLAN;
++		resolved.vid = dsa_tag_8021q_standalone_vid(dp);
++		resolved.rx_proto = htons(dp->cpu_dp->tag_ops->proto ==
++					  DSA_TAG_PROTO_RTL837X_8021AD ?
++					  ETH_P_8021AD : ETH_P_8021Q);
++		resolved.tx_proto = htons(ETH_P_8021AD);
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++	if (path)
++		*path = resolved;
++	return mode;
++}
++
++/* For routed untagged traffic on a VLAN-aware DSA bridge,
++ * the port and the local bridge must agree on the implicit VLAN.
++ * Pin that decision through publication, as for bridge flows.
++ */
++static int ppe_ft_routed_pvid(struct dsa_port *dp, bool *locked)
++{
++	const u16 flags = BRIDGE_VLAN_INFO_PVID | BRIDGE_VLAN_INFO_UNTAGGED;
++	struct net_device *dev = dp->user, *br;
++	struct bridge_vlan_info port, self;
++	u16 vid, proto;
++
++	if (!*locked) {
++		if (!rtnl_trylock())
++			return -EAGAIN;
++		*locked = true;
++	}
++
++	br = netdev_master_upper_dev_get(dev);
++	if (!br || !netif_is_bridge_master(br) || !br_vlan_enabled(br) ||
++	    br_port_get_stp_state(dev) != BR_STATE_FORWARDING ||
++	    br_vlan_get_proto(br, &proto) || proto != ETH_P_8021Q ||
++	    br_vlan_get_pvid(dev, &vid) || !vid ||
++	    br_vlan_get_info(dev, vid, &port) ||
++	    br_vlan_get_info(br, vid, &self) ||
++	    (port.flags & flags) != flags || (self.flags & flags) != flags ||
++	    !(self.flags & BRIDGE_VLAN_INFO_BRENTRY))
+ 		return -EOPNOTSUPP;
+ 
+-	if (dpp)
+-		*dpp = dp;
++	return vid;
++}
++
++/* Return one only when the current request and hardware owner both match. */
++static int ppe_ft_flow_refresh(struct ppe_flowtable *ft,
++			       struct ppe_ft_flow *flow, bool tunnel_flow)
++{
++	struct ppe_ft_flow *old;
++	int ret;
+ 
+-	if (dsa_port_bridge_dev_get(dp))
+-		return dsa_tag_8021q_bridge_vid(dsa_port_bridge_num_get(dp));
++	old = rhashtable_lookup_fast(&ft->flows, &flow->cookie, ppe_ft_params);
++	if (!old)
++		return 0;
++	ret = ppe_flow_entry_matches(ft->ppe_dev, old->index, &old->entry);
++	if (!ret && !tunnel_flow &&
++	    !memcmp(&old->rule, &flow->rule, sizeof(flow->rule))) {
++		atomic_long_inc(&ft->flow_rule_refreshes);
++		return 1;
++	}
++	if (ret && ret != -ENOENT && ret != -ESTALE) {
++		/* Do not report HW_OFFLOAD when readback cannot prove it. */
++		atomic_long_inc(&ft->flow_readback_failures);
++		return ret;
++	}
++	if (!ret) {
++		/* The cookie now describes a different request. Withdraw
++		 * the verified old owner before installing the replacement.
++		 */
++		if (!ppe_ft_flow_hw_del(ft, old, true))
++			return -EIO;
++		atomic_long_inc(&ft->flow_rule_replaces);
++	} else {
++		atomic_long_inc(&ft->flow_stale_replaces);
++	}
++	ppe_ft_flow_forget(ft, old);
++	return 0;
++}
++
++/* Keep transparent bridge semantics separate from routing. MPPE can
++ * attach a VLAN-only next hop, but the flow's source check is a port, not
++ * an L3 interface. RTL SVID/CVID ingress therefore needs an exact source VP.
++ */
++static bool ppe_ft_bridge_path(struct ppe_flowtable *ft,
++			       struct net_device *odev,
++			       struct ppe_ft_data *data,
++			       struct ppe_flow_nexthop *nh)
++{
++	struct ppe_ft_dsa_path ingress, egress;
++	struct net_device *idev, *master, *user, *wlan;
++	struct bridge_vlan_info vin, vout;
++	bool dsa, valid = false;
++	u16 vid = 0, proto;
++
++	rcu_read_lock();
++	idev = dev_get_by_index_rcu(dev_net(odev), data->ingress_ifindex);
++	if (!idev || idev == odev)
++		goto out;
++	master = netdev_master_upper_dev_get_rcu(idev);
++	if (!master || !netif_is_bridge_master(master) ||
++	    netdev_master_upper_dev_get_rcu(odev) != master ||
++	    br_port_get_stp_state(idev) != BR_STATE_FORWARDING ||
++	    br_port_get_stp_state(odev) != BR_STATE_FORWARDING ||
++	    (br_port_flag_is_set(idev, BR_ISOLATED) &&
++	     br_port_flag_is_set(odev, BR_ISOLATED)))
++		goto out;
++
++	dsa = dsa_user_dev_check(idev) || dsa_user_dev_check(odev);
++	if (!dsa) {
++		valid = !br_vlan_enabled(master) && !data->ingress_tags &&
++			nh->svid < 0 && nh->cvid < 0;
++		goto out;
++	}
++	/* A QCA4B port and a wireless interface both have exact VPs.
++	 * Their untagged bridge needs no VLAN translation. Keep switching
++	 * between two ports of the same chip with the DSA driver.
++	 */
++	if (dsa_user_dev_check(idev) != dsa_user_dev_check(odev)) {
++		user = dsa_user_dev_check(idev) ? idev : odev;
++		wlan = user == idev ? odev : idev;
++		if (!wlan->ieee80211_ptr || !ft->ppe_dev->variant->has_vports ||
++		    ppe_ft_dsa_resolve(user, NULL) != PPE_FT_DSA_QCA4B ||
++		    br_vlan_enabled(master) || data->ingress_tags ||
++		    nh->svid >= 0 || nh->cvid >= 0)
++			goto out;
++
++		/* ppe_vp_get_qca4b() checks the conduit against this PPE. */
++		goto check_fdb;
++	}
++
++	if (!ft->ppe_dev->variant->has_bridge_nexthop ||
++	    ppe_ft_dsa_resolve(idev, &ingress) != PPE_FT_DSA_VLAN ||
++	    ppe_ft_dsa_resolve(odev, &egress) != PPE_FT_DSA_VLAN ||
++	    ingress.rx_proto != htons(ETH_P_8021AD) ||
++	    egress.rx_proto != htons(ETH_P_8021AD) ||
++	    ingress.dp->ds == egress.dp->ds ||
++	    data->ingress_svid >= 0 || nh->svid >= 0)
++		goto out;
++	if (((struct edma_port_priv *)netdev_priv(dsa_port_to_conduit(ingress.dp)))->ppe_port->ppe_dev != ft->ppe_dev ||
++	    ((struct edma_port_priv *)netdev_priv(dsa_port_to_conduit(egress.dp)))->ppe_port->ppe_dev != ft->ppe_dev)
++		goto out;
++	if (br_vlan_enabled(master)) {
++		if (br_vlan_get_proto(master, &proto) || proto != ETH_P_8021Q)
++			goto out;
++		/* NF omits an implicit bridge PVID from its wire VLAN key.
++		 * RTL aware CPU transport carries that CVID independently of S.
++		 * Recover only the current authorized PVID, never VLAN 1.
++		 */
++		if (data->ingress_cvid < 0) {
++			if (br_vlan_get_pvid_rcu(idev, &vid) || !vid)
++				goto out;
++		} else {
++			vid = data->ingress_cvid;
++		}
++		if (!vid || br_vlan_get_info_rcu(idev, vid, &vin) ||
++		    br_vlan_get_info_rcu(odev, vid, &vout) ||
++		    (nh->cvid < 0 && !(vout.flags & BRIDGE_VLAN_INFO_UNTAGGED)) ||
++		    (nh->cvid >= 0 && nh->cvid != vid))
++			goto out;
++		data->ingress_cvid = vid;
++		nh->cvid = vid;
++	} else if (nh->cvid != data->ingress_cvid) {
++		goto out;
++	}
++
++check_fdb:
++	/* Only a learned unicast may bypass subsequent bridge lookups. */
++	if (br_fdb_find_port(master, data->eth.src, vid) != idev ||
++	    br_fdb_find_port(master, data->eth.dst, vid) != odev)
++		goto out;
++	valid = true;
++out:
++	rcu_read_unlock();
++	return valid;
++}
++
++/* A VLAN object owns the source VP as long as its consuming XLT survives.
++ * Existing routed flows keep the same VSI/L3 and CPU tag restoration.
++ */
++static int ppe_ft_vlan_source_vp(struct ppe_flowtable *ft, int vlan,
++				 struct net_device *dev)
++{
++	struct ppe_ft_vlan *slot = &ft->vlans[vlan];
++	int vp, ret;
+ 
+-	return dsa_tag_8021q_standalone_vid(dp);
++	if (slot->poisoned || slot->pppoe >= 0)
++		return -EBUSY;
++	if (slot->source_vp >= 0)
++		return slot->source_vp;
++	vp = ppe_vp_get_rtl837x_source(ft->ppe_dev, dev, slot->cvid);
++	if (vp < 0)
++		return vp;
++	ret = ppe_ing_xlt_source_vp_set(ft->ppe_dev,
++					ppe_ft_vlan_xlt(vlan), vp);
++	if (ret) {
++		if (ret == -EUCLEAN) {
++			slot->source_vp = vp;
++			slot->poisoned = true;
++		} else {
++			ppe_vp_put(ft->ppe_dev, vp);
++		}
++		return ret;
++	}
++	slot->source_vp = vp;
++	return vp;
+ }
+ 
+ static int ppe_ft_flow_replace(struct ppe_flowtable *ft,

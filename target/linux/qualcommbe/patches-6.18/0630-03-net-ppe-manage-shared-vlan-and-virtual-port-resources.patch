@@ -1,0 +1,566 @@
+From: Akshay Kakatkar <me@kakatkarakshay.dev>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: manage shared VLAN and virtual port resources
+
+Maintain paired tag translations, bridge peers, core-port references and
+L3 interfaces across rule lifetime.
+
+Split from:
+  0530-net-ethernet-qualcomm-ppe-keep-dsa-tag-on-punted-frames.patch - [PATCH] net: ethernet: qualcomm: ppe: keep the DSA tag on punted frames
+  0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+  0675-net-ppe-offload-pppoe-over-qca4b-vlans.patch - [PATCH] net: ppe: offload PPPoE over QCA4B customer VLANs
+  0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+  0692-net-ppe-assign-native-bridge-pvid-on-ingress.patch - [PATCH] net: qualcomm: ppe: assign the bridge PVID in ingress translation
+
+Merged from:
+  0530-net-ethernet-qualcomm-ppe-keep-dsa-tag-on-punted-frames.patch - [PATCH] net: ethernet: qualcomm: ppe: keep the DSA tag on punted frames
+  0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+  0675-net-ppe-offload-pppoe-over-qca4b-vlans.patch - [PATCH] net: ppe: offload PPPoE over QCA4B customer VLANs
+  0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+  0692-net-ppe-assign-native-bridge-pvid-on-ingress.patch - [PATCH] net: qualcomm: ppe: assign the bridge PVID in ingress translation
+
+Previous sources (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+  Merged from:
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - net: ppe: own flow identity and retirement lifecycle
+    0682-net-ppe-read-flow-byte-counters-consistently.patch - net: ppe: read flow byte counters consistently
+  Previous split from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+  Previous merged from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    0683-net-ppe-drain-flow-blocks-outside-rcu-walks.patch - net: ppe: drain flow blocks outside RCU hash walks
+  Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+    0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+    0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+
+Previous sources (0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch):
+  Previous split from (0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Signed-off-by: Akshay Kakatkar <me@kakatkarakshay.dev>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -1457,65 +1457,450 @@
+ 	       (vp - PPE_VP_PORT_BASE);
+ }
+ 
+-/* Get a refcounted VLAN uplink slot of (port, VID), programming its
+- * L3 interface, VSI binding and translation rule on first use. Must
+- * be called with the flowtable lock held.
++/* Port QinQ roles are shared hardware state. Keep them active only while a
++ * committed VLAN topology or flow owns the corresponding direction. DSA
++ * control traffic must see its 802.1ad identity before a routed flow exists.
+  */
++static int ppe_ft_core_port_get(struct ppe_flowtable *ft, int port,
++				bool ingress)
++{
++	unsigned int *refs;
++	int ret;
++
++	if (port < 0 || port >= ft->ppe_dev->num_ports ||
++	    (ingress && (unsigned int)port >=
++	     ARRAY_SIZE(ft->core_ingress_refs)) ||
++	    (!ingress && (unsigned int)port >=
++	     ARRAY_SIZE(ft->core_egress_refs)))
++		return -EINVAL;
++
++	refs = ingress ? &ft->core_ingress_refs[port] :
++			 &ft->core_egress_refs[port];
++	if ((*refs)++)
++		return 0;
++
++	if (ingress)
++		ret = ppe_port_vlan_ingress_type_set(ft->ppe_dev, port, true);
++	else
++		ret = ppe_port_vlan_egress_type_set(ft->ppe_dev, port, true);
++	if (ret)
++		(*refs)--;
++
++	return ret;
++}
++
++static int ppe_ft_core_port_put(struct ppe_flowtable *ft, int port,
++				bool ingress)
++{
++	unsigned int *refs;
++	int ret;
++
++	if (port < 0)
++		return 0;
++	if (WARN_ON_ONCE(port >= ft->ppe_dev->num_ports ||
++			 (ingress && (unsigned int)port >=
++			  ARRAY_SIZE(ft->core_ingress_refs)) ||
++			 (!ingress && (unsigned int)port >=
++			  ARRAY_SIZE(ft->core_egress_refs))))
++		return -EINVAL;
++
++	refs = ingress ? &ft->core_ingress_refs[port] :
++			 &ft->core_egress_refs[port];
++	if (WARN_ON_ONCE(!*refs))
++		return -EINVAL;
++	if (--(*refs))
++		return 0;
++
++	if (ingress)
++		ret = ppe_port_vlan_ingress_type_set(ft->ppe_dev, port, false);
++	else
++		ret = ppe_port_vlan_egress_type_set(ft->ppe_dev, port, false);
++	if (!ret)
++		return 0;
++
++	/* Preserve a phantom owner if the shared hardware role cannot be
++	 * restored. A later user must not assume it starts from edge mode.
++	 */
++	*refs = 1;
++	dev_err(ft->ppe_dev->dev,
++		"failed to restore port %d %s VLAN role: %d\n", port,
++		ingress ? "ingress" : "egress", ret);
++	return ret;
++}
++
++/* All VLAN and port-fallback transactions hold the flowtable lock. */
++static int ppe_ft_vlan_port_vsi(int port)
++{
++	return PPE_VSI_TBL_ENTRIES - PPE_L3_RESERVED_VSIS + port;
++}
++
++static int ppe_ft_vlan_port_xlt(int port)
++{
++	return PPE_XLT_RULE_TBL_ENTRIES - PPE_L3_RESERVED_VSIS + port;
++}
++
++static int ppe_ft_vlan_port_restore(struct ppe_flowtable *ft, int port)
++{
++	struct ppe_ft_vlan_port *state = &ft->vlan_ports[port];
++	int ret;
++
++	if (state->saved_l3 < 0)
++		return 0;
++
++	/* Restore the port before removing its fallback. A failed restore
++	 * must leave the fallback live, and its reserved resources quarantined.
++	 */
++	ret = ppe_port_l3_if_set(ft->ppe_dev, port, state->saved_l3);
++	if (ret)
++		return ret;
++	ret = ppe_ing_xlt_rule_clear(ft->ppe_dev, ppe_ft_vlan_port_xlt(port));
++	if (ret)
++		return ret;
++	ret = ppe_fdb_vsi_flush(ft->ppe_dev, ppe_ft_vlan_port_vsi(port));
++	if (ret)
++		return ret;
++
++	return ppe_vsi_l3_if_set(ft->ppe_dev, ppe_ft_vlan_port_vsi(port), -1);
++}
++
++static int ppe_ft_vlan_port_get(struct ppe_flowtable *ft, int port)
++{
++	struct ppe_ft_vlan_port *state;
++	u32 reg, val, modes = 0;
++	unsigned int p;
++	int ret, err;
++
++	if (port < 0 || (unsigned int)port >= ARRAY_SIZE(ft->vlan_ports) ||
++	    (unsigned int)port >= ft->ppe_dev->num_ports)
++		return -EINVAL;
++	state = &ft->vlan_ports[port];
++	if (state->poisoned)
++		return -EIO;
++	if (state->refs) {
++		state->refs++;
++		return 0;
++	}
++
++	reg = PPE_L3_VP_PORT_TBL_ADDR + PPE_L3_VP_PORT_TBL_INC * port;
++	ret = regmap_read(ft->ppe_dev->regmap, reg, &val);
++	if (ret)
++		return ret;
++	state->saved_l3 = -1;
++	if (!(val & PPE_L3_VP_PORT_W0_L3_IF_VALID)) {
++		state->refs = 1;
++		return 0;
++	}
++	state->saved_l3 = FIELD_GET(PPE_L3_VP_PORT_W0_L3_IF_INDEX, val);
++
++	/* QSDK detaches the port L3 on the first VLAN and installs an
++	 * untagged translation rule. Otherwise plain routed flows lose their
++	 * source identity. Dedicated slots cannot collide with bridge/VLAN VSIs.
++	 */
++	ret = ppe_vsi_l3_if_set(ft->ppe_dev, ppe_ft_vlan_port_vsi(port),
++				state->saved_l3);
++	if (ret)
++		goto rollback;
++	for (p = 0; p < ft->ppe_dev->num_ports; p++)
++		modes |= PPE_EG_VLAN_MODE_UNMODIFIED << (p * 2);
++	ret = ppe_vsi_eg_mode_set(ft->ppe_dev, ppe_ft_vlan_port_vsi(port), modes);
++	if (ret)
++		goto rollback;
++	ret = ppe_ing_xlt_rule_set(ft->ppe_dev, ppe_ft_vlan_port_xlt(port),
++				   BIT(port), false, -1, -1,
++				   ppe_ft_vlan_port_vsi(port),
++				   false, false, -1);
++	if (ret)
++		goto rollback;
++	ret = ppe_port_l3_if_set(ft->ppe_dev, port, -1);
++	if (ret)
++		goto rollback;
++	state->refs = 1;
++	return 0;
++
++rollback:
++	err = ppe_ft_vlan_port_restore(ft, port);
++	if (err) {
++		state->refs = 1;
++		state->poisoned = true;
++		dev_err(ft->ppe_dev->dev,
++			"quarantining VLAN ingress port %d: %d\n", port, err);
++	} else {
++		memset(state, 0, sizeof(*state));
++	}
++	return ret;
++}
++
++static int ppe_ft_vlan_port_put(struct ppe_flowtable *ft, int port)
++{
++	struct ppe_ft_vlan_port *state = &ft->vlan_ports[port];
++	int ret;
++
++	if (WARN_ON(!state->refs) || state->poisoned)
++		return -EIO;
++	if (state->refs > 1) {
++		state->refs--;
++		return 0;
++	}
++	ret = ppe_ft_vlan_port_restore(ft, port);
++	if (ret) {
++		state->poisoned = true;
++		dev_err(ft->ppe_dev->dev,
++			"quarantining VLAN ingress port %d: %d\n", port, ret);
++		return ret;
++	}
++	memset(state, 0, sizeof(*state));
++	return 0;
++}
++
++static int ppe_ft_port_l3_if_set(struct ppe_flowtable *ft, int port, int l3_if)
++{
++	if ((unsigned int)port < ARRAY_SIZE(ft->vlan_ports)) {
++		struct ppe_ft_vlan_port *state = &ft->vlan_ports[port];
++
++		if (state->poisoned)
++			return -EIO;
++		/* Reverse-direction egress setup must not re-enable the physical
++		 * binding while ingress VLANs still select L3 through their VSI.
++		 */
++		if (state->refs)
++			return 0;
++	}
++
++	return ppe_port_l3_if_set(ft->ppe_dev, port, l3_if);
++}
++
+ static bool ppe_ft_vlan_match(const void *entry, const void *key)
+ {
+ 	const struct ppe_ft_vlan *uplink = entry, *want = key;
+ 
+-	return !uplink->poisoned && uplink->vid == want->vid &&
+-	       uplink->port == want->port;
++	return !uplink->poisoned && uplink->svid == want->svid &&
++	       uplink->cvid == want->cvid && uplink->port == want->port &&
++	       uplink->keep_svid == want->keep_svid &&
++	       uplink->keep_cvid == want->keep_cvid;
+ }
+ 
+-static int ppe_ft_vlan_get(struct ppe_flowtable *ft, int port, u16 vid,
+-			   int mtu)
++static int ppe_ft_vlan_get(struct ppe_flowtable *ft, int port, int svid,
++			   int cvid, int mtu, bool keep_svid,
++			   bool keep_cvid)
+ {
+-	struct ppe_ft_vlan want = { .vid = vid, .port = port };
++	struct ppe_ft_vlan want = {
++		.pppoe = -1,
++		.source_vp = -1,
++		.svid = svid,
++		.cvid = cvid,
++		.port = port,
++		.keep_svid = keep_svid,
++		.keep_cvid = keep_cvid,
++	};
+ 	const u8 no_mac[ETH_ALEN] = {};
++	bool ingress_core = false, cpu_core = false;
++	bool l3_touched = false, vsi_bound = false;
++	bool ingress_touched = false, egress_touched = false;
++	bool port_owned = false;
++	bool is_vp = port >= PPE_VP_PORT_BASE;
++	bool vp_owned = false;
++	bool restore_cvid = cvid >= 0 && (svid >= 0 || keep_cvid);
++	u32 eg_modes;
+ 	bool is_new;
+-	int i, ret, err;
++	int i, p, ret, err = 0, cleanup_ret;
++
++	if (is_vp && svid >= 0)
++		return -EOPNOTSUPP;
++	if (port < 0 || (!is_vp && port >= ft->ppe_dev->num_ports) ||
++	    (is_vp && port >= PPE_VP_PORT_BASE + PPE_VP_SLOTS))
++		return -EINVAL;
+ 
+ 	i = ppe_ft_ref_get(ft->vlans, sizeof(*ft->vlans),
+ 			   PPE_L3_VLAN_UPLINKS, ppe_ft_vlan_match,
+ 			   &want, &is_new);
+ 	if (i < 0 || !is_new)
+ 		return i;
++	if (is_vp) {
++		ret = ppe_vp_ref_qca4b(ft->ppe_dev, port,
++				       ppe_vp_physical_port(ft->ppe_dev, port));
++		if (ret)
++			return ret;
++		vp_owned = true;
++	}
++	if (svid >= 0) {
++		/* QSDK keeps CPU port 0 in CORE mode: EDGE egress can drop
++		 * a parsed S-tag even when the VSI requests UNMODIFIED.
++		 * Protect CPU delivery before enabling S-tag parsing, for
++		 * both preserved tags and tags restored by an egress rule.
++		 */
++		ret = ppe_ft_core_port_get(ft, 0, false);
++		if (ret)
++			return ret;
++		cpu_core = true;
++		ret = ppe_ft_core_port_get(ft, port, true);
++		if (ret)
++			goto err_config;
++		ingress_core = true;
++	}
+ 
+ 	/* The L3 interface only terminates ingress, no next hop points
+ 	 * at it: it carries no egress MAC.
+ 	 */
++	l3_touched = true;
+ 	ret = ppe_l3_if_set(ft->ppe_dev, ppe_ft_vlan_l3_if(ft, i),
+ 			    no_mac, mtu, -1);
+ 	if (ret)
+-		return ret;
++		goto err_config;
+ 
+ 	ret = ppe_vsi_l3_if_set(ft->ppe_dev, ppe_ft_vlan_vsi(i),
+ 				ppe_ft_vlan_l3_if(ft, i));
+ 	if (ret)
+-		return ret;
++		goto err_config;
++	vsi_bound = true;
+ 
+-	ret = ppe_ing_xlt_rule_set(ft->ppe_dev, ppe_ft_vlan_xlt(i),
+-				   BIT(port), vid, ppe_ft_vlan_vsi(i), true);
+-	if (ret) {
+-		err = ppe_ing_xlt_rule_clear(ft->ppe_dev,
+-					     ppe_ft_vlan_xlt(i));
+-		err |= ppe_vsi_l3_if_set(ft->ppe_dev, ppe_ft_vlan_vsi(i), -1);
+-		if (err) {
+-			want.ref.refcnt = 1;
+-			want.poisoned = true;
+-			ft->vlans[i] = want;
+-			dev_err(ft->ppe_dev->dev,
+-				"quarantining partial VLAN slot %d\n", i);
+-		}
+-		return ret;
++	eg_modes = 0;
++	if (keep_svid || keep_cvid)
++		for (p = 0; p < ft->ppe_dev->num_ports; p++)
++			eg_modes |= PPE_EG_VLAN_MODE_UNMODIFIED << (p * 2);
++
++	ret = ppe_vsi_eg_mode_set(ft->ppe_dev, ppe_ft_vlan_vsi(i),
++				  eg_modes);
++	if (ret)
++		goto err_config;
++
++	if (svid >= 0 || restore_cvid) {
++		/* QSDK's ordinary routed VLAN path consumes ingress tags.
++		 * DSA still needs its source tag on a CPU punt: prepare
++		 * restoration before publishing the consuming rule. Keep
++		 * the customer tag too when software expects it in-frame.
++		 */
++		egress_touched = true;
++		ret = ppe_eg_xlt_rule_set(ft->ppe_dev, ppe_ft_vlan_xlt(i),
++					  BIT(0), svid, cvid, ppe_ft_vlan_vsi(i),
++					  svid >= 0, restore_cvid);
++		if (ret)
++			goto err_config;
++	}
++
++	if (!is_vp) {
++		ret = ppe_ft_vlan_port_get(ft, port);
++		if (ret)
++			goto err_config;
++		port_owned = true;
+ 	}
+ 
++	/* The flow key uses L3 identity, not the sixth-tuple VLAN mode.
++	 * keep_* describes CPU delivery, not tags in the routed pipeline.
++	 */
++	ingress_touched = true;
++	ret = ppe_ing_xlt_rule_set(ft->ppe_dev, ppe_ft_vlan_xlt(i),
++				   is_vp ? port : BIT(port), is_vp,
++				   svid, cvid, ppe_ft_vlan_vsi(i),
++				   svid >= 0, cvid >= 0, -1);
++	if (ret)
++		goto err_config;
++
+ 	want.ref.refcnt = 1;
+ 	ft->vlans[i] = want;
+ 
+ 	return i;
++
++err_config:
++	if (ingress_touched) {
++		err = ppe_ing_xlt_rule_clear(ft->ppe_dev, ppe_ft_vlan_xlt(i));
++		if (err)
++			goto quarantine;
++	}
++	if (egress_touched)
++		err = ppe_eg_xlt_rule_clear(ft->ppe_dev, ppe_ft_vlan_xlt(i));
++	if (vsi_bound) {
++		cleanup_ret = ppe_vsi_l3_if_set(ft->ppe_dev,
++						ppe_ft_vlan_vsi(i), -1);
++		if (!err)
++			err = cleanup_ret;
++	}
++	if (l3_touched) {
++		cleanup_ret = ppe_l3_if_clear(ft->ppe_dev,
++					      ppe_ft_vlan_l3_if(ft, i));
++		if (!err)
++			err = cleanup_ret;
++	}
++	if (!err && port_owned)
++		err = ppe_ft_vlan_port_put(ft, port);
++quarantine:
++	if (err) {
++		want.ref.refcnt = 1;
++		want.poisoned = true;
++		ft->vlans[i] = want;
++		dev_err(ft->ppe_dev->dev,
++			"quarantining partial VLAN slot %d: %d\n", i, err);
++		return ret;
++	}
++	/* A failed ingress-role restore retains its phantom owner and
++	 * must retain the CPU role too, since parsing is still active.
++	 */
++	if (ingress_core && ppe_ft_core_port_put(ft, port, true))
++		return ret;
++	if (cpu_core)
++		ppe_ft_core_port_put(ft, 0, false);
++	if (vp_owned)
++		ppe_vp_put(ft->ppe_dev, port);
++
++	return ret;
++}
++
++/* A reserved VSI only opens the physical egress ports of live bridge
++ * flows. Keep CPU-only floods and no hardware FDB learning, so adding a
++ * member cannot create an unvalidated L2 path between service domains.
++ */
++static u32 ppe_ft_vlan_bridge_members(const struct ppe_ft_vlan *slot)
++{
++	u32 members = BIT(0);
++	int p;
++
++	for (p = 0; p < ARRAY_SIZE(slot->bridge_refs); p++)
++		if (slot->bridge_refs[p])
++			members |= BIT(p) | BIT(slot->port);
++	return members;
++}
++
++static int ppe_ft_vlan_bridge_peer_get(struct ppe_flowtable *ft, int vlan,
++				       int port)
++{
++	struct ppe_ft_vlan *slot = &ft->vlans[vlan];
++	int ret;
++
++	if (slot->poisoned || port <= 0 || port >= ft->ppe_dev->num_ports ||
++	    port >= ARRAY_SIZE(slot->bridge_refs))
++		return -EOPNOTSUPP;
++	slot->bridge_refs[port]++;
++	ret = ppe_vsi_bridge_members_set(ft->ppe_dev, ppe_ft_vlan_vsi(vlan),
++					ppe_ft_vlan_bridge_members(slot));
++	if (ret) {
++		slot->bridge_refs[port]--;
++		if (ret == -EUCLEAN) {
++			slot->poisoned = true;
++			slot->ref.refcnt++;
++			ppe_ing_xlt_rule_clear(ft->ppe_dev, ppe_ft_vlan_xlt(vlan));
++		}
++	}
++	return ret;
++}
++
++static void ppe_ft_vlan_bridge_peer_put(struct ppe_flowtable *ft, int vlan,
++				        int port)
++{
++	struct ppe_ft_vlan *slot;
++
++	if (vlan < 0 || port < 0)
++		return;
++	slot = &ft->vlans[vlan];
++	if (WARN_ON_ONCE(port >= ARRAY_SIZE(slot->bridge_refs) ||
++			 !slot->bridge_refs[port]))
++		return;
++	slot->bridge_refs[port]--;
++	if (ppe_vsi_bridge_members_set(ft->ppe_dev, ppe_ft_vlan_vsi(vlan),
++				      ppe_ft_vlan_bridge_members(slot))) {
++		slot->poisoned = true;
++		slot->ref.refcnt++;
++		ppe_ing_xlt_rule_clear(ft->ppe_dev, ppe_ft_vlan_xlt(vlan));
++		dev_err(ft->ppe_dev->dev, "quarantining bridge VSI %d\n", vlan);
++	}
+ }
+ 
+ static void ppe_ft_vlan_put(struct ppe_flowtable *ft, int index)
+@@ -1528,9 +1913,20 @@
+ 
+ 	slot = &ft->vlans[index];
+ 	ret = ppe_ing_xlt_rule_clear(ft->ppe_dev, ppe_ft_vlan_xlt(index));
++	/* An active consuming rule must retain CPU restoration and L3.
++	 * Quarantine instead of tearing the punt path out from under it.
++	 */
++	if (ret)
++		goto quarantine;
+ 	err = ppe_vsi_l3_if_set(ft->ppe_dev, ppe_ft_vlan_vsi(index), -1);
+ 	if (!ret)
+ 		ret = err;
++	if (slot->svid >= 0 || (slot->cvid >= 0 && slot->keep_cvid)) {
++		err = ppe_eg_xlt_rule_clear(ft->ppe_dev,
++					    ppe_ft_vlan_xlt(index));
++		if (!ret)
++			ret = err;
++	}
+ 
+ 	/* The hardware learned the source MACs of the uplink segment
+ 	 * into the VSI; nothing ages them (the FDB synchronization
+@@ -1539,6 +1935,12 @@
+ 	err = ppe_fdb_vsi_flush(ft->ppe_dev, ppe_ft_vlan_vsi(index));
+ 	if (!ret)
+ 		ret = err;
++	err = ppe_l3_if_clear(ft->ppe_dev, ppe_ft_vlan_l3_if(ft, index));
++	if (!ret)
++		ret = err;
++	if (!ret && slot->port < PPE_VP_PORT_BASE)
++		ret = ppe_ft_vlan_port_put(ft, slot->port);
++quarantine:
+ 	if (ret) {
+ 		slot->poisoned = true;
+ 		slot->ref.refcnt = 1;
+@@ -1547,6 +1949,12 @@
+ 		return;
+ 	}
+ 
++	if (slot->svid >= 0 &&
++	    !ppe_ft_core_port_put(ft, slot->port, true))
++		ppe_ft_core_port_put(ft, 0, false);
++	if (slot->port >= PPE_VP_PORT_BASE)
++		ppe_vp_put(ft->ppe_dev, slot->port);
++	ppe_vp_put(ft->ppe_dev, slot->source_vp);
+ 	memset(slot, 0, sizeof(*slot));
+ }
+ 

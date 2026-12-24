@@ -1,0 +1,362 @@
+From: Luo Jie <quic_luoj@quicinc.com>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: initialize port resources and forwarding defaults
+
+Set up buffer thresholds, queue routing, RSS, service codes and initial
+forwarding domains for the active hardware variant.
+
+Split from:
+  0326-02-net-ppe-scheduler-configuration.patch - [PATCH] net: ppe: provide scheduler configuration
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+  0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+  0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+
+Merged from:
+  0326-02-net-ppe-scheduler-configuration.patch - [PATCH] net: ppe: provide scheduler configuration
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+  0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+  0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+
+Previous sources (0326-02-net-ppe-scheduler-configuration.patch):
+  Split from:
+    0342-net-qualcomm-Update-IPQ9574-PPE-driver.patch - net: qualcomm: Update IPQ9574 PPE driver
+  Merged from:
+    0326-net-ethernet-qualcomm-Add-PPE-scheduler-config.patch - net: ethernet: qualcomm: Add PPE scheduler config
+    0342-net-qualcomm-Update-IPQ9574-PPE-driver.patch - net: qualcomm: Update IPQ9574 PPE driver
+
+Previous sources (0500-02-net-ppe-bridge-membership.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+  Previous merged from (0500-02-net-ppe-bridge-membership.patch):
+    0500-02-net-ethernet-qualcomm-ppe-add-l2-bridge-config-helpers.patch
+    0500-03-net-ethernet-qualcomm-ppe-prepare-edma-for-bridge-offload.patch
+    0500-04-net-ethernet-qualcomm-ppe-add-switchdev-bridge-offload.patch
+
+Previous sources (0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch):
+  Original-author: JiaY-shi <shi05275@163.com>
+  Merged from:
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0590-net-ethernet-qualcomm-ppe-use-ipq5332-mppe-config.patch - net: ethernet: qualcomm: ppe: use IPQ5332 MPPE config
+
+Signed-off-by: Luo Jie <quic_luoj@quicinc.com>
+Signed-off-by: Alexandru Gagniuc <mr.nuke.me@gmail.com>
+Signed-off-by: Balsam CHIHI <balsam.chihi@moment.tech>
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_config.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_config.c
+@@ -3139,6 +3139,31 @@
+ 	return ppe_fdb_flush(ppe_dev, -1, vsi, true);
+ }
+ 
++/**
++ * ppe_queue_scheduler_get - get scheduler of PPE hardware queue
++ * @ppe_dev: PPE device
++ * @node_id: PPE queue ID or flow ID
++ * @flow_level: Flow level scheduler or queue level scheduler
++ * @port: PPE port ID to get scheduler config
++ * @scheduler_cfg: PPE scheduler configuration
++ *
++ * The current scheduler configuration can be acquired based on the
++ * queue ID of PPE port.
++ *
++ * Return 0 on success, negative error code on failure.
++ */
++int ppe_queue_scheduler_get(struct ppe_device *ppe_dev,
++			    int node_id, bool flow_level, int *port,
++			    struct ppe_scheduler_cfg *scheduler_cfg)
++{
++	if (flow_level)
++		return ppe_scheduler_l1_queue_map_get(ppe_dev, node_id,
++						      port, scheduler_cfg);
++
++	return ppe_scheduler_l0_queue_map_get(ppe_dev, node_id,
++					      port, scheduler_cfg);
++}
++
+ static int ppe_config_bm_threshold(struct ppe_device *ppe_dev, int bm_port_id,
+ 				   const struct ppe_bm_port_config port_cfg)
+ {
+@@ -3179,8 +3204,11 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	/* Enable BM port flow control. */
++	/* Configure BM port flow control. */
+ 	reg = PPE_BM_PORT_FC_MODE_ADDR + PPE_BM_PORT_FC_MODE_INC * bm_port_id;
++	if (!port_cfg.flow_control)
++		return regmap_clear_bits(ppe_dev->regmap, reg,
++					 PPE_BM_PORT_FC_MODE_EN);
+ 
+ 	return regmap_set_bits(ppe_dev->regmap, reg, PPE_BM_PORT_FC_MODE_EN);
+ }
+@@ -3188,18 +3216,24 @@
+ /* Configure the buffer threshold for the port flow control function. */
+ static int ppe_config_bm(struct ppe_device *ppe_dev)
+ {
++	const struct ppe_queue_profile *profile = ppe_dev->variant->queue_profile;
+ 	const struct ppe_bm_port_config *port_cfg;
+ 	unsigned int i, bm_port_id, port_cfg_cnt;
++	unsigned int group_config;
+ 	u32 reg, val;
+ 	int ret;
+ 
++	group_config = profile->bm_group_limit;
++	port_cfg = profile->bm_ports;
++	port_cfg_cnt = profile->num_bm_ports;
++
+ 	/* Configure the allocated buffer number only for group 0.
+ 	 * The buffer number of group 1-3 is already cleared to 0
+ 	 * after PPE reset during the probe of PPE driver.
+ 	 */
+ 	reg = PPE_BM_SHARED_GROUP_CFG_ADDR;
+ 	val = FIELD_PREP(PPE_BM_SHARED_GROUP_CFG_SHARED_LIMIT,
+-			 ipq9574_ppe_bm_group_config);
++			 group_config);
+ 	ret = regmap_update_bits(ppe_dev->regmap, reg,
+ 				 PPE_BM_SHARED_GROUP_CFG_SHARED_LIMIT,
+ 				 val);
+@@ -3207,8 +3241,6 @@
+ 		goto bm_config_fail;
+ 
+ 	/* Configure buffer thresholds for the BM ports. */
+-	port_cfg = ipq9574_ppe_bm_port_config;
+-	port_cfg_cnt = ARRAY_SIZE(ipq9574_ppe_bm_port_config);
+ 	for (i = 0; i < port_cfg_cnt; i++) {
+ 		for (bm_port_id = port_cfg[i].port_id_start;
+ 		     bm_port_id <= port_cfg[i].port_id_end; bm_port_id++) {
+@@ -3231,12 +3263,18 @@
+  */
+ static int ppe_config_qm(struct ppe_device *ppe_dev)
+ {
++	const struct ppe_queue_profile *profile = ppe_dev->variant->queue_profile;
+ 	const struct ppe_qm_queue_config *queue_cfg;
+ 	int ret, i, queue_id, queue_cfg_count;
++	unsigned int group_config;
+ 	u32 reg, multicast_queue_cfg[5];
+ 	u32 unicast_queue_cfg[4];
+ 	u32 group_cfg[3];
+ 
++	group_config = profile->qm_group_limit;
++	queue_cfg = profile->qm_queues;
++	queue_cfg_count = profile->num_qm_queues;
++
+ 	/* Assign the buffer number to the group 0 by default. */
+ 	reg = PPE_AC_GRP_CFG_TBL_ADDR;
+ 	ret = regmap_bulk_read(ppe_dev->regmap, reg,
+@@ -3244,15 +3282,13 @@
+ 	if (ret)
+ 		goto qm_config_fail;
+ 
+-	PPE_AC_GRP_SET_BUF_LIMIT(group_cfg, ipq9574_ppe_qm_group_config);
++	PPE_AC_GRP_SET_BUF_LIMIT(group_cfg, group_config);
+ 
+ 	ret = regmap_bulk_write(ppe_dev->regmap, reg,
+ 				group_cfg, ARRAY_SIZE(group_cfg));
+ 	if (ret)
+ 		goto qm_config_fail;
+ 
+-	queue_cfg = ipq9574_ppe_qm_queue_config;
+-	queue_cfg_count = ARRAY_SIZE(ipq9574_ppe_qm_queue_config);
+ 	for (i = 0; i < queue_cfg_count; i++) {
+ 		queue_id = queue_cfg[i].queue_start;
+ 
+@@ -3352,7 +3388,17 @@
+ 	int ret, i;
+ 
+ 	for (i = 0; i < config.loop_num; i++) {
+-		if (!config.pri_max) {
++		if (config.qos_bands && i < 3 * PPE_FLOW_SPREAD_QUEUES) {
++			int band = i / PPE_FLOW_SPREAD_QUEUES;
++
++			/* Each band is one DRR list of four equal RSS buckets.
++			 * Band one is a higher L0 priority on the first flow;
++			 * band two uses the second, higher-priority L1 flow.
++			 */
++			sch_cfg.flow_id = config.flow_id + (band == 2);
++			sch_cfg.pri = band == 1 ? PPE_FLOW_SPREAD_QUEUES : 0;
++			sch_cfg.drr_node_id = config.drr_node_id + i;
++		} else if (!config.pri_max) {
+ 			/* Round robin scheduler without priority. */
+ 			sch_cfg.flow_id = config.flow_id;
+ 			sch_cfg.pri = 0;
+@@ -3386,14 +3432,14 @@
+  */
+ static int ppe_config_scheduler(struct ppe_device *ppe_dev)
+ {
++	const struct ppe_queue_profile *profile = ppe_dev->variant->queue_profile;
+ 	const struct ppe_scheduler_port_config *port_cfg;
+ 	const struct ppe_scheduler_qm_config *qm_cfg;
+ 	const struct ppe_scheduler_bm_config *bm_cfg;
+ 	int ret, i, count;
+ 	u32 val, reg;
+-
+-	count = ARRAY_SIZE(ipq9574_ppe_sch_bm_config);
+-	bm_cfg = ipq9574_ppe_sch_bm_config;
++	count = profile->num_bm_schedule;
++	bm_cfg = profile->bm_schedule;
+ 
+ 	/* Configure the depth of BM scheduler entries. */
+ 	val = FIELD_PREP(PPE_BM_SCH_CTRL_SCH_DEPTH, count);
+@@ -3423,8 +3469,8 @@
+ 			goto sch_config_fail;
+ 	}
+ 
+-	count = ARRAY_SIZE(ipq9574_ppe_sch_qm_config);
+-	qm_cfg = ipq9574_ppe_sch_qm_config;
++	count = profile->num_qm_schedule;
++	qm_cfg = profile->qm_schedule;
+ 
+ 	/* Configure the depth of QM scheduler entries. */
+ 	val = FIELD_PREP(PPE_PSCH_SCH_DEPTH_CFG_SCH_DEPTH, count);
+@@ -3523,9 +3569,18 @@
+ 				return ret;
+ 		}
+ 
+-		/* Initialize the queue offset of internal priority. */
++		/* A user port has three four-bucket bands. The CPU port keeps
++		 * its existing one-queue-per-priority mapping.
++		 */
+ 		for (index = 0; index < PPE_QUEUE_INTER_PRI_NUM; index++) {
+-			q_offset = index > pri_max ? pri_max : index;
++			if (!port_id)
++				q_offset = index > pri_max ? pri_max : index;
++			else if (index < PPE_FLOW_SPREAD_QUEUES)
++				q_offset = 0;
++			else if (index < 2 * PPE_FLOW_SPREAD_QUEUES)
++				q_offset = PPE_FLOW_SPREAD_QUEUES;
++			else
++				q_offset = 2 * PPE_FLOW_SPREAD_QUEUES;
+ 
+ 			ret = ppe_queue_ucast_offset_pri_set(ppe_dev, port_id,
+ 							     index, q_offset);
+@@ -3533,13 +3588,14 @@
+ 				return ret;
+ 		}
+ 
+-		/* Initialize the queue offset of RSS hash as 0 to avoid the
+-		 * random hardware value that will lead to the unexpected
+-		 * destination queue generated.
++		/* Spread each user-port band over four stable queue offsets. The
++		 * CPU port remains collapsed because its queue topology differs.
+ 		 */
+ 		for (index = 0; index < PPE_QUEUE_HASH_NUM; index++) {
+ 			ret = ppe_queue_ucast_offset_hash_set(ppe_dev, port_id,
+-							      index, 0);
++							      index,
++							      port_id ?
++							      index % PPE_FLOW_SPREAD_QUEUES : 0);
+ 			if (ret)
+ 				return ret;
+ 		}
+@@ -3548,6 +3604,45 @@
+ 	return 0;
+ }
+ 
++static int ppe_flow_qos_init(struct ppe_device *ppe_dev)
++{
++	u32 mru_mtu[3], reg;
++	int i, ret;
++
++	/* APPE/MPPE keeps classifier precedence in words 1 and 2 of each
++	 * MRU/MTU port row. A flow rule is the most explicit classifier; keep
++	 * preheader, pre-ACL, DSCP and PCP as progressively weaker fallbacks.
++	 */
++	for (i = 0; i < ppe_dev->num_ports; i++) {
++		reg = PPE_MRU_MTU_CTRL_TBL_ADDR +
++		      PPE_MRU_MTU_CTRL_TBL_INC * i;
++		ret = regmap_bulk_read(ppe_dev->regmap, reg, mru_mtu,
++				       ARRAY_SIZE(mru_mtu));
++		if (ret)
++			return ret;
++
++		mru_mtu[1] &= ~(PPE_MRU_MTU_CTRL_W1_PCP_PREC_FORCE |
++				  PPE_MRU_MTU_CTRL_W1_DSCP_PREC_FORCE |
++				  PPE_MRU_MTU_CTRL_W1_PREHEADER_PREC |
++				  PPE_MRU_MTU_CTRL_W1_PCP_PREC |
++				  PPE_MRU_MTU_CTRL_W1_DSCP_PREC |
++				  PPE_MRU_MTU_CTRL_W1_FLOW_PREC |
++				  PPE_MRU_MTU_CTRL_W1_PRE_ACL_PREC |
++				  PPE_MRU_MTU_CTRL_W1_POST_ACL_PREC);
++		mru_mtu[1] |= FIELD_PREP(PPE_MRU_MTU_CTRL_W1_FLOW_PREC, 4) |
++				  FIELD_PREP(PPE_MRU_MTU_CTRL_W1_PREHEADER_PREC, 3) |
++				  FIELD_PREP(PPE_MRU_MTU_CTRL_W1_PRE_ACL_PREC, 2) |
++				  FIELD_PREP(PPE_MRU_MTU_CTRL_W1_DSCP_PREC, 1);
++
++		ret = regmap_bulk_write(ppe_dev->regmap, reg, mru_mtu,
++					ARRAY_SIZE(mru_mtu));
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
+ /* Initialize the service code 1 used by CPU port. */
+ static int ppe_servcode_init(struct ppe_device *ppe_dev)
+ {
+@@ -3704,6 +3799,21 @@
+ 		return ret;
+ 
+ 	for (i = 1; i < ppe_dev->num_ports; i++) {
++		/* A physical dataport is an active normal VP context.  Learn
++		 * station moves and redirect the triggering packet to the CPU,
++		 * matching the vendor physical-port allocation transaction.
++		 */
++		reg = PPE_PORT_BRIDGE_CTRL_ADDR +
++		      PPE_PORT_BRIDGE_CTRL_INC * i;
++		mask = PPE_PORT_BRIDGE_STA_MOVE_LRN_EN |
++		       PPE_PORT_BRIDGE_STA_MOVE_FWD_CMD;
++		ret = regmap_update_bits(ppe_dev->regmap, reg, mask,
++					 PPE_PORT_BRIDGE_STA_MOVE_LRN_EN |
++					 FIELD_PREP(PPE_PORT_BRIDGE_STA_MOVE_FWD_CMD,
++						    PPE_ACTION_REDIRECT_TO_CPU));
++		if (ret)
++			return ret;
++
+ 		/* Enable invalid VSI forwarding for all the physical ports
+ 		 * to CPU port0, in case no VSI is assigned to the physical
+ 		 * port.
+@@ -3717,6 +3827,10 @@
+ 
+ 		PPE_L2_PORT_SET_INVALID_VSI_FWD_EN(port_cfg, true);
+ 		PPE_L2_PORT_SET_DST_INFO(port_cfg, 0);
++		port_cfg[1] &= ~(PPE_L2_VP_PORT_W1_STATE_CHECK_EN |
++				 PPE_L2_VP_PORT_W1_EG_DATA_VALID);
++		port_cfg[1] |= PPE_L2_VP_PORT_W1_VP_TYPE |
++			       PPE_L2_VP_PORT_W1_CONTEXT_ACTIVE;
+ 
+ 		ret = regmap_bulk_write(ppe_dev->regmap, reg,
+ 					port_cfg, ARRAY_SIZE(port_cfg));
+@@ -3758,6 +3872,17 @@
+ {
+ 	int ret;
+ 
++	mutex_init(&ppe_dev->fdb_lock);
++
++	/* The result register resets to command id 0, so start the rolling
++	 * id at 1: otherwise the first operation's completion poll matches
++	 * the reset value before the hardware has run.
++	 */
++	ppe_dev->fdb_cmd_id = 1;
++
++	dev_dbg(ppe_dev->dev, "using %s BM/QM scheduler profile\n",
++		ppe_dev->variant->name);
++
+ 	ret = ppe_config_bm(ppe_dev);
+ 	if (ret)
+ 		return ret;
+@@ -3774,6 +3899,10 @@
+ 	if (ret)
+ 		return ret;
+ 
++	ret = ppe_flow_qos_init(ppe_dev);
++	if (ret)
++		return ret;
++
+ 	ret = ppe_servcode_init(ppe_dev);
+ 	if (ret)
+ 		return ret;

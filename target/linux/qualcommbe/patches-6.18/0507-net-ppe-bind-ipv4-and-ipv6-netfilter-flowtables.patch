@@ -1,0 +1,1405 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: bind IPv4 and IPv6 netfilter flowtables
+
+Bind traffic control blocks, resolve route and NAT information, install
+forwarding rules and return hardware statistics.
+
+Split from:
+  0507-net-ppe-flowtable-lifecycle.patch - [PATCH] net: ethernet: qualcomm: bind diagnose and expire netfilter flowtables
+  0508-net-ethernet-qualcomm-ppe-offload-ipv6-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload IPv6 flows
+
+Merged from:
+  0507-net-ppe-flowtable-lifecycle.patch - [PATCH] net: ethernet: qualcomm: bind diagnose and expire netfilter flowtables
+  0508-net-ethernet-qualcomm-ppe-offload-ipv6-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload IPv6 flows
+
+Previous sources (0507-net-ppe-flowtable-lifecycle.patch):
+  Previous merged from (0507-net-ppe-flowtable-lifecycle.patch):
+    0507-01-net-ethernet-qualcomm-ppe-offload-netfilter-flowtables.patch
+    0507-02-net-ethernet-qualcomm-ppe-expose-flowtable-diagnostics.patch
+    0507-03-net-ethernet-qualcomm-ppe-bind-netfilter-flowtables.patch
+    0507-04-net-ethernet-qualcomm-ppe-expire-flows-of-link-down-ports.patch
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -0,0 +1,1357 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (c) 2026 Kenneth Kasilag <kenneth@kasilag.me> */
++
++/* Offload of netfilter flowtables to the PPE L3 flow engine.
++ *
++ * The PPE port net devices accept flow block bindings through
++ * ndo_setup_tc(TC_SETUP_FT). Offloaded rules translate to a next hop
++ * entry (egress port, MAC rewrites, VLAN, NAT addresses) and a flow
++ * entry (the 5-tuple and the translated L4 port). The router MAC
++ * table is maintained from the source MAC rewrite of the rules: the
++ * egress source MAC of one direction is the MAC the reverse direction
++ * ingresses on. Flows the hardware cannot express fall back to the
++ * software flowtable path.
++ */
++
++#include <linux/atomic.h>
++#include <linux/debugfs.h>
++#include <linux/etherdevice.h>
++#include <linux/hashtable.h>
++#include <linux/if_vlan.h>
++#include <linux/ip.h>
++#include <linux/netdevice.h>
++#include <linux/rcupdate.h>
++#include <linux/regmap.h>
++#include <linux/rhashtable.h>
++#include <linux/seq_file.h>
++#include <net/flow_offload.h>
++#include <net/ipv6.h>
++#include <net/tcp.h>
++
++#include "edma_port.h"
++#include "ppe.h"
++#include "ppe_config.h"
++#include "ppe_flow.h"
++#include "ppe_flowtable.h"
++#include "ppe_regs.h"
++
++/**
++ * struct ppe_ft_ref - Common head of a refcounted hardware-entry table.
++ * @refcnt: Number of flows using the entry, 0 when free.
++ *
++ * A refcounted table backs hardware entries shared by many flows: a
++ * flow takes a reference on the entry matching its key, a free entry
++ * is programmed on first use, and the hardware entry is released when
++ * the last reference drops. The scan and the reference bookkeeping
++ * live in ppe_ft_ref_get() and ppe_ft_ref_put(); the key match and
++ * the hardware programming stay with each table. Every entry type
++ * embeds this as its first member.
++ */
++struct ppe_ft_ref {
++	unsigned int refcnt;
++};
++
++/**
++ * struct ppe_ft_my_mac - A refcounted router MAC slot.
++ * @ref: Reference count of the slot.
++ * @addr: MAC address of the slot.
++ * @poisoned: The hardware row could not be invalidated.
++ */
++struct ppe_ft_my_mac {
++	struct ppe_ft_ref ref;
++	u8 addr[ETH_ALEN];
++	bool poisoned;
++};
++
++static_assert(offsetof(struct ppe_ft_my_mac, ref) == 0);
++
++/**
++ * struct ppe_ft_pub_ip - A refcounted public IP slot.
++ * @ref: Reference count of the slot.
++ * @ip: IPv4 address of the slot.
++ */
++struct ppe_ft_pub_ip {
++	struct ppe_ft_ref ref;
++	__be32 ip;
++};
++
++static_assert(offsetof(struct ppe_ft_pub_ip, ref) == 0);
++
++/**
++ * struct ppe_ft_flow - An offloaded flow.
++ * @node: Hash table node, keyed by the flow cookie.
++ * @cookie: Flow cookie of the rule.
++ * @index: Hardware flow table index.
++ * @entry: The flow, kept for the delete command.
++ * @nexthop: Next hop index of the flow.
++ * @my_mac: Router MAC slot held by the flow, negative when none.
++ * @pub_ip: Public IP slot held by the flow, negative when none.
++ * @eport: Egress PPE port of the flow.
++ * @packets: Hit packet count at the last stats read.
++ * @bytes: Hit byte count at the last stats read.
++ */
++struct ppe_ft_flow {
++	struct rhash_head node;
++	struct list_head zombie_node;
++	struct rcu_head rcu;
++	unsigned long cookie;
++	int index;
++	struct ppe_flow_entry entry;
++	u16 nexthop;
++	int my_mac;
++	int pub_ip;
++	u8 eport;
++	u32 packets;
++	u64 bytes;
++};
++
++#define PPE_FT_HOST_HASH_BITS	8
++
++/* Refcounted hardware host entry. Its hardware-selected index is
++ * carried explicitly by every flow which references it.
++ */
++struct ppe_ft_host {
++	struct hlist_node node;
++	union {
++		__be32 ip4;
++		struct in6_addr ip6;
++	} sip;
++	bool is_ipv6;
++	int index;
++	unsigned int refcnt;
++};
++
++/**
++ * struct ppe_flowtable - Flowtable offload state of the PPE.
++ * @ppe_dev: Back pointer to the PPE device.
++ * @lock: Serializes rule installation, removal and the allocators.
++ * @flows: Offloaded flows, keyed by flow cookie.
++ * @nexthop_used: Allocation bitmap of the next hop entries.
++ * @my_macs: Refcounted router MAC slots.
++ * @pub_ips: Refcounted public IP slots.
++ * @block_cb_list: Flow block callbacks bound to the PPE ports.
++ * @hosts: Refcount of the flows sharing a source host entry.
++ */
++struct ppe_flowtable {
++	struct ppe_device *ppe_dev;
++	/* Serialize rule and resource state. */
++	struct mutex lock;
++	struct rhashtable flows;
++	struct list_head zombies;
++	struct dentry *debugfs;
++	struct dentry *debugfs_reasons;
++	atomic_long_t replace_calls;
++	atomic_long_t replace_unsupported;
++	atomic_long_t replace_failed;
++	atomic_long_t destroy_calls;
++	DECLARE_HASHTABLE(hosts, PPE_FT_HOST_HASH_BITS);
++	DECLARE_BITMAP(nexthop_used, PPE_NEXTHOP_TBL_ENTRIES);
++	struct ppe_ft_my_mac my_macs[PPE_MY_MAC_TBL_ENTRIES];
++	struct ppe_ft_pub_ip pub_ips[PPE_PUB_IP_TBL_ENTRIES];
++	struct list_head block_cb_list;
++};
++
++static const struct rhashtable_params ppe_ft_params = {
++	.head_offset = offsetof(struct ppe_ft_flow, node),
++	.key_offset = offsetof(struct ppe_ft_flow, cookie),
++	.key_len = sizeof(unsigned long),
++	.automatic_shrinking = true,
++};
++
++/* The mangle words of an offloaded rule, collected before translation.
++ * The Ethernet buffer overlays the destination and source addresses as
++ * they appear in the header.
++ */
++struct ppe_ft_data {
++	struct {
++		u8 dst[ETH_ALEN];
++		u8 src[ETH_ALEN];
++	} eth;
++	__be32 sip;
++	__be32 dip;
++	__be16 sport;
++	__be16 dport;
++};
++
++static int ppe_ft_mangle_eth(const struct flow_action_entry *act, void *eth)
++{
++	const void *src = &act->mangle.val;
++	void *dest = eth + act->mangle.offset;
++
++	/* A mangle mask leaves half of a shared word untouched: the eth
++	 * rewrite splits the middle word into eth_dst[4:5] and eth_src[0:1].
++	 * Copy only the half the mask writes, or a full-word mangle of one
++	 * half zeroes the other.
++	 */
++	switch (act->mangle.mask) {
++	case 0xffff0000:
++		if (act->mangle.offset != 4)
++			return -EOPNOTSUPP;
++		memcpy(dest, src, 2);
++		break;
++	case 0x0000ffff:
++		if (act->mangle.offset != 4)
++			return -EOPNOTSUPP;
++		memcpy(dest + 2, src + 2, 2);
++		break;
++	case 0:
++		if (act->mangle.offset != 0 && act->mangle.offset != 8)
++			return -EOPNOTSUPP;
++		memcpy(dest, src, 4);
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	return 0;
++}
++
++static int ppe_ft_mangle_ipv4(const struct flow_action_entry *act,
++			      struct ppe_ft_data *data)
++{
++	__be32 val = (__force __be32)act->mangle.val;
++
++	if (act->mangle.mask)
++		return -EOPNOTSUPP;
++
++	switch (act->mangle.offset) {
++	case offsetof(struct iphdr, saddr):
++		data->sip = val;
++		break;
++	case offsetof(struct iphdr, daddr):
++		data->dip = val;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	return 0;
++}
++
++static int ppe_ft_mangle_ports(const struct flow_action_entry *act,
++			       struct ppe_ft_data *data)
++{
++	u32 val = ntohl(act->mangle.val);
++
++	if (act->mangle.offset)
++		return -EOPNOTSUPP;
++
++	if (act->mangle.mask == ~htonl(0xffff))
++		data->dport = cpu_to_be16(val);
++	else if (act->mangle.mask == ~htonl(0xffff0000))
++		data->sport = cpu_to_be16(val >> 16);
++	else
++		return -EOPNOTSUPP;
++
++	return 0;
++}
++
++/* Return entry @index of a refcounted table whose entries are @esize
++ * bytes each and embed struct ppe_ft_ref as their first member.
++ */
++static void *ppe_ft_ref_entry(void *table, size_t esize, int index)
++{
++	return (char *)table + index * esize;
++}
++
++/* Take a reference on the table entry matching the key, returning its
++ * index. A free entry's index is returned with *is_new set instead
++ * when no entry matches: the caller programs the hardware and commits
++ * the entry with its first reference. -ENOSPC when the table is full.
++ * Must be called with the flowtable lock held.
++ */
++static int ppe_ft_ref_get(void *table, size_t esize, int num,
++			  bool (*match)(const void *entry, const void *key),
++			  const void *key, bool *is_new)
++{
++	int i, free = -1;
++
++	*is_new = false;
++
++	for (i = 0; i < num; i++) {
++		struct ppe_ft_ref *ref = ppe_ft_ref_entry(table, esize, i);
++
++		if (!ref->refcnt) {
++			if (free < 0)
++				free = i;
++			continue;
++		}
++
++		if (match(ref, key)) {
++			ref->refcnt++;
++			return i;
++		}
++	}
++
++	if (free < 0)
++		return -ENOSPC;
++
++	*is_new = true;
++	return free;
++}
++
++/* Drop a reference; true when the last one went and the caller must
++ * release the hardware entry. Must be called with the flowtable lock
++ * held.
++ */
++static bool ppe_ft_ref_put(void *table, size_t esize, int index)
++{
++	struct ppe_ft_ref *ref;
++
++	if (index < 0)
++		return false;
++
++	ref = ppe_ft_ref_entry(table, esize, index);
++	if (!ref->refcnt || --ref->refcnt)
++		return false;
++
++	return true;
++}
++
++static bool ppe_ft_my_mac_match(const void *entry, const void *key)
++{
++	const struct ppe_ft_my_mac *slot = entry;
++
++	return !slot->poisoned && ether_addr_equal(slot->addr, key);
++}
++
++/* Get a refcounted router MAC slot for the address, programming the
++ * hardware entry on first use. Must be called with the flowtable lock
++ * held.
++ */
++static int ppe_ft_my_mac_get(struct ppe_flowtable *ft, const u8 *addr)
++{
++	bool is_new;
++	int i, ret;
++
++	i = ppe_ft_ref_get(ft->my_macs, sizeof(*ft->my_macs),
++			   PPE_MY_MAC_TBL_ENTRIES, ppe_ft_my_mac_match,
++			   addr, &is_new);
++	if (i < 0 || !is_new)
++		return i;
++
++	ret = ppe_my_mac_set(ft->ppe_dev, i, addr, true);
++	if (ret)
++		return ret;
++
++	ether_addr_copy(ft->my_macs[i].addr, addr);
++	ft->my_macs[i].ref.refcnt = 1;
++
++	return i;
++}
++
++static void ppe_ft_my_mac_put(struct ppe_flowtable *ft, int index)
++{
++	struct ppe_ft_my_mac *slot;
++	int ret;
++
++	if (!ppe_ft_ref_put(ft->my_macs, sizeof(*ft->my_macs), index))
++		return;
++
++	slot = &ft->my_macs[index];
++	ret = ppe_my_mac_set(ft->ppe_dev, index, slot->addr, false);
++	if (ret) {
++		slot->poisoned = true;
++		slot->ref.refcnt = 1;
++		dev_err(ft->ppe_dev->dev,
++			"quarantining MY_MAC slot %d: %d\n",
++			index, ret);
++		return;
++	}
++
++	memset(slot, 0, sizeof(*slot));
++}
++
++static bool ppe_ft_pub_ip_match(const void *entry, const void *key)
++{
++	const struct ppe_ft_pub_ip *slot = entry;
++
++	return slot->ip == *(const __be32 *)key;
++}
++
++/* Get a refcounted public IP slot for the address, programming the
++ * hardware entry on first use. Must be called with the flowtable lock
++ * held.
++ */
++static int ppe_ft_pub_ip_get(struct ppe_flowtable *ft, __be32 ip)
++{
++	bool is_new;
++	int i, ret;
++
++	i = ppe_ft_ref_get(ft->pub_ips, sizeof(*ft->pub_ips),
++			   PPE_PUB_IP_TBL_ENTRIES, ppe_ft_pub_ip_match,
++			   &ip, &is_new);
++	if (i < 0 || !is_new)
++		return i;
++
++	ret = ppe_pub_ip_set(ft->ppe_dev, i, ip);
++	if (ret)
++		return ret;
++
++	ft->pub_ips[i].ip = ip;
++	ft->pub_ips[i].ref.refcnt = 1;
++
++	return i;
++}
++
++/* Only router MAC slots have a validity bit to clear: a stale public
++ * IP is unreachable once no next hop references it.
++ */
++static void ppe_ft_pub_ip_put(struct ppe_flowtable *ft, int index)
++{
++	ppe_ft_ref_put(ft->pub_ips, sizeof(*ft->pub_ips), index);
++}
++
++/* Hash key of a flow's source IP for the host refcount table. */
++static u32 ppe_ft_host_key(const struct ppe_flow_entry *flow)
++{
++	if (flow->is_ipv6)
++		return flow->sip.ip6.s6_addr32[0] ^ flow->sip.ip6.s6_addr32[1] ^
++		       flow->sip.ip6.s6_addr32[2] ^ flow->sip.ip6.s6_addr32[3];
++
++	return (__force u32)flow->sip.ip4;
++}
++
++static bool ppe_ft_host_match(const struct ppe_ft_host *host,
++			      const struct ppe_flow_entry *flow)
++{
++	if (host->is_ipv6 != flow->is_ipv6)
++		return false;
++
++	if (flow->is_ipv6)
++		return ipv6_addr_equal(&host->sip.ip6, &flow->sip.ip6);
++
++	return host->sip.ip4 == flow->sip.ip4;
++}
++
++/* Add or reference the source host before inserting its flow. */
++static int ppe_ft_host_get(struct ppe_flowtable *ft,
++			   struct ppe_flow_entry *flow)
++{
++	u32 key = ppe_ft_host_key(flow);
++	struct ppe_ft_host *host;
++	int ret;
++
++	hash_for_each_possible(ft->hosts, host, node, key)
++		if (ppe_ft_host_match(host, flow)) {
++			host->refcnt++;
++			flow->host_index = host->index;
++			return 0;
++		}
++
++	host = kzalloc(sizeof(*host), GFP_KERNEL);
++	if (!host)
++		return -ENOMEM;
++	if (flow->is_ipv6)
++		host->sip.ip6 = flow->sip.ip6;
++	else
++		host->sip.ip4 = flow->sip.ip4;
++	host->is_ipv6 = flow->is_ipv6;
++	ret = ppe_host_entry_add(ft->ppe_dev, flow);
++	if (ret < 0) {
++		kfree(host);
++		return ret;
++	}
++	host->index = ret;
++	host->refcnt = 1;
++	flow->host_index = ret;
++	hash_add(ft->hosts, &host->node, key);
++	return 0;
++}
++
++static void ppe_ft_host_put(struct ppe_flowtable *ft,
++			    const struct ppe_flow_entry *flow)
++{
++	u32 key = ppe_ft_host_key(flow);
++	struct ppe_ft_host *host;
++	int ret;
++
++	hash_for_each_possible(ft->hosts, host, node, key)
++		if (ppe_ft_host_match(host, flow)) {
++			if (--host->refcnt)
++				return;
++			ret = ppe_host_entry_del(ft->ppe_dev, host->index);
++			if (ret && ret != -ENOENT) {
++				/* Keep a phantom reference so a live hardware host
++				 * index is never forgotten or reused inconsistently.
++				 */
++				host->refcnt = 1;
++				WARN_ONCE(1, "leaking an undeletable PPE host entry\n");
++				return;
++			}
++			hash_del(&host->node);
++			kfree(host);
++			return;
++		}
++}
++
++/* Delete a flow by the index returned by its add operation. */
++static bool ppe_ft_flow_hw_del(struct ppe_flowtable *ft,
++			       struct ppe_ft_flow *flow)
++{
++	int ret = ppe_flow_entry_del(ft->ppe_dev, flow->index);
++
++	if (!ret || ret == -ENOENT)
++		return true;
++	WARN_ONCE(1, "leaking the resources of an undeletable PPE flow\n");
++	return false;
++}
++
++/* Retain an undeletable table row and all resources it references. Clearing
++ * VALID is a best-effort containment step; the row remains quarantined
++ * because deletion did not prove the index reusable.
++ */
++static void ppe_ft_flow_quarantine(struct ppe_flowtable *ft,
++				   struct ppe_ft_flow *flow)
++{
++	int ret;
++
++	ret = ppe_flow_entry_enable(ft->ppe_dev, flow->index, false);
++	if (ret)
++		dev_err(ft->ppe_dev->dev,
++			"failed to disable quarantined flow %d: %d\n",
++			flow->index, ret);
++
++	list_add_tail(&flow->zombie_node, &ft->zombies);
++}
++
++static int ppe_ft_flow_replace(struct ppe_flowtable *ft,
++			       struct flow_cls_offload *f)
++{
++	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
++	struct edma_port_priv *port_priv;
++	struct flow_action_entry *act;
++	struct net_device *odev = NULL;
++	struct ppe_flow_nexthop nh = {};
++	struct ppe_ft_data data = {};
++	struct ppe_ft_flow *flow;
++	int i, nexthop, ret, redirects = 0;
++
++	/* nf_flow_offload_refresh() re-sends FLOW_CLS_REPLACE for as long
++	 * as the flow's packets traverse the software path, and the core
++	 * runs at most one offload work per flow. An entry for this cookie
++	 * therefore means the rule is already installed: report success
++	 * instead of programming a duplicate row and leaking a second set
++	 * of resources.
++	 */
++	if (rhashtable_lookup_fast(&ft->flows, &f->cookie, ppe_ft_params))
++		return 0;
++
++	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
++		return -EOPNOTSUPP;
++	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS) &&
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV6_ADDRS))
++		return -EOPNOTSUPP;
++
++	/* VLAN-tagged ingress is not translated to a flow key yet. */
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN))
++		return -EOPNOTSUPP;
++
++	if (rule->match.dissector->used_keys &
++	    ~(BIT_ULL(FLOW_DISSECTOR_KEY_META) |
++	      BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
++	      BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
++	      BIT_ULL(FLOW_DISSECTOR_KEY_IPV4_ADDRS) |
++	      BIT_ULL(FLOW_DISSECTOR_KEY_IPV6_ADDRS) |
++	      BIT_ULL(FLOW_DISSECTOR_KEY_TCP) |
++	      BIT_ULL(FLOW_DISSECTOR_KEY_PORTS)))
++		return -EOPNOTSUPP;
++
++	flow = kzalloc(sizeof(*flow), GFP_KERNEL);
++	if (!flow)
++		return -ENOMEM;
++
++	flow->cookie = f->cookie;
++	flow->my_mac = -1;
++	flow->pub_ip = -1;
++	nh.vid = -1;
++
++	{
++		struct flow_match_basic match;
++
++		flow_rule_match_basic(rule, &match);
++		if (match.mask->n_proto != htons(0xffff) ||
++		    match.mask->ip_proto != 0xff) {
++			ret = -EOPNOTSUPP;
++			goto err_free;
++		}
++		switch (ntohs(match.key->n_proto)) {
++		case ETH_P_IP:
++			break;
++		case ETH_P_IPV6:
++			flow->entry.is_ipv6 = true;
++			break;
++		default:
++			ret = -EOPNOTSUPP;
++			goto err_free;
++		}
++
++		switch (match.key->ip_proto) {
++		case IPPROTO_TCP:
++			flow->entry.proto = PPE_FLOW_PROTOCOL_TCP;
++			break;
++		case IPPROTO_UDP:
++			flow->entry.proto = PPE_FLOW_PROTOCOL_UDP;
++			break;
++		default:
++			ret = -EOPNOTSUPP;
++			goto err_free;
++		}
++	}
++
++	if (flow->entry.is_ipv6) {
++		struct flow_match_ipv6_addrs match;
++
++		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV6_ADDRS)) {
++			ret = -EOPNOTSUPP;
++			goto err_free;
++		}
++		flow_rule_match_ipv6_addrs(rule, &match);
++		if (memchr_inv(&match.mask->src, 0xff,
++			       sizeof(match.mask->src)) ||
++		    memchr_inv(&match.mask->dst, 0xff,
++			       sizeof(match.mask->dst))) {
++			ret = -EOPNOTSUPP;
++			goto err_free;
++		}
++		flow->entry.sip.ip6 = match.key->src;
++		flow->entry.dip.ip6 = match.key->dst;
++	} else {
++		struct flow_match_ipv4_addrs match;
++
++		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS)) {
++			ret = -EOPNOTSUPP;
++			goto err_free;
++		}
++		flow_rule_match_ipv4_addrs(rule, &match);
++		if (match.mask->src != htonl(0xffffffff) ||
++		    match.mask->dst != htonl(0xffffffff)) {
++			ret = -EOPNOTSUPP;
++			goto err_free;
++		}
++		flow->entry.sip.ip4 = match.key->src;
++		flow->entry.dip.ip4 = match.key->dst;
++	}
++
++	{
++		struct flow_match_ports match;
++
++		flow_rule_match_ports(rule, &match);
++		if (match.mask->src != htons(0xffff) ||
++		    match.mask->dst != htons(0xffff)) {
++			ret = -EOPNOTSUPP;
++			goto err_free;
++		}
++		flow->entry.sport = match.key->src;
++		flow->entry.dport = match.key->dst;
++	}
++
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
++		struct flow_match_meta match;
++
++		flow_rule_match_meta(rule, &match);
++		if (match.mask->ingress_ifindex != -1 ||
++		    match.mask->ingress_iftype || match.mask->l2_miss) {
++			ret = -EOPNOTSUPP;
++			goto err_free;
++		}
++	}
++
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
++		struct flow_match_control match;
++
++		flow_rule_match_control(rule, &match);
++		if (match.key->addr_type != (flow->entry.is_ipv6 ?
++		    FLOW_DISSECTOR_KEY_IPV6_ADDRS :
++		    FLOW_DISSECTOR_KEY_IPV4_ADDRS) ||
++		    match.mask->addr_type != 0xffff || match.mask->thoff ||
++		    match.mask->flags) {
++			ret = -EOPNOTSUPP;
++			goto err_free;
++		}
++	}
++
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_TCP)) {
++		struct flow_match_tcp match;
++		__be16 flags = cpu_to_be16(be32_to_cpu(TCP_FLAG_RST |
++							 TCP_FLAG_FIN) >> 16);
++
++		flow_rule_match_tcp(rule, &match);
++		if (match.key->flags || match.mask->flags != flags) {
++			ret = -EOPNOTSUPP;
++			goto err_free;
++		}
++	}
++
++	data.sip = flow->entry.sip.ip4;
++	data.dip = flow->entry.dip.ip4;
++	data.sport = flow->entry.sport;
++	data.dport = flow->entry.dport;
++
++	flow_action_for_each(i, act, &rule->action) {
++		switch (act->id) {
++		case FLOW_ACTION_REDIRECT:
++			if (redirects++) {
++				ret = -EOPNOTSUPP;
++				goto err_free;
++			}
++			odev = act->dev;
++			break;
++		case FLOW_ACTION_MANGLE:
++			switch (act->mangle.htype) {
++			case FLOW_ACT_MANGLE_HDR_TYPE_ETH:
++				ret = ppe_ft_mangle_eth(act, &data.eth);
++				break;
++			case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
++				if (flow->entry.is_ipv6) {
++					ret = -EOPNOTSUPP;
++					break;
++				}
++				ret = ppe_ft_mangle_ipv4(act, &data);
++				break;
++			case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
++			case FLOW_ACT_MANGLE_HDR_TYPE_UDP:
++				if ((act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_TCP &&
++				     flow->entry.proto != PPE_FLOW_PROTOCOL_TCP) ||
++				    (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_UDP &&
++				     flow->entry.proto != PPE_FLOW_PROTOCOL_UDP)) {
++					ret = -EOPNOTSUPP;
++					break;
++				}
++				ret = ppe_ft_mangle_ports(act, &data);
++				break;
++			default:
++				ret = -EOPNOTSUPP;
++				goto err_free;
++			}
++			if (ret)
++				goto err_free;
++			break;
++		case FLOW_ACTION_VLAN_PUSH:
++			if (act->vlan.proto != htons(ETH_P_8021Q) ||
++			    nh.vid >= 0) {
++				ret = -EOPNOTSUPP;
++				goto err_free;
++			}
++			nh.vid = act->vlan.vid;
++			break;
++		case FLOW_ACTION_CSUM:
++			break;
++		default:
++			ret = -EOPNOTSUPP;
++			goto err_free;
++		}
++	}
++
++	if (!odev || !edma_port_dev_check(odev) ||
++	    is_zero_ether_addr(data.eth.dst)) {
++		ret = -EOPNOTSUPP;
++		goto err_free;
++	}
++
++	port_priv = netdev_priv(odev);
++	nh.port = port_priv->ppe_port->port_id;
++	nh.l3_if = nh.port;
++	flow->eport = nh.port;
++	ether_addr_copy(nh.mac, data.eth.dst);
++
++	/* The hardware rewrites one direction per flow: the translated
++	 * source of SNAT comes from the public IP table, the translated
++	 * destination of DNAT from the next hop, and the translated L4
++	 * port from the flow entry itself.
++	 */
++	mutex_lock(&ft->lock);
++
++	if (flow->entry.is_ipv6) {
++		/* The hardware routes IPv6 but has no NAT66. Mangles of
++		 * the addresses were rejected above already, a mangled
++		 * port implies NAT as well.
++		 */
++		if (data.sport != flow->entry.sport ||
++		    data.dport != flow->entry.dport) {
++			ret = -EOPNOTSUPP;
++			goto err_unlock;
++		}
++
++		flow->entry.fwd_type = PPE_FLOW_FWD_TYPE_ROUTE;
++	} else if ((data.sip != flow->entry.sip.ip4 ||
++		    data.sport != flow->entry.sport) &&
++		   (data.dip != flow->entry.dip.ip4 ||
++		    data.dport != flow->entry.dport)) {
++		ret = -EOPNOTSUPP;
++		goto err_unlock;
++	} else if (data.sip != flow->entry.sip.ip4 ||
++		   data.sport != flow->entry.sport) {
++		flow->entry.fwd_type = PPE_FLOW_FWD_TYPE_SNAT;
++		flow->entry.nat_port = data.sport;
++
++		flow->pub_ip = ppe_ft_pub_ip_get(ft, data.sip);
++		if (flow->pub_ip < 0) {
++			ret = flow->pub_ip;
++			goto err_unlock;
++		}
++		nh.pub_ip_index = flow->pub_ip;
++	} else if (data.dip != flow->entry.dip.ip4 ||
++		   data.dport != flow->entry.dport) {
++		flow->entry.fwd_type = PPE_FLOW_FWD_TYPE_DNAT;
++		flow->entry.nat_port = data.dport;
++		nh.dnat_ip = data.dip;
++	} else {
++		flow->entry.fwd_type = PPE_FLOW_FWD_TYPE_ROUTE;
++	}
++
++	/* The source MAC of this direction is the router MAC the
++	 * reverse direction ingresses on; the egress L3 interface of
++	 * the port provides the rewrite.
++	 */
++	if (!is_zero_ether_addr(data.eth.src)) {
++		flow->my_mac = ppe_ft_my_mac_get(ft, data.eth.src);
++		if (flow->my_mac < 0) {
++			ret = flow->my_mac;
++			goto err_pub_ip;
++		}
++
++		ret = ppe_l3_if_set(ft->ppe_dev, nh.l3_if, data.eth.src,
++				    odev->mtu);
++		if (ret)
++			goto err_my_mac;
++
++		ret = ppe_port_l3_if_set(ft->ppe_dev, nh.port, nh.l3_if);
++		if (ret)
++			goto err_my_mac;
++
++		ret = ppe_l3_if_my_mac_set(ft->ppe_dev, nh.l3_if,
++					   flow->my_mac, true);
++		if (ret)
++			goto err_my_mac;
++	}
++
++	nexthop = find_first_zero_bit(ft->nexthop_used,
++				      PPE_NEXTHOP_TBL_ENTRIES);
++	if (nexthop >= PPE_NEXTHOP_TBL_ENTRIES) {
++		ret = -ENOSPC;
++		goto err_my_mac;
++	}
++
++	ret = ppe_nexthop_set(ft->ppe_dev, nexthop, &nh);
++	if (ret)
++		goto err_my_mac;
++
++	flow->nexthop = nexthop;
++	flow->entry.nexthop = nexthop;
++
++	ret = ppe_ft_host_get(ft, &flow->entry);
++	if (ret)
++		goto err_my_mac;
++
++	ret = ppe_flow_entry_add(ft->ppe_dev, &flow->entry);
++	if (ret < 0)
++		goto err_host;
++	flow->index = ret;
++
++	ret = ppe_flow_entry_enable(ft->ppe_dev, flow->index, true);
++	if (ret)
++		goto err_hw_flow;
++
++	ret = rhashtable_lookup_insert_fast(&ft->flows, &flow->node,
++					    ppe_ft_params);
++	if (ret)
++		goto err_hw_flow;
++
++	set_bit(nexthop, ft->nexthop_used);
++	mutex_unlock(&ft->lock);
++
++	return 0;
++
++err_hw_flow:
++	if (!ppe_ft_flow_hw_del(ft, flow)) {
++		/* The hardware flow could not be removed and keeps forwarding
++		 * through its next hop; reserve that next-hop index so it is not
++		 * reused underneath the leaked flow.
++		 */
++		set_bit(flow->nexthop, ft->nexthop_used);
++		ppe_ft_flow_quarantine(ft, flow);
++		flow = NULL;
++		goto err_unlock;
++	}
++	ppe_ft_host_put(ft, &flow->entry);
++	goto err_my_mac;
++err_host:
++	ppe_ft_host_put(ft, &flow->entry);
++err_my_mac:
++	ppe_ft_my_mac_put(ft, flow->my_mac);
++err_pub_ip:
++	ppe_ft_pub_ip_put(ft, flow->pub_ip);
++err_unlock:
++	mutex_unlock(&ft->lock);
++err_free:
++	kfree_rcu(flow, rcu);
++
++	return ret;
++}
++
++static int ppe_ft_flow_destroy(struct ppe_flowtable *ft,
++			       struct flow_cls_offload *f)
++{
++	struct ppe_ft_flow *flow;
++
++	mutex_lock(&ft->lock);
++
++	flow = rhashtable_lookup_fast(&ft->flows, &f->cookie, ppe_ft_params);
++	if (!flow) {
++		mutex_unlock(&ft->lock);
++		return -ENOENT;
++	}
++
++	rhashtable_remove_fast(&ft->flows, &flow->node, ppe_ft_params);
++
++	if (ppe_ft_flow_hw_del(ft, flow)) {
++		ppe_ft_host_put(ft, &flow->entry);
++		clear_bit(flow->nexthop, ft->nexthop_used);
++		ppe_ft_my_mac_put(ft, flow->my_mac);
++		ppe_ft_pub_ip_put(ft, flow->pub_ip);
++	} else {
++		ppe_ft_flow_quarantine(ft, flow);
++		flow = NULL;
++	}
++
++	mutex_unlock(&ft->lock);
++	kfree_rcu(flow, rcu);
++
++	return 0;
++}
++
++/* Destroy every rule which survived flow-block unbind. The ordinary
++ * destroy path owns the complete, patch-level-specific dependency
++ * release transaction, so teardown cannot drift from it as new resources
++ * are added.
++ */
++static void ppe_ft_flow_drain(struct ppe_flowtable *ft)
++{
++	struct rhashtable_iter iter;
++	struct ppe_ft_flow *flow;
++
++	rhashtable_walk_enter(&ft->flows, &iter);
++	rhashtable_walk_start(&iter);
++	while ((flow = rhashtable_walk_next(&iter))) {
++		struct flow_cls_offload f = {};
++		int ret;
++
++		if (IS_ERR(flow)) {
++			if (PTR_ERR(flow) == -EAGAIN)
++				continue;
++			break;
++		}
++
++		f.cookie = flow->cookie;
++		ret = ppe_ft_flow_destroy(ft, &f);
++		if (ret && ret != -ENOENT)
++			dev_err(ft->ppe_dev->dev,
++				"failed to drain flow cookie %lx: %d\n",
++				f.cookie, ret);
++	}
++	rhashtable_walk_stop(&iter);
++	rhashtable_walk_exit(&iter);
++}
++
++static int ppe_ft_flow_stats(struct ppe_flowtable *ft,
++			     struct flow_cls_offload *f)
++{
++	struct ppe_ft_flow *flow;
++	u32 packets;
++	u64 bytes;
++	int ret;
++
++	/* No flowtable lock: the flow table core issues at most one
++	 * operation per flow at a time, so the counter snapshot below is
++	 * unraced, and the RCU read side keeps the flow alive across a
++	 * concurrent destroy of another flow. The regmap is MMIO with
++	 * fast_io, so the read does not sleep.
++	 */
++	rcu_read_lock();
++
++	flow = rhashtable_lookup_fast(&ft->flows, &f->cookie, ppe_ft_params);
++	if (!flow) {
++		rcu_read_unlock();
++		return -ENOENT;
++	}
++
++	/* Hardware-forwarded packets never revalidate the route in
++	 * software, and the hit counter of a flow counts at ingress
++	 * lookup whether or not egress delivery still works: a flow
++	 * whose egress link is down must not be reported as active, or
++	 * it would refresh its conntrack timeout forever while
++	 * black-holing. Going quiet instead lets the flowtable expire
++	 * and re-offload it.
++	 */
++	if (!test_bit(flow->eport, ft->ppe_dev->carrier_ok)) {
++		rcu_read_unlock();
++		return 0;
++	}
++
++	ret = ppe_flow_stats_get(ft->ppe_dev, flow->index, &packets, &bytes);
++	if (!ret && (packets != flow->packets || bytes != flow->bytes)) {
++		/* The hardware byte counter is 40 bits wide and wraps. */
++		flow_stats_update(&f->stats,
++				  (bytes - flow->bytes) & GENMASK_ULL(39, 0),
++				  packets - flow->packets, 0, jiffies,
++				  FLOW_ACTION_HW_STATS_DELAYED);
++		flow->packets = packets;
++		flow->bytes = bytes;
++	}
++
++	rcu_read_unlock();
++
++	return ret;
++}
++
++static const char *ppe_ft_reason_name(bool cpu, int code)
++{
++	if (cpu) {
++		switch (code) {
++		case 148:
++			return "L3 route host mismatch action";
++		case 162:
++			return "L3 no-route action";
++		case 163:
++			return "L3 no-route next-hop invalid action";
++		case 167:
++			return "L3 flow miss action";
++		default:
++			return NULL;
++		}
++	}
++
++	switch (code) {
++	case 73:
++		return "L3 no-route action drop";
++	case 74:
++		return "L3 no-route next-hop invalid action drop";
++	case 77:
++		return "L3 flow action drop";
++	case 78:
++		return "L3 flow miss action drop";
++	case 80:
++		return "L2 MTU checking fail drop";
++	default:
++		return NULL;
++	}
++}
++
++static int ppe_ft_reason_counters_show(struct seq_file *seq, void *data)
++{
++	struct ppe_flowtable *ft = seq->private;
++	int index;
++
++	for (index = 0; index < PPE_DROP_CPU_CNT_TBL_ENTRIES; index++) {
++		u32 row[PPE_DROP_CPU_CNT_TBL_WORDS] = {};
++		u32 reg = PPE_DROP_CPU_CNT_TBL_ADDR +
++			  index * PPE_DROP_CPU_CNT_TBL_INC;
++		bool cpu = index < PPE_CPU_CODE_CNT_ENTRIES;
++		int offset = index - PPE_CPU_CODE_CNT_ENTRIES;
++		int code = cpu ? index : offset / PPE_DROP_CODE_PORTS;
++		int port = cpu ? -1 : offset % PPE_DROP_CODE_PORTS;
++		const char *name = ppe_ft_reason_name(cpu, code);
++		u64 bytes;
++		int err;
++
++		err = regmap_bulk_read(ft->ppe_dev->regmap, reg, row,
++				       ARRAY_SIZE(row));
++		bytes = (u64)row[2] << 32 | row[1];
++		if (!err && !row[0] && !bytes && !name)
++			continue;
++
++		if (cpu) {
++			seq_printf(seq, "cpu code:%d read:%d packets:%u",
++				   code, err, row[0]);
++			seq_printf(seq, " bytes:%llu name:%s\n",
++				   (unsigned long long)bytes,
++				   name ?: "unlabelled");
++		} else {
++			seq_printf(seq,
++				   "drop code:%d port:%d index:%d read:%d packets:%u",
++				   code, port, index, err, row[0]);
++			seq_printf(seq, " bytes:%llu name:%s\n",
++				   (unsigned long long)bytes,
++				   name ?: "unlabelled");
++		}
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ppe_ft_reason_counters);
++
++/* Read-only debugfs view of the offloaded flows: the offload callback
++ * counters and block-bind state, then one line per installed flow with
++ * its hardware row index, the live VALID bit and the hit counters read
++ * back from the hardware. The walk runs under RCU (flows are freed
++ * through kfree_rcu) and the reads use the non-sleeping MMIO regmap.
++ * The brief zombie-count snapshot takes the flowtable mutex.
++ */
++static int ppe_ft_flows_show(struct seq_file *seq, void *data)
++{
++	struct ppe_flowtable *ft = seq->private;
++	struct rhashtable_iter iter;
++	struct ppe_ft_flow *flow;
++	struct list_head *pos;
++	int zombies = 0;
++
++	mutex_lock(&ft->lock);
++	list_for_each(pos, &ft->zombies)
++		zombies++;
++	mutex_unlock(&ft->lock);
++
++	seq_printf(seq,
++		   "bound:%d replace:%ld unsupported:%ld failed:%ld destroy:%ld zombies:%d\n",
++		   !list_empty(&ft->block_cb_list),
++		   atomic_long_read(&ft->replace_calls),
++		   atomic_long_read(&ft->replace_unsupported),
++		   atomic_long_read(&ft->replace_failed),
++		   atomic_long_read(&ft->destroy_calls), zombies);
++
++	rhashtable_walk_enter(&ft->flows, &iter);
++	rhashtable_walk_start(&iter);
++	while ((flow = rhashtable_walk_next(&iter))) {
++		u32 w0 = 0, packets = 0;
++		u64 bytes = 0;
++
++		if (IS_ERR(flow)) {
++			if (PTR_ERR(flow) == -EAGAIN)
++				continue;
++			break;
++		}
++
++		regmap_read(ft->ppe_dev->regmap,
++			    PPE_FLOW_TBL_ADDR + PPE_FLOW_TBL_INC * flow->index,
++			    &w0);
++		ppe_flow_stats_get(ft->ppe_dev, flow->index, &packets, &bytes);
++
++		if (flow->entry.is_ipv6)
++			seq_printf(seq, "[%pI6c]:%u -> [%pI6c]:%u",
++				   &flow->entry.sip.ip6,
++				   be16_to_cpu(flow->entry.sport),
++				   &flow->entry.dip.ip6,
++				   be16_to_cpu(flow->entry.dport));
++		else
++			seq_printf(seq, "%pI4:%u -> %pI4:%u",
++				   &flow->entry.sip.ip4,
++				   be16_to_cpu(flow->entry.sport),
++				   &flow->entry.dip.ip4,
++				   be16_to_cpu(flow->entry.dport));
++		seq_printf(seq,
++			   " proto:%u index:%d valid:%u host:%u host_dst:%u nexthop:%u packets:%u bytes:%llu\n",
++			   flow->entry.proto, flow->index,
++			   !!(w0 & PPE_FLOW_W0_VALID), flow->entry.host_index,
++			   !!(w0 & PPE_FLOW_W0_HOST_INDEX_TYPE), flow->nexthop,
++			   packets, (unsigned long long)bytes);
++	}
++	rhashtable_walk_stop(&iter);
++	rhashtable_walk_exit(&iter);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ppe_ft_flows);
++
++/**
++ * ppe_flowtable_debugfs_init - Expose the flowtable state in debugfs
++ * @ppe_dev: PPE device
++ *
++ * Called by the PPE debugfs setup once the root directory exists.
++ * ppe_flowtable_destroy() removes the file again before the flowtable
++ * is freed, ahead of the recursive root removal.
++ */
++void ppe_flowtable_debugfs_init(struct ppe_device *ppe_dev)
++{
++	struct ppe_flowtable *ft = ppe_dev->flowtable;
++
++	if (!ft)
++		return;
++
++	ft->debugfs = debugfs_create_file("flows", 0400,
++					  ppe_dev->debugfs_root, ft,
++					  &ppe_ft_flows_fops);
++	debugfs_create_atomic_t("active_flows", 0400,
++				ppe_dev->debugfs_root, &ft->flows.nelems);
++	ft->debugfs_reasons = debugfs_create_file("reason_counters", 0400,
++						  ppe_dev->debugfs_root, ft,
++						  &ppe_ft_reason_counters_fops);
++}
++
++static int ppe_ft_block_cb(enum tc_setup_type type, void *type_data,
++			   void *cb_priv)
++{
++	struct ppe_flowtable *ft = cb_priv;
++	struct flow_cls_offload *f = type_data;
++	int ret;
++
++	if (type != TC_SETUP_CLSFLOWER)
++		return -EOPNOTSUPP;
++
++	switch (f->command) {
++	case FLOW_CLS_REPLACE:
++		ret = ppe_ft_flow_replace(ft, f);
++		atomic_long_inc(&ft->replace_calls);
++		if (ret == -EOPNOTSUPP)
++			atomic_long_inc(&ft->replace_unsupported);
++		else if (ret)
++			atomic_long_inc(&ft->replace_failed);
++		return ret;
++	case FLOW_CLS_DESTROY:
++		atomic_long_inc(&ft->destroy_calls);
++		return ppe_ft_flow_destroy(ft, f);
++	case FLOW_CLS_STATS:
++		return ppe_ft_flow_stats(ft, f);
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++/**
++ * ppe_flowtable_port_carrier - Report the link state of a PPE port
++ * @ppe_dev: PPE device
++ * @port: PPE port whose link changed
++ * @up: Link state
++ *
++ * Flows egressing a link-down port stop reporting activity, so the
++ * flowtable expires them instead of trusting their hit counters.
++ */
++void ppe_flowtable_port_carrier(struct ppe_device *ppe_dev, int port, bool up)
++{
++	if (WARN_ON_ONCE(port < 0 || port >= PPE_PORT_ID_COUNT))
++		return;
++
++	if (up)
++		set_bit(port, ppe_dev->carrier_ok);
++	else
++		clear_bit(port, ppe_dev->carrier_ok);
++}
++
++/**
++ * ppe_flowtable_setup_tc - Bind a flow block to a PPE port
++ * @dev: PPE port net device
++ * @type_data: Flow block offload request
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_flowtable_setup_tc(struct net_device *dev, void *type_data)
++{
++	struct edma_port_priv *port_priv = netdev_priv(dev);
++	struct ppe_flowtable *ft = port_priv->ppe_port->ppe_dev->flowtable;
++	struct flow_block_offload *f = type_data;
++	struct flow_block_cb *block_cb;
++
++	if (!ft)
++		return -EOPNOTSUPP;
++
++	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
++		return -EOPNOTSUPP;
++
++	f->driver_block_list = &ft->block_cb_list;
++
++	switch (f->command) {
++	case FLOW_BLOCK_BIND:
++		block_cb = flow_block_cb_lookup(f->block, ppe_ft_block_cb,
++						ft);
++		if (block_cb) {
++			flow_block_cb_incref(block_cb);
++			return 0;
++		}
++
++		block_cb = flow_block_cb_alloc(ppe_ft_block_cb, ft, ft, NULL);
++		if (IS_ERR(block_cb))
++			return PTR_ERR(block_cb);
++
++		flow_block_cb_incref(block_cb);
++		flow_block_cb_add(block_cb, f);
++		list_add_tail(&block_cb->driver_list, &ft->block_cb_list);
++		return 0;
++	case FLOW_BLOCK_UNBIND:
++		block_cb = flow_block_cb_lookup(f->block, ppe_ft_block_cb, ft);
++		if (!block_cb)
++			return -ENOENT;
++
++		if (!flow_block_cb_decref(block_cb)) {
++			flow_block_cb_remove(block_cb, f);
++			list_del(&block_cb->driver_list);
++		}
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++/**
++ * ppe_flowtable_setup - Set up the flowtable offload state
++ * @ppe_dev: PPE device
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_flowtable_setup(struct ppe_device *ppe_dev)
++{
++	struct ppe_flowtable *ft;
++	int ret;
++
++	ft = kzalloc(sizeof(*ft), GFP_KERNEL);
++	if (!ft)
++		return -ENOMEM;
++
++	ft->ppe_dev = ppe_dev;
++	mutex_init(&ft->lock);
++	INIT_LIST_HEAD(&ft->block_cb_list);
++	INIT_LIST_HEAD(&ft->zombies);
++
++	ret = rhashtable_init(&ft->flows, &ppe_ft_params);
++	if (ret) {
++		kfree(ft);
++		return ret;
++	}
++
++	hash_init(ft->hosts);
++	ppe_dev->flowtable = ft;
++
++	return 0;
++}
++
++static void ppe_ft_flow_free(void *ptr, void *arg)
++{
++	kfree(ptr);
++}
++
++/**
++ * ppe_flowtable_destroy - Tear down the flowtable offload state
++ * @ppe_dev: PPE device
++ *
++ * Flow blocks must already be unbound. Drain any rules which survived
++ * unbind through the ordinary destroy transaction before releasing tables.
++ */
++void ppe_flowtable_destroy(struct ppe_device *ppe_dev)
++{
++	struct ppe_flowtable *ft = ppe_dev->flowtable;
++	struct ppe_ft_flow *flow, *flow_tmp;
++	struct ppe_ft_host *host;
++	struct hlist_node *tmp;
++	int i;
++
++	if (!ft)
++		return;
++
++	WARN_ON(!list_empty(&ft->block_cb_list));
++	ppe_ft_flow_drain(ft);
++
++	debugfs_remove(ft->debugfs_reasons);
++	debugfs_remove(ft->debugfs);
++	ppe_dev->flowtable = NULL;
++	rhashtable_free_and_destroy(&ft->flows, ppe_ft_flow_free, NULL);
++	list_for_each_entry_safe(flow, flow_tmp, &ft->zombies, zombie_node) {
++		list_del(&flow->zombie_node);
++		kfree(flow);
++	}
++
++	hash_for_each_safe(ft->hosts, i, tmp, host, node) {
++		hash_del(&host->node);
++		kfree(host);
++	}
++
++	kfree(ft);
++}
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Copyright (c) 2026 Kenneth Kasilag <kenneth@kasilag.me>
++ */
++
++#ifndef __PPE_FLOWTABLE_H__
++#define __PPE_FLOWTABLE_H__
++
++struct net_device;
++struct ppe_device;
++
++int ppe_flowtable_setup(struct ppe_device *ppe_dev);
++void ppe_flowtable_destroy(struct ppe_device *ppe_dev);
++int ppe_flowtable_setup_tc(struct net_device *dev, void *type_data);
++void ppe_flowtable_debugfs_init(struct ppe_device *ppe_dev);
++void ppe_flowtable_port_carrier(struct ppe_device *ppe_dev, int port, bool up);
++#endif

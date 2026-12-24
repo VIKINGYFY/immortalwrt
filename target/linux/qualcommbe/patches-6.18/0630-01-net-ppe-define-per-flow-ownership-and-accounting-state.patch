@@ -1,0 +1,808 @@
+From: Akshay Kakatkar <me@kakatkarakshay.dev>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: define per-flow ownership and accounting state
+
+Track direction identity, shared resources and packet accounting
+independently of hardware slot reuse.
+
+Split from:
+  0530-net-ethernet-qualcomm-ppe-keep-dsa-tag-on-punted-frames.patch - [PATCH] net: ethernet: qualcomm: ppe: keep the DSA tag on punted frames
+  0612-net-ethernet-qualcomm-ppe-share-identical-next-hops.patch - [PATCH] net: ethernet: qualcomm: ppe: share identical next hops
+  0617-net-ethernet-qualcomm-ppe-report-ipv4-ipv6-flow-counts.patch - [PATCH] net: ethernet: qualcomm: ppe: report IPv4 and IPv6 flow counts
+  0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+  0633-net-ethernet-qualcomm-ppe-model-and-compose-service-and-customer-vlan-tags.patch - [PATCH] net: qualcomm: ppe: compose service and customer VLAN tags
+  0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch - [PATCH] net: ethernet: qualcomm: ppe: harden QCA4B lifecycle
+  0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+  0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+  0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - [PATCH] net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+  0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+  0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+  0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+  0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - [PATCH] net: ppe: offload cross-tree RTL837x bridge forwarding
+  0699-net-ppe-keep-rtl837x-conduit-vlan-parsing-active.patch - [PATCH] net: ppe: keep RTL837x conduit VLAN parsing active
+  0704-net-ppe-handle-routed-QCA4B-and-RTL837x-bridge-PVIDs.patch - [PATCH] net: ppe: handle routed QCA4B and RTL837x bridge PVIDs
+
+Merged from:
+  0530-net-ethernet-qualcomm-ppe-keep-dsa-tag-on-punted-frames.patch - [PATCH] net: ethernet: qualcomm: ppe: keep the DSA tag on punted frames
+  0612-net-ethernet-qualcomm-ppe-share-identical-next-hops.patch - [PATCH] net: ethernet: qualcomm: ppe: share identical next hops
+  0617-net-ethernet-qualcomm-ppe-report-ipv4-ipv6-flow-counts.patch - [PATCH] net: ethernet: qualcomm: ppe: report IPv4 and IPv6 flow counts
+  0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+  0633-net-ethernet-qualcomm-ppe-model-and-compose-service-and-customer-vlan-tags.patch - [PATCH] net: qualcomm: ppe: compose service and customer VLAN tags
+  0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch - [PATCH] net: ethernet: qualcomm: ppe: harden QCA4B lifecycle
+  0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+  0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+  0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - [PATCH] net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+  0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+  0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+  0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+  0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - [PATCH] net: ppe: offload cross-tree RTL837x bridge forwarding
+  0699-net-ppe-keep-rtl837x-conduit-vlan-parsing-active.patch - [PATCH] net: ppe: keep RTL837x conduit VLAN parsing active
+  0704-net-ppe-handle-routed-QCA4B-and-RTL837x-bridge-PVIDs.patch - [PATCH] net: ppe: handle routed QCA4B and RTL837x bridge PVIDs
+
+Previous sources (0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch):
+  Quarantine a QCA4B VP when ATH or hardware rollback cannot restore the
+  previous state. Invalidate flows referencing a QCA4B VP when its MAC, MTU,
+  or bridge topology changes so stale hardware rows cannot survive
+  reconfigure.
+
+Previous sources (0648-net-ppe-flow-ownership-readback.patch):
+  Previous merged from (0648-net-ppe-flow-ownership-readback.patch):
+    0648-net-ethernet-qualcomm-ppe-add-indexed-flow-readback.patch
+    0649-net-ethernet-qualcomm-ppe-enforce-flow-index-ownership.patch
+
+Previous sources (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+  Merged from:
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - net: ppe: own flow identity and retirement lifecycle
+    0682-net-ppe-read-flow-byte-counters-consistently.patch - net: ppe: read flow byte counters consistently
+  Previous split from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+  Previous merged from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    0683-net-ppe-drain-flow-blocks-outside-rcu-walks.patch - net: ppe: drain flow blocks outside RCU hash walks
+  Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+    0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+    0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+
+Previous sources (0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch):
+  Merged from:
+    0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+    0674-net-ppe-drop-quarantined-egress-reference.patch - net: ppe: release quarantined flow egress references
+
+Previous sources (0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch):
+  Link: https://github.com/everything411/qsdk/tree/21a8d13393aa8c7d2abf806e62a8dac2ba7af52f
+
+Previous sources (0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch):
+  Previous split from (0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Previous sources (0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch):
+  Merged from:
+    0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - net: ppe: offload cross-tree RTL837x bridge forwarding
+    0681-net-ppe-retire-bridge-flows-on-fdb-changes.patch - net: ppe: retire bridge flows after learned FDB changes
+  Previous split from (0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+  Previous split from (0681-net-ppe-retire-bridge-flows-on-fdb-changes.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Signed-off-by: Akshay Kakatkar <me@kakatkarakshay.dev>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow_account.h
+@@ -0,0 +1,104 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (c) 2026 ViKing */
++
++#ifndef _PPE_FLOW_ACCOUNT_H_
++#define _PPE_FLOW_ACCOUNT_H_
++
++#include <linux/if_vlan.h>
++#include <linux/netdevice.h>
++
++/* Only software uppers bypassed by this flow are held. Physical and DSA
++ * ports already have hardware MIBs; adding the same delta would double it.
++ */
++struct ppe_flow_account {
++	struct net_device *upper[3];
++	u8 count;
++};
++
++static void ppe_flow_account_bind(struct ppe_flow_account *account,
++				  struct net_device *dev, int svid, int cvid)
++{
++	struct net_device *master;
++	const __be16 proto[] = { htons(ETH_P_8021AD), htons(ETH_P_8021Q) };
++	const int vid[] = { svid, cvid };
++	int i;
++
++	rcu_read_lock();
++	master = netdev_master_upper_dev_get_rcu(dev);
++	if (master && netif_is_bridge_master(master)) {
++		dev = master;
++		dev_hold(dev);
++		account->upper[account->count++] = dev;
++	}
++	for (i = 0; i < ARRAY_SIZE(vid); i++) {
++		if (vid[i] < 0)
++			continue;
++		dev = __vlan_find_dev_deep_rcu(dev, proto[i], vid[i]);
++		if (!dev)
++			break;
++		dev_hold(dev);
++		account->upper[account->count++] = dev;
++	}
++	rcu_read_unlock();
++}
++
++static void ppe_flow_account_put(struct ppe_flow_account *account)
++{
++	while (account->count)
++		dev_put(account->upper[--account->count]);
++}
++
++/* With no explicit device, close the race between path lookup and the
++ * flow lock: an unregister notifier can run before the flow is published.
++ */
++static void ppe_flow_account_prune(struct ppe_flow_account *account,
++				   const struct net_device *dev)
++{
++	int i = 0;
++
++	while (i < account->count) {
++		struct net_device *upper = account->upper[i];
++
++		if (dev ? upper == dev :
++		    READ_ONCE(upper->reg_state) != NETREG_REGISTERED) {
++			dev_put(upper);
++			account->upper[i] = account->upper[--account->count];
++		} else {
++			i++;
++		}
++	}
++}
++
++static void ppe_flow_account_update(const struct ppe_flow_account *account,
++				    bool rx, u32 packets, u64 bytes)
++{
++	int i;
++
++	local_bh_disable();
++	for (i = 0; i < account->count; i++) {
++		struct net_device *dev = account->upper[i];
++
++		if (READ_ONCE(dev->reg_state) != NETREG_REGISTERED ||
++		    !netif_running(dev))
++			continue;
++		if (is_vlan_dev(dev)) {
++			struct vlan_pcpu_stats *s;
++
++			s = this_cpu_ptr(vlan_dev_priv(dev)->vlan_pcpu_stats);
++			u64_stats_update_begin(&s->syncp);
++			u64_stats_add(rx ? &s->rx_packets : &s->tx_packets, packets);
++			u64_stats_add(rx ? &s->rx_bytes : &s->tx_bytes, bytes);
++			u64_stats_update_end(&s->syncp);
++		} else if (netif_is_bridge_master(dev) && dev->tstats) {
++			struct pcpu_sw_netstats *s = this_cpu_ptr(dev->tstats);
++
++			u64_stats_update_begin(&s->syncp);
++			u64_stats_add(rx ? &s->rx_packets : &s->tx_packets, packets);
++			u64_stats_add(rx ? &s->rx_bytes : &s->tx_bytes, bytes);
++			u64_stats_update_end(&s->syncp);
++		}
++	}
++	local_bh_enable();
++}
++
++#endif /* _PPE_FLOW_ACCOUNT_H_ */
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -20,16 +20,19 @@
+ #include <linux/etherdevice.h>
+ #include <linux/hashtable.h>
+ #include <linux/if_arp.h>
++#include <linux/if_bridge.h>
+ #include <linux/if_vlan.h>
+ #include <linux/ip.h>
+ #include <linux/netdevice.h>
+ #include <linux/ppp_channel.h>
++#include <linux/ppp_defs.h>
+ #include <linux/rcupdate.h>
+ #include <linux/regmap.h>
+ #include <linux/rhashtable.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/seq_file.h>
+ #include <linux/tc_act/tc_csum.h>
++#include <linux/workqueue.h>
+ #include <net/flow_offload.h>
+ #include <net/ip6_tunnel.h>
+ #include <net/ip6_route.h>
+@@ -37,12 +40,14 @@
+ #include <net/ipv6.h>
+ #include <net/lwtunnel.h>
+ #include <net/neighbour.h>
++#include <net/switchdev.h>
+ #include <net/tcp.h>
+ 
+ #include "edma_port.h"
+ #include "ppe.h"
+ #include "ppe_config.h"
+ #include "ppe_flow.h"
++#include "ppe_flow_account.h"
+ #include "ppe_flowtable.h"
+ #include "ppe_vp.h"
+ #include "ppe_regs.h"
+@@ -91,22 +96,44 @@
+ static_assert(offsetof(struct ppe_ft_pub_ip, ref) == 0);
+ 
+ /**
++ * struct ppe_ft_nexthop - A shared hardware next-hop entry.
++ * @ref: Reference count of flows using the entry.
++ * @key: Complete configuration programmed into the hardware row.
++ */
++struct ppe_ft_nexthop {
++	struct ppe_ft_ref ref;
++	struct ppe_flow_nexthop key;
++};
++
++static_assert(offsetof(struct ppe_ft_nexthop, ref) == 0);
++
++/**
+  * struct ppe_ft_pppoe - A refcounted PPPoE session.
+  * @ref: Reference count of the session.
+  * @sid: PPPoE session ID.
+  * @peer: PPPoE peer/server MAC address.
+  * @local: Local/router MAC owned by the PPPoE L3 interface.
+  * @mtu: MTU/MRU owned by the PPPoE L3 interface.
++ * @vlan_mtu: MTU of the VLAN/DSA interface below the session.
+  * @port: Physical PPE port below the session.
+- * @vlan: VLAN topology slot below the session, negative for plain PPPoE.
++ * @vp: Retained QCA ingress VP, negative for a physical-port session.
++ * @vlan: Active VLAN topology slot, negative until hardware activation.
++ * @l3_if: Independently allocated terminating PPPoE L3 interface.
++ * @my_mac: Router MAC reference retained by the active session.
++ * @vsi_bound: The VLAN VSI and XLT select this session's terminating L3.
++ * @svid: Service VLAN below the session, negative when absent.
++ * @cvid: Customer VLAN below the session, negative when absent.
++ * @keep_svid: Preserve the service tag on packets punted to the CPU.
++ * @keep_cvid: Preserve the customer tag on packets punted to the CPU.
+  * @ppp_dev: Connected PPP netdevice, NULL after disconnect.
+- * @connected: The PPP lifecycle reference and hardware row are active.
++ * @connected: The PPP lifecycle reference is active.
++ * @hw_active: The VLAN, L3 and PPPoE hardware rows are active.
+  * @poisoned: Hardware cleanup failed and the slot must not be reused.
+  *
+- * A session owns the PPPoE session table entry and the L3 interface
+- * of its slot index (past the per-port L3 interfaces). Its lifecycle
+- * reference also retains its VLAN base, forming the vendor's persistent
+- * PPPoE -> VLAN -> physical hierarchy independently of flow lifetime.
++ * The notifier records the connected topology without touching hardware,
++ * because PPP_CHANNEL_CONNECT precedes LCP/IPCP. The first eligible IP flow
++ * activates the PPPoE row, L3 interface and VLAN base. The lifecycle
++ * reference then retains that hierarchy independently of flow lifetime.
+  */
+ struct ppe_ft_pppoe {
+ 	struct ppe_ft_ref ref;
+@@ -114,10 +141,20 @@
+ 	u8 peer[ETH_ALEN];
+ 	u8 local[ETH_ALEN];
+ 	u16 mtu;
++	u16 vlan_mtu;
+ 	u8 port;
++	int vp;
+ 	int vlan;
++	int l3_if;
++	int my_mac;
++	bool vsi_bound;
++	s16 svid;
++	s16 cvid;
++	bool keep_svid;
++	bool keep_cvid;
+ 	struct net_device *ppp_dev;
+ 	bool connected;
++	bool hw_active;
+ 	bool poisoned;
+ };
+ 
+@@ -128,9 +165,13 @@
+ /**
+  * struct ppe_ft_vlan - A refcounted VLAN uplink of an ingress port.
+  * @ref: Reference count of the uplink.
+- * @vid: VLAN ID of the uplink.
++ * @svid: Service VLAN ID of the uplink, negative when absent.
++ * @cvid: Customer VLAN ID of the uplink, negative when absent.
+  * @port: PPE port the tagged packets ingress on.
++ * @keep_svid: Preserve the S-tag on packets punted to the CPU.
++ * @keep_cvid: Preserve the C-tag on packets punted to the CPU.
+  * @poisoned: Cleanup failed and the slot must not be reused.
++ * @pppoe: Exclusive terminating session, negative for ordinary VLAN routing.
+  *
+  * A VLAN uplink owns one of the reserved top ingress translation
+  * rules, VSIs and an L3 interface, all of its slot index: the rule
+@@ -141,13 +182,60 @@
+  */
+ struct ppe_ft_vlan {
+ 	struct ppe_ft_ref ref;
+-	u16 vid;
++	unsigned int bridge_refs[8];
++	int pppoe;
++	int source_vp;
++	s16 svid;
++	s16 cvid;
+ 	u8 port;
++	bool keep_svid;
++	bool keep_cvid;
+ 	bool poisoned;
+ };
+ 
+ static_assert(offsetof(struct ppe_ft_vlan, ref) == 0);
+ 
++/* A physical port's L3 binding overrides the L3 interface of a VLAN VSI.
++ * Retain its untagged path while tagged uplinks select L3 through their VSI.
++ * References count VLAN slots, not individual flows.
++ */
++struct ppe_ft_vlan_port {
++	unsigned int refs;
++	int saved_l3;
++	bool poisoned;
++};
++
++struct ppe_ft_data {
++	struct {
++		u8 dst[ETH_ALEN];
++		u8 src[ETH_ALEN];
++		u8 ingress[ETH_ALEN];
++	} eth;
++	__be32 sip;
++	__be32 dip;
++	__be16 sport;
++	__be16 dport;
++	int pppoe_sid;
++	int ingress_pppoe_sid;
++	int ingress_svid;
++	int ingress_cvid;
++	unsigned int ingress_tags;
++	bool ingress_dsa;
++	bool bridge;
++	int ingress_ifindex;
++};
++
++/* Normalized request before hardware indices and references are assigned.
++ * A cookie alone is not proof that a REPLACE still describes the old rule.
++ */
++struct ppe_ft_rule_state {
++	struct ppe_flow_entry entry;
++	struct ppe_flow_nexthop nh;
++	struct ppe_ft_data data;
++	int output_ifindex;
++	int priority;
++};
++
+ /**
+  * struct ppe_ft_flow - An offloaded flow.
+  * @node: Hash table node, keyed by the flow cookie.
+@@ -159,36 +247,49 @@
+  * @my_mac: Router MAC slot held by the flow, negative when none.
+  * @pub_ip: Public IP slot held by the flow, negative when none.
+  * @pppoe: PPPoE session slot held by the flow, negative when none.
++ * @ingress_pppoe: Independently held PPPoE ingress session.
+  * @vlan: VLAN uplink slot held by the flow, negative when none.
++ * @core_egress_port: Core-role egress port held by an RTL DSA flow.
+  * @eport: Egress PPE port of the flow.
+  * @egress_dev: DSA user netdev held for carrier and topology checks.
+  * @egress_vid: tag_8021q VID programmed for DSA egress.
+  * @packets: Hit packet count at the last stats read.
+  * @bytes: Hit byte count at the last stats read.
++ * @rx_account: Software uppers bypassed on ingress.
++ * @tx_account: Software uppers bypassed on egress.
+  */
+ struct ppe_ft_flow {
+ 	struct rhash_head node;
++	struct list_head active_node;
+ 	struct list_head zombie_node;
+ 	struct rcu_head rcu;
+ 	unsigned long cookie;
+ 	struct flow_block *block;
++	struct ppe_ft_rule_state rule;
+ 	int index;
+ 	struct ppe_flow_entry entry;
+-	u16 nexthop;
++	int nexthop;
+ 	int ingress_my_mac;
+ 	int my_mac;
+ 	int pub_ip;
+ 	int pppoe;
++	int ingress_pppoe;
+ 	int vlan;
++	int core_egress_port;
++	int bridge_peer;
+ 	int tunnel;
+ 	int vp;
+ 	int ivp;
+ 	struct ppe_vp_flow vp_flow;
++	u8 iport;
+ 	u8 eport;
+ 	struct net_device *egress_dev;
+-	u16 egress_vid;
++	struct net_device *path_dev[2];
++	s16 egress_vid;
+ 	u32 packets;
+ 	u64 bytes;
++	struct ppe_flow_account rx_account;
++	struct ppe_flow_account tx_account;
+ };
+ 
+ #define PPE_FT_TUNNELS	PPE_TUNNEL_ENTRIES
+@@ -241,6 +342,7 @@
+ 	PPE_FT_REJECT_EGRESS_VP,
+ 	PPE_FT_REJECT_NAT,
+ 	PPE_FT_REJECT_PPPOE,
++	PPE_FT_REJECT_INGRESS_L3,
+ 	PPE_FT_REJECT_RESOURCE,
+ 	PPE_FT_REJECT_MAX,
+ };
+@@ -255,9 +357,37 @@
+ 	[PPE_FT_REJECT_EGRESS_VP] = "output_vp",
+ 	[PPE_FT_REJECT_NAT] = "nat",
+ 	[PPE_FT_REJECT_PPPOE] = "pppoe",
++	[PPE_FT_REJECT_INGRESS_L3] = "input_l3",
+ 	[PPE_FT_REJECT_RESOURCE] = "resource",
+ };
+ 
++enum ppe_ft_resource_stage {
++	PPE_FT_RES_CORE,
++	PPE_FT_RES_L3_SETUP,
++	PPE_FT_RES_MY_MAC,
++	PPE_FT_RES_NEXTHOP,
++	PPE_FT_RES_HOST,
++	PPE_FT_RES_FLOW_ADD,
++	PPE_FT_RES_FLOW_ENABLE,
++	PPE_FT_RES_FLOW_READBACK,
++	PPE_FT_RES_FLOW_PUBLISH,
++	PPE_FT_RES_VP_PUBLISH,
++	PPE_FT_RES_MAX,
++};
++
++static const char * const ppe_ft_resource_names[PPE_FT_RES_MAX] = {
++	[PPE_FT_RES_CORE] = "core_role",
++	[PPE_FT_RES_L3_SETUP] = "l3_setup",
++	[PPE_FT_RES_MY_MAC] = "my_mac",
++	[PPE_FT_RES_NEXTHOP] = "nexthop",
++	[PPE_FT_RES_HOST] = "host",
++	[PPE_FT_RES_FLOW_ADD] = "flow_add",
++	[PPE_FT_RES_FLOW_ENABLE] = "flow_enable",
++	[PPE_FT_RES_FLOW_READBACK] = "flow_readback",
++	[PPE_FT_RES_FLOW_PUBLISH] = "flow_publish",
++	[PPE_FT_RES_VP_PUBLISH] = "vp_publish",
++};
++
+ /* Refcounted hardware host entry. Its hardware-selected index is
+  * carried explicitly by every flow which references it.
+  */
+@@ -277,12 +407,18 @@
+  * @ppe_dev: Back pointer to the PPE device.
+  * @lock: Serializes rule installation, removal and the allocators.
+  * @flows: Offloaded flows, keyed by flow cookie.
+- * @nexthop_used: Allocation bitmap of the next hop entries.
++ * @flow_owners: Software owner of each hardware-selected flow index.
++ * @nexthops: Refcounted next-hop entries shared by identical flows.
+  * @my_macs: Refcounted router MAC slots.
+  * @pub_ips: Refcounted public IP slots.
+  * @pppoe: Refcounted PPPoE session slots.
+  * @vlans: Refcounted VLAN uplink slots.
++ * @vlan_ports: Shared port-L3 selection and untagged fallback ownership.
++ * @core_ingress_refs: Users requiring core-role ingress parsing per port.
++ * @core_egress_refs: Users requiring core-role egress formatting per port.
++ * @rtl837x_conduits: PPE ports holding QinQ roles for RTL837x host traffic.
+  * @ppp_nb: PPP channel lifecycle notifier.
++ * @account_nb: Release statistics references when uppers unregister.
+  * @block_cb_list: Flow block callbacks bound to the PPE ports.
+  * @hosts: Refcount of the flows sharing a source host entry.
+  */
+@@ -291,25 +427,53 @@
+ 	/* Serialize rule and resource state. */
+ 	struct mutex lock;
+ 	struct rhashtable flows;
++	struct list_head active_flows;
+ 	struct list_head zombies;
++	struct ppe_ft_flow **flow_owners;
++	u64 topology_seq;
++	u64 topology_invalidated;
+ 	struct dentry *debugfs;
+ 	struct dentry *debugfs_active;
+ 	struct dentry *debugfs_reasons;
++	struct dentry *debugfs_resources;
++	atomic_t ipv4_flows;
++	atomic_t ipv6_flows;
+ 	atomic_long_t replace_calls;
+ 	atomic_long_t replace_unsupported;
+ 	atomic_long_t replace_failed;
+ 	atomic_long_t destroy_calls;
++	atomic_long_t flow_index_conflicts;
++	atomic_long_t flow_readback_failures;
++	atomic_long_t flow_stale_replaces;
++	atomic_long_t flow_rule_refreshes;
++	atomic_long_t flow_rule_replaces;
++	atomic_long_t flow_stale_stats;
++	atomic_long_t flow_stale_destroys;
+ 	atomic_long_t rejects[PPE_FT_REJECT_MAX];
++	unsigned long resource_failures[PPE_FT_RES_MAX][6];
++	int resource_last_errno[PPE_FT_RES_MAX];
+ 	DECLARE_HASHTABLE(hosts, PPE_FT_HOST_HASH_BITS);
+-	DECLARE_BITMAP(nexthop_used, PPE_NEXTHOP_TBL_ENTRIES);
++	struct ppe_ft_nexthop *nexthops;
++	unsigned int nexthop_active;
++	unsigned long nexthop_allocs;
++	unsigned long nexthop_reuses;
++	unsigned long nexthop_frees;
+ 	struct ppe_ft_my_mac my_macs[PPE_MY_MAC_TBL_ENTRIES];
+ 	struct ppe_ft_pub_ip pub_ips[PPE_PUB_IP_TBL_ENTRIES];
+ 	struct ppe_ft_pppoe pppoe[PPE_FT_PPPOE_SESSIONS];
+ 	struct ppe_ft_vlan vlans[PPE_L3_VLAN_UPLINKS];
++	struct ppe_ft_vlan_port vlan_ports[PPE_L3_PORT_FALLBACKS];
++	unsigned int core_ingress_refs[PPE_PORT_PARSING_REG_ENTRIES];
++	unsigned int core_egress_refs[PPE_PORT_EG_VLAN_TBL_ENTRIES];
++	unsigned long rtl837x_conduits;
+ 	struct ppe_ft_tunnel tunnels[PPE_FT_TUNNELS];
+ 	struct ppe_ft_tunnel_underlay tunnel_underlays[PPE_FT_TUNNEL_UNDERLAYS];
+ 	struct ppe_ft_tunnel_pppoe_port tunnel_pppoe_ports[PPE_PORT_ID_COUNT];
+ 	struct notifier_block ppp_nb;
++	struct notifier_block account_nb;
++	struct notifier_block bridge_nb;
++	struct notifier_block fdb_nb;
++	struct work_struct fdb_work;
+ 	struct list_head block_cb_list;
+ };
+ 
+@@ -326,25 +490,68 @@
+ 	.automatic_shrinking = true,
+ };
+ 
++/* Keep allocation, table-command and publication failures distinguishable.
++ * These are control-plane operations under the resource lock, not packets.
++ * No printk: the bounded histogram is available on demand in debugfs.
++ */
++static int ppe_ft_resource_result(struct ppe_flowtable *ft,
++				  enum ppe_ft_resource_stage stage, int ret)
++{
++	int bucket;
++
++	lockdep_assert_held(&ft->lock);
++	if (ret >= 0)
++		return ret;
++	switch (ret) {
++	case -ENOENT:
++		bucket = 0;
++		break;
++	case -ENOSPC:
++		bucket = 1;
++		break;
++	case -ENOMEM:
++		bucket = 2;
++		break;
++	case -EIO:
++		bucket = 3;
++		break;
++	case -ETIMEDOUT:
++		bucket = 4;
++		break;
++	default:
++		bucket = 5;
++	}
++	ft->resource_failures[stage][bucket]++;
++	ft->resource_last_errno[stage] = ret;
++	return ret;
++}
++
++static void ppe_ft_flow_count_inc(struct ppe_flowtable *ft,
++				  struct ppe_ft_flow *flow)
++{
++	lockdep_assert_held(&ft->lock);
++	list_add_tail(&flow->active_node, &ft->active_flows);
++	if (flow->entry.is_ipv6)
++		atomic_inc(&ft->ipv6_flows);
++	else
++		atomic_inc(&ft->ipv4_flows);
++}
++
++static void ppe_ft_flow_count_dec(struct ppe_flowtable *ft,
++				  struct ppe_ft_flow *flow)
++{
++	lockdep_assert_held(&ft->lock);
++	list_del_init(&flow->active_node);
++	if (flow->entry.is_ipv6)
++		atomic_dec(&ft->ipv6_flows);
++	else
++		atomic_dec(&ft->ipv4_flows);
++}
++
+ /* The mangle words of an offloaded rule, collected before translation.
+  * The Ethernet buffer overlays the destination and source addresses as
+  * they appear in the header.
+  */
+-struct ppe_ft_data {
+-	struct {
+-		u8 dst[ETH_ALEN];
+-		u8 src[ETH_ALEN];
+-		u8 ingress[ETH_ALEN];
+-	} eth;
+-	__be32 sip;
+-	__be32 dip;
+-	__be16 sport;
+-	__be16 dport;
+-	int pppoe_sid;
+-	int ingress_vid;
+-	int ingress_ifindex;
+-};
+-
+ static int ppe_ft_mangle_eth(const struct flow_action_entry *act, void *eth)
+ {
+ 	const void *src = &act->mangle.val;
+@@ -500,11 +707,11 @@
+ 			   PPE_MY_MAC_TBL_ENTRIES, ppe_ft_my_mac_match,
+ 			   addr, &is_new);
+ 	if (i < 0 || !is_new)
+-		return i;
++		return ppe_ft_resource_result(ft, PPE_FT_RES_MY_MAC, i);
+ 
+ 	ret = ppe_my_mac_set(ft->ppe_dev, i, addr, true);
+ 	if (ret)
+-		return ret;
++		return ppe_ft_resource_result(ft, PPE_FT_RES_MY_MAC, ret);
+ 
+ 	ether_addr_copy(ft->my_macs[i].addr, addr);
+ 	ft->my_macs[i].ref.refcnt = 1;
+@@ -541,6 +748,68 @@
+ 	return slot->ip == *(const __be32 *)key;
+ }
+ 
++static bool ppe_ft_nexthop_match(const void *entry, const void *key)
++{
++	const struct ppe_ft_nexthop *slot = entry;
++	const struct ppe_flow_nexthop *nh = key;
++
++	return slot->key.vlan_only == nh->vlan_only &&
++	       slot->key.port == nh->port && slot->key.l3_if == nh->l3_if &&
++	       ether_addr_equal(slot->key.mac, nh->mac) &&
++	       slot->key.svid == nh->svid && slot->key.cvid == nh->cvid &&
++	       slot->key.pub_ip_index == nh->pub_ip_index &&
++	       slot->key.dnat_ip == nh->dnat_ip;
++}
++
++/* Get a shared next-hop slot, programming the complete row on first use.
++ * Must be called with the flowtable lock held.
++ */
++static int ppe_ft_nexthop_get(struct ppe_flowtable *ft,
++			      const struct ppe_flow_nexthop *nh)
++{
++	struct ppe_ft_nexthop *slot;
++	bool is_new;
++	int i, ret;
++
++	i = ppe_ft_ref_get(ft->nexthops, sizeof(*ft->nexthops),
++			   ft->ppe_dev->variant->num_nexthop_entries,
++			   ppe_ft_nexthop_match, nh, &is_new);
++	if (i < 0)
++		return i;
++	if (!is_new) {
++		ft->nexthop_reuses++;
++		return i;
++	}
++
++	ret = ppe_nexthop_set(ft->ppe_dev, i, nh);
++	if (ret)
++		return ret;
++
++	slot = &ft->nexthops[i];
++	slot->key = *nh;
++	slot->ref.refcnt = 1;
++	ft->nexthop_active++;
++	ft->nexthop_allocs++;
++
++	return i;
++}
++
++/* Release a shared next-hop slot after its last hardware flow is gone. The
++ * table has no VALID bit; a later first user overwrites all four words.
++ */
++static void ppe_ft_nexthop_put(struct ppe_flowtable *ft, int index)
++{
++	struct ppe_ft_nexthop *slot;
++
++	if (!ppe_ft_ref_put(ft->nexthops, sizeof(*ft->nexthops), index))
++		return;
++
++	slot = &ft->nexthops[index];
++	memset(slot, 0, sizeof(*slot));
++	ft->nexthop_active--;
++	ft->nexthop_frees++;
++}
++
+ /* Get a refcounted public IP slot for the address, programming the
+  * hardware entry on first use. Must be called with the flowtable lock
+  * held.
+@@ -584,6 +853,14 @@
+ 	return ft->ppe_dev->num_ports + index;
+ }
+ 
++static int ppe_ft_pppoe_hw_l3_if(struct ppe_flowtable *ft, int index)
++{
++	struct ppe_ft_pppoe *session = &ft->pppoe[index];
++
++	return session->l3_if >= 0 ? session->l3_if :
++	       ppe_ft_pppoe_l3_if(ft, index);
++}
++
+ /* PPP lifecycle topology recovered through the generic forward path. */
+ struct ppe_ft_pppoe_topo {
+ 	u16 sid;
+@@ -592,13 +869,58 @@
+ 	int mtu;
+ 	int vlan_mtu;
+ 	int port;
+-	int vid;
++	int svid;
++	int cvid;
++	bool keep_svid;
++	bool keep_cvid;
+ };
+ 
+-static int ppe_ft_vlan_get(struct ppe_flowtable *ft, int port, u16 vid,
+-			   int mtu);
++static int ppe_ft_vlan_get(struct ppe_flowtable *ft, int port, int svid,
++			   int cvid, int mtu, bool keep_svid,
++			   bool keep_cvid);
+ static void ppe_ft_vlan_put(struct ppe_flowtable *ft, int index);
+-static int ppe_ft_dsa_port(struct net_device *dev, struct dsa_port **dpp);
++static int ppe_ft_vlan_l3_if(struct ppe_flowtable *ft, int index);
++static int ppe_ft_vlan_xlt(int index);
++static int ppe_ft_vlan_vsi(int index);
++
++enum ppe_ft_dsa_mode {
++	PPE_FT_DSA_VLAN,
++	PPE_FT_DSA_QCA4B,
++};
++
++/* Normalize transport identity once. QCA 802.1Q receives a C-tag and emits
++ * an S-tag; RTL uses S-tags in both directions; QCA4B uses a VP instead.
++ */
++struct ppe_ft_dsa_path {
++	struct dsa_port *dp;
++	bool qca4b_pvid;
++	int vid;
++	__be16 rx_proto;
++	__be16 tx_proto;
++};
++
++static int ppe_ft_dsa_resolve(struct net_device *dev,
++			      struct ppe_ft_dsa_path *path);
++
++/* The parser has one slot for each TPID, not two interchangeable tags. */
++static int ppe_ft_vlan_add(__be16 proto, u16 vid, int *svid, int *cvid)
++{
++	int *slot;
++
++	if (vid >= VLAN_VID_MASK)
++		return -EOPNOTSUPP;
++	if (proto == htons(ETH_P_8021AD))
++		slot = svid;
++	else if (proto == htons(ETH_P_8021Q))
++		slot = cvid;
++	else
++		return -EOPNOTSUPP;
++	if (*slot >= 0)
++		return -EOPNOTSUPP;
++	*slot = vid;
++
++	return 0;
++}
+ 
+ static int ppe_ft_pppoe_path(struct net_device *ppp_dev,
+ 			     struct ppe_ft_pppoe_topo *topo)
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.h
+@@ -14,4 +14,5 @@
+ int ppe_flowtable_setup_tc(struct net_device *dev, void *type_data);
+ void ppe_flowtable_debugfs_init(struct ppe_device *ppe_dev);
+ void ppe_flowtable_port_carrier(struct ppe_device *ppe_dev, int port, bool up);
++void ppe_flowtable_vp_invalidate(struct ppe_device *ppe_dev, int vp);
+ #endif

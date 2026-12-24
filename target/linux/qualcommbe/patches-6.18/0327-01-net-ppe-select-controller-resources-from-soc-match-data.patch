@@ -1,0 +1,562 @@
+From: Lei Wei <quic_leiwei@quicinc.com>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: select controller resources from SoC match data
+
+Describe per-variant capacities, platform resources and the order in
+which the PPE subsystems are brought up and released.
+
+Split from:
+  0327-net-ppe-mac-port-operations.patch - [PATCH] net: ppe: provide MAC port operations and controller contracts
+  0366-net-ethernet-qualcomm-ppe-Add-initial-IPQ5332-supp.patch - [PATCH] net: ethernet: qualcomm: ppe: add initial IPQ5332 support
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0506-net-ppe-l3-hardware-engine.patch - [PATCH] net: ethernet: qualcomm: implement L3 hardware flow tables
+  0507-net-ppe-flowtable-lifecycle.patch - [PATCH] net: ethernet: qualcomm: bind diagnose and expire netfilter flowtables
+  0514-01-net-ppe-tunnel-transactions.patch - [PATCH] net: ethernet: qualcomm: implement tunnel encap and decap transactions
+  0517-net-ppe-virtual-port-lifecycle.patch - [PATCH] net: ethernet: qualcomm: manage virtual port and netdevice lifetime
+  0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+  0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+  0526-01-net-ethernet-qualcomm-ppe-defer-for-nvmem-mac.patch - [PATCH] net: ethernet: qualcomm: ppe: defer for NVMEM MAC
+  0651-01-net-ppe-l3-indexed-transactions.patch - [PATCH] net: ppe: serialize indexed L3 hardware transactions
+  0663-net-ppe-direct-switch-transport.patch - [PATCH] net: ethernet: qualcomm: implement Direct Switch ring transport
+  0673-net-ppe-ds-producer-lifecycle.patch - [PATCH] net: ethernet: qualcomm: quiesce and resume Direct Switch producers
+  0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
+  0681-net-ppe-coordinate-tbf-and-bm-pause-policy.patch - [PATCH] net: ppe: coordinate TBF with negotiated BM pause policy
+  0684-net-ppe-retain-unknown-mutation-ownership.patch - [PATCH] net: ppe: retain ownership after ambiguous table mutations
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+  0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+
+Merged from:
+  0327-net-ppe-mac-port-operations.patch - [PATCH] net: ppe: provide MAC port operations and controller contracts
+  0366-net-ethernet-qualcomm-ppe-Add-initial-IPQ5332-supp.patch - [PATCH] net: ethernet: qualcomm: ppe: add initial IPQ5332 support
+  0500-01-net-ethernet-qualcomm-ppe-add-per-soc-variant-framework.patch - [PATCH] net: ethernet: qualcomm: ppe: add a per-SoC variant framework
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0506-net-ppe-l3-hardware-engine.patch - [PATCH] net: ethernet: qualcomm: implement L3 hardware flow tables
+  0507-net-ppe-flowtable-lifecycle.patch - [PATCH] net: ethernet: qualcomm: bind diagnose and expire netfilter flowtables
+  0514-01-net-ppe-tunnel-transactions.patch - [PATCH] net: ethernet: qualcomm: implement tunnel encap and decap transactions
+  0517-net-ppe-virtual-port-lifecycle.patch - [PATCH] net: ethernet: qualcomm: manage virtual port and netdevice lifetime
+  0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+  0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+  0526-01-net-ethernet-qualcomm-ppe-defer-for-nvmem-mac.patch - [PATCH] net: ethernet: qualcomm: ppe: defer for NVMEM MAC
+  0651-01-net-ppe-l3-indexed-transactions.patch - [PATCH] net: ppe: serialize indexed L3 hardware transactions
+  0663-net-ppe-direct-switch-transport.patch - [PATCH] net: ethernet: qualcomm: implement Direct Switch ring transport
+  0673-net-ppe-ds-producer-lifecycle.patch - [PATCH] net: ethernet: qualcomm: quiesce and resume Direct Switch producers
+  0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
+  0681-net-ppe-coordinate-tbf-and-bm-pause-policy.patch - [PATCH] net: ppe: coordinate TBF with negotiated BM pause policy
+  0684-net-ppe-retain-unknown-mutation-ownership.patch - [PATCH] net: ppe: retain ownership after ambiguous table mutations
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+  0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+
+Previous sources (0327-net-ppe-mac-port-operations.patch):
+  Split from:
+    0327-net-ppe-mac-port-operations.patch - net: ethernet: qualcomm: provide PPE phylink and MAC port operations
+    0331-net-ethernet-qualcomm-Add-EDMA-support-for-QCOM-IPQ9.patch - net: ethernet: qualcomm: Add EDMA support for QCOM IPQ9574  chipset.
+    0332-net-ethernet-qualcomm-Add-netdevice-support-for-QCOM.patch - net: ethernet: qualcomm: Add netdevice support for QCOM  IPQ9574 chipset.
+    0342-net-qualcomm-Update-IPQ9574-PPE-driver.patch - net: qualcomm: Update IPQ9574 PPE driver
+  Merged from:
+    0327-net-ppe-mac-port-operations.patch - net: ethernet: qualcomm: provide PPE phylink and MAC port operations
+    0331-net-ethernet-qualcomm-Add-EDMA-support-for-QCOM-IPQ9.patch - net: ethernet: qualcomm: Add EDMA support for QCOM IPQ9574  chipset.
+    0332-net-ethernet-qualcomm-Add-netdevice-support-for-QCOM.patch - net: ethernet: qualcomm: Add netdevice support for QCOM  IPQ9574 chipset.
+    0342-net-qualcomm-Update-IPQ9574-PPE-driver.patch - net: qualcomm: Update IPQ9574 PPE driver
+    0371-net-ethernet-qualcomm-ppe-force-XGMAC-TX-queue-0-store-and-forward.patch - net: ethernet: qualcomm: ppe: force XGMAC TX queue 0 store-and-forward
+  Previous merged from (0327-net-ppe-mac-port-operations.patch):
+    0327-net-ethernet-qualcomm-Add-phylink-support-for-PPE-MA.patch
+    0328-net-ethernet-qualcomm-Add-PPE-port-MAC-MIB-statistic.patch
+    0329-net-ethernet-qualcomm-Add-PPE-port-MAC-address-and-E.patch
+    0330-net-ethernet-qualcomm-Add-API-to-configure-PPE-port-.patch
+  Original-commit: 54bae579f3e6bea90322412a473e00d6815567de
+  Original-commit: 9ecd759aafd85b92ac2865748ea62af8211bce74
+  Original-commit: 15e70eb335652f61fdf1b645736f7782b88368c0
+  Original-commit: e2f7ca2d156a194b20af7532c494360013c1603e
+
+Previous sources (0366-net-ethernet-qualcomm-ppe-Add-initial-IPQ5332-supp.patch):
+  Original-author: Til Kaiser <mail@tk154.de>
+
+Previous sources (0500-01-net-ethernet-qualcomm-ppe-add-per-soc-variant-framework.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0500-02-net-ppe-bridge-membership.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+  Previous merged from (0500-02-net-ppe-bridge-membership.patch):
+    0500-02-net-ethernet-qualcomm-ppe-add-l2-bridge-config-helpers.patch
+    0500-03-net-ethernet-qualcomm-ppe-prepare-edma-for-bridge-offload.patch
+    0500-04-net-ethernet-qualcomm-ppe-add-switchdev-bridge-offload.patch
+
+Previous sources (0506-net-ppe-l3-hardware-engine.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+  Previous merged from (0506-net-ppe-l3-hardware-engine.patch):
+    0506-net-ppe-l3-hardware-engine.patch - net: ethernet: qualcomm: implement L3 hardware flow tables
+    0523-net-ethernet-qualcomm-ppe-use-source-IP-flow-keys.patch - net: ethernet: qualcomm: ppe: use source IP flow keys
+    0506-01-net-ethernet-qualcomm-ppe-add-l3-flow-engine-registers.patch
+    0506-02-net-ethernet-qualcomm-ppe-add-l3-flow-engine.patch
+
+Previous sources (0507-net-ppe-flowtable-lifecycle.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+  Previous merged from (0507-net-ppe-flowtable-lifecycle.patch):
+    0507-01-net-ethernet-qualcomm-ppe-offload-netfilter-flowtables.patch
+    0507-02-net-ethernet-qualcomm-ppe-expose-flowtable-diagnostics.patch
+    0507-03-net-ethernet-qualcomm-ppe-bind-netfilter-flowtables.patch
+    0507-04-net-ethernet-qualcomm-ppe-expire-flows-of-link-down-ports.patch
+
+Previous sources (0514-01-net-ppe-tunnel-transactions.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+  Merged from:
+    0514-01-net-ethernet-qualcomm-ppe-recognize-tunnel-flow-rules.patch
+    0514-02-net-ethernet-qualcomm-ppe-add-tunnel-decap-transactions.patch
+    0514-03-net-ethernet-qualcomm-ppe-add-tunnel-encap-transactions.patch
+    0514-04-net-ethernet-qualcomm-ppe-add-dedicated-tunnel-ports.patch
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0517-net-ppe-virtual-port-lifecycle.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+  Merged from:
+    0517-01-net-ethernet-qualcomm-ppe-add-virtual-ports.patch
+    0517-02-net-ethernet-qualcomm-ppe-track-virtual-port-device-events.patch
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0520-net-ppe-virtual-port-redirect-ownership.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+  Previous merged from (0520-net-ppe-virtual-port-redirect-ownership.patch):
+    0520-01-net-ethernet-qualcomm-ppe-intercept-virtual-port-uplink.patch
+    0520-02-net-ethernet-qualcomm-ppe-harden-virtual-port-rx-and-teardown.patch
+
+Previous sources (0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch):
+  Original-author: JiaY-shi <shi05275@163.com>
+  Merged from:
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0590-net-ethernet-qualcomm-ppe-use-ipq5332-mppe-config.patch - net: ethernet: qualcomm: ppe: use IPQ5332 MPPE config
+
+Previous sources (0526-01-net-ethernet-qualcomm-ppe-defer-for-nvmem-mac.patch):
+  Original-author: JiaY-shi <shi05275@163.com>
+
+Previous sources (0651-01-net-ppe-l3-indexed-transactions.patch):
+  Split from:
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+  Merged from:
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    0662-net-ethernet-qualcomm-ppe-serialize-L3-table-rows.patch - net: ethernet: qualcomm: ppe: serialize complete L3 rows
+  Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+    0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+    0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+
+Previous sources (0663-net-ppe-direct-switch-transport.patch):
+  Original-author: JiaY-shi <shi05275@163.com>
+  Merged from:
+    0663-net-ethernet-qualcomm-ppe-add-direct-switch-ring-transport.patch
+    0664-net-ethernet-qualcomm-ppe-coalesce-DS-index-retries.patch
+    0665-net-ethernet-qualcomm-ppe-wake-stalled-DS-refill.patch
+    0666-net-ethernet-qualcomm-ppe-expose-DS-availability.patch
+  Based on work by:
+    JiaY-shi <shi05275@163.com>
+  Link: https://git.codelinaro.org/clo/qsdk/oss/lklm/nss-dp/-/tree/23928147cfb6f55638cc0a27f700831623ed679c
+  Link: https://git.codelinaro.org/clo/qsdk/oss/lklm/nss-ppe/-/tree/d53eff24bf257a8bb1b2f68beb3aa06332bfd567
+
+Previous sources (0673-net-ppe-ds-producer-lifecycle.patch):
+  Merged from:
+    0673-net-ppe-ds-producer-lifecycle.patch - net: ethernet: qualcomm: quiesce and resume Direct Switch producers
+    0676-net-ppe-support-three-ipq9574-ds-nodes.patch - net: ppe: provide three Direct Switch nodes on IPQ9574
+  Previous merged from (0673-net-ppe-ds-producer-lifecycle.patch):
+    0673-net-ethernet-qualcomm-ppe-detach-quarantined-DS-clients.patch
+    0674-net-ethernet-qualcomm-ppe-continue-bounded-DS-producers.patch
+
+Previous sources (0677-net-ppe-mppe-bridge-vlan-nexthop.patch):
+  Merged from:
+    0677-net-ppe-mppe-bridge-vlan-nexthop.patch - net: ppe: encode MPPE bridge VLAN next hops
+    0690-net-ppe-validate-active-bridge-vlan-mode.patch - net: ethernet: qualcomm: ppe: validate active bridge VLAN mode
+  Previous split from (0677-net-ppe-mppe-bridge-vlan-nexthop.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Previous sources (0691-net-ppe-verify-bridge-vsi-retirement.patch):
+  Merged from:
+    0691-net-ppe-verify-bridge-vsi-retirement.patch - net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+    0693-net-ppe-preserve-mac-tx-across-bridge-detach.patch - net: ethernet: qualcomm: ppe: preserve MAC TX on bridge detach
+
+Co-developed-by: Suruchi Agarwal <quic_suruchia@quicinc.com>
+Co-developed-by: Pavithra R <quic_pavir@quicinc.com>
+Signed-off-by: Lei Wei <quic_leiwei@quicinc.com>
+Signed-off-by: Alexandru Gagniuc <mr.nuke.me@gmail.com>
+Signed-off-by: Luo Jie <quic_luoj@quicinc.com>
+Signed-off-by: Pavithra R <quic_pavir@quicinc.com>
+Signed-off-by: Suruchi Agarwal <quic_suruchia@quicinc.com>
+Signed-off-by: Balsam CHIHI <balsam.chihi@moment.tech>
+Signed-off-by: Til Kaiser <mail@tk154.de>
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe.c
+@@ -10,21 +10,52 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/of_device.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
+ 
++#include "edma.h"
+ #include "ppe.h"
++#include "ppe_bridge.h"
+ #include "ppe_config.h"
+ #include "ppe_debugfs.h"
++#include "ppe_ds.h"
++#include "ppe_flow.h"
++#include "ppe_tunnel.h"
++#include "ppe_flowtable.h"
++#include "ppe_vp.h"
++#include "ppe_port.h"
+ 
+-#define PPE_PORT_MAX		8
+ #define PPE_CLK_RATE		353000000
+ 
+ /* ICC clocks for enabling PPE device. The avg_bw and peak_bw with value 0
+  * will be updated by the clock rate of PPE.
+  */
+-static const struct icc_bulk_data ppe_icc_data[] = {
++static const struct icc_bulk_data ipq5332_icc_data[] = {
++	{
++		.name = "ppe",
++		.avg_bw = 0,
++		.peak_bw = 0,
++	},
++	{
++		.name = "ppe_cfg",
++		.avg_bw = 0,
++		.peak_bw = 0,
++	},
++	{
++		.name = "qos_gen",
++		.avg_bw = 6000,
++		.peak_bw = 6000,
++	},
++	{
++		.name = "timeout_ref",
++		.avg_bw = 6000,
++		.peak_bw = 6000,
++	},
++};
++
++static const struct icc_bulk_data ipq9574_icc_data[] = {
+ 	{
+ 		.name = "ppe",
+ 		.avg_bw = 0,
+@@ -109,7 +140,7 @@
+ 	.fast_io = true,
+ };
+ 
+-static int ppe_clock_init_and_reset(struct ppe_device *ppe_dev)
++static int ppe_clock_init_and_reset(struct ppe_device *ppe_dev, const struct icc_bulk_data *ppe_icc_data)
+ {
+ 	unsigned long ppe_rate = ppe_dev->clk_rate;
+ 	struct device *dev = ppe_dev->dev;
+@@ -173,13 +204,18 @@
+ 
+ static int qcom_ppe_probe(struct platform_device *pdev)
+ {
++	const struct ppe_variant *variant;
+ 	struct device *dev = &pdev->dev;
++	int ret;
+ 	struct ppe_device *ppe_dev;
+ 	void __iomem *base;
+-	int ret, num_icc;
+ 
+-	num_icc = ARRAY_SIZE(ppe_icc_data);
+-	ppe_dev = devm_kzalloc(dev, struct_size(ppe_dev, icc_paths, num_icc),
++	variant = of_device_get_match_data(dev);
++	if (!variant)
++		return -ENODEV;
++
++	ppe_dev = devm_kzalloc(dev, struct_size(ppe_dev, icc_paths,
++					      variant->num_icc_paths),
+ 			       GFP_KERNEL);
+ 	if (!ppe_dev)
+ 		return -ENOMEM;
+@@ -193,11 +229,18 @@
+ 		return dev_err_probe(dev, PTR_ERR(ppe_dev->regmap),
+ 				     "PPE initialize regmap failed\n");
+ 	ppe_dev->dev = dev;
+-	ppe_dev->clk_rate = PPE_CLK_RATE;
+-	ppe_dev->num_ports = PPE_PORT_MAX;
+-	ppe_dev->num_icc_paths = num_icc;
++	ppe_dev->variant = variant;
++	ppe_dev->clk_rate = variant->ppe_clock_hz;
++	ppe_dev->num_ports = variant->num_ports;
++	ppe_dev->num_icc_paths = variant->num_icc_paths;
++	mutex_init(&ppe_dev->qos_lock);
+ 
+-	ret = ppe_clock_init_and_reset(ppe_dev);
++	ret = ppe_port_mac_prepare(ppe_dev);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "PPE port MAC addresses not ready\n");
++
++	ret = ppe_clock_init_and_reset(ppe_dev, variant->icc_data);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "PPE clock config failed\n");
+ 
+@@ -205,7 +248,55 @@
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "PPE HW config failed\n");
+ 
++	ret = ppe_flow_hw_init(ppe_dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "PPE flow engine init failed\n");
++	ret = ppe_tunnel_hw_init(ppe_dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "PPE tunnel engine init failed\n");
++
++	ret = edma_setup(ppe_dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "EDMA setup failed\n");
++
++	ret = ppe_port_mac_init(ppe_dev);
++	if (ret) {
++		edma_destroy(ppe_dev);
++		return dev_err_probe(dev, ret,
++				     "PPE Port MAC initialization failed\n");
++	}
++
++	ret = ppe_bridge_setup(ppe_dev);
++	if (ret) {
++		ppe_port_mac_deinit(ppe_dev);
++		edma_destroy(ppe_dev);
++		return dev_err_probe(dev, ret,
++				     "PPE bridge offload setup failed\n");
++	}
++
++	ret = ppe_flowtable_setup(ppe_dev);
++	if (ret) {
++		ppe_port_mac_deinit(ppe_dev);
++		ppe_bridge_destroy(ppe_dev);
++		edma_destroy(ppe_dev);
++		return dev_err_probe(dev, ret,
++				     "PPE flowtable offload setup failed\n");
++	}
++
++	ret = ppe_vp_setup(ppe_dev);
++	if (ret) {
++		ppe_port_mac_deinit(ppe_dev);
++		ppe_flowtable_destroy(ppe_dev);
++		ppe_bridge_destroy(ppe_dev);
++		edma_destroy(ppe_dev);
++		return dev_err_probe(dev, ret,
++				     "PPE virtual port setup failed\n");
++	}
++
+ 	ppe_debugfs_setup(ppe_dev);
++	ret = ppe_ds_setup(ppe_dev);
++	if (ret)
++		dev_warn(dev, "PPE Direct Switch unavailable: %d\n", ret);
+ 	platform_set_drvdata(pdev, ppe_dev);
+ 
+ 	return 0;
+@@ -216,11 +307,66 @@
+ 	struct ppe_device *ppe_dev;
+ 
+ 	ppe_dev = platform_get_drvdata(pdev);
++
++	ppe_ds_prepare_remove(ppe_dev);
++	/* Stop wireless injection before its borrowed carrier netdevs and TX
++	 * rings can be unregistered. Full VP teardown follows flow flushing.
++	 */
++	ppe_vp_inject_disable(ppe_dev);
++	ppe_port_mac_deinit(ppe_dev);
++
++	/* Netdevice teardown unbinds the flow blocks and quiesces their
++	 * callbacks. Explicitly drain surviving rules while their virtual
++	 * ports still exist.
++	 */
++	ppe_flowtable_destroy(ppe_dev);
++	ppe_vp_teardown(ppe_dev);
++	ppe_bridge_destroy(ppe_dev);
+ 	ppe_debugfs_teardown(ppe_dev);
++	ppe_ds_destroy(ppe_dev);
++	edma_destroy(ppe_dev);
+ }
+ 
++static const struct ppe_variant ppe_variant_ipq5332 = {
++	.name			= "IPQ5332",
++	.icc_data		= ipq5332_icc_data,
++	.edma			= &edma_ipq5332_hw_info,
++	.queue_profile		= &ppe_ipq5332_queue_profile,
++	.num_icc_paths		= ARRAY_SIZE(ipq5332_icc_data),
++	.num_ports		= 3,
++	.num_ds_nodes		= 2,
++	.ppe_clock_hz		= 200000000,
++	.num_pppoe_sessions	= 64,
++	.num_flow_entries	= 2048,
++	.num_host_entries	= 768,
++	.num_nexthop_entries	= 768,
++	.has_bridge_nexthop	= true,
++	.shaper_clock_khz	= 200000,
++	.has_tunnel_engine	= true,
++	.has_vports		= true,
++};
++
++static const struct ppe_variant ppe_variant_ipq9574 = {
++	.name			= "IPQ9574",
++	.icc_data		= ipq9574_icc_data,
++	.edma			= &edma_ipq9574_hw_info,
++	.queue_profile		= &ppe_ipq9574_queue_profile,
++	.num_icc_paths		= ARRAY_SIZE(ipq9574_icc_data),
++	.num_ports		= PPE_PORT_MAX,
++	.num_ds_nodes		= 3,
++	.ppe_clock_hz		= PPE_CLK_RATE,
++	.num_pppoe_sessions	= 64,
++	.num_flow_entries	= 4096,
++	.num_host_entries	= 6144,
++	.num_nexthop_entries	= 2560,
++	.shaper_clock_khz	= 353000,
++	.has_tunnel_engine	= true,
++	.has_vports		= true,
++};
++
+ static const struct of_device_id qcom_ppe_of_match[] = {
+-	{ .compatible = "qcom,ipq9574-ppe" },
++	{ .compatible = "qcom,ipq5332-ppe", .data = &ppe_variant_ipq5332 },
++	{ .compatible = "qcom,ipq9574-ppe", .data = &ppe_variant_ipq9574 },
+ 	{}
+ };
+ MODULE_DEVICE_TABLE(of, qcom_ppe_of_match);
+@@ -229,6 +375,8 @@
+ 	.driver = {
+ 		.name = "qcom_ppe",
+ 		.of_match_table = qcom_ppe_of_match,
++		/* Shared DMA consumers pin this supplier until both engines stop. */
++		.suppress_bind_attrs = true,
+ 	},
+ 	.probe	= qcom_ppe_probe,
+ 	.remove = qcom_ppe_remove,
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe.h
+@@ -6,13 +6,72 @@
+ #ifndef __PPE_H__
+ #define __PPE_H__
+ 
++#include <linux/bitmap.h>
+ #include <linux/compiler.h>
+ #include <linux/interconnect.h>
++#include <linux/mutex.h>
+ 
+ struct device;
+ struct regmap;
+ struct dentry;
+ 
++struct ppe_ports;
++struct ppe_bridge;
++struct ppe_flowtable;
++struct ppe_vp;
++struct edma_hw_info;
++struct ppe_queue_profile;
++
++/* Hardware port identifiers are eight bits wide; carrier state must
++ * survive from physical-port setup through later virtual-port use.
++ */
++#define PPE_PORT_ID_COUNT	256
++#define PPE_PORT_MAX		8
++#define PPE_TUNNEL_ID_COUNT	128
++#define PPE_TUNNEL_L3_IF_COUNT	128
++#define PPE_TUNNEL_VP_COUNT	184
++
++/* Per-SoC PPE parameters. The PPE register layout is shared between the
++ * variants, while resource depth, clocks and optional engines differ.
++ */
++struct ppe_variant {
++	const char *name;
++	unsigned long ppe_clock_hz;
++	const struct icc_bulk_data *icc_data;
++	struct edma_hw_info *edma;
++	const struct ppe_queue_profile *queue_profile;
++	unsigned int num_icc_paths;
++	unsigned int num_ports;
++	unsigned int num_ds_nodes;
++
++	/* PPPoE session table depth: 64 on APPE/MPPE, 16 on HPPE. The bank
++	 * base addresses live in the APPE/MPPE tunnel block; an HPPE port must
++	 * relocate them (see ppe_pppoe_session_set()).
++	 */
++	u16 num_pppoe_sessions;
++	u16 num_flow_entries;
++	u16 num_host_entries;
++	u16 num_nexthop_entries;
++
++	/* Port shaper token clock, in kHz (353000 on APPE, 200000 on MPPE,
++	 * 300000 on HPPE).
++	 */
++	u32 shaper_clock_khz;
++
++	/* On-die tunnel engine (VXLAN/GENEVE/MAP-T). APPE and MPPE; gates the
++	 * flowtable tunnel seam.
++	 */
++	bool has_tunnel_engine;
++
++	/* Virtual ports 64..255 for binding non-PPE netdevs such as wifi
++	 * VAPs. APPE and MPPE; consumed by the virtual-port offload work.
++	 */
++	bool has_vports;
++
++	/* MPPE can select VLAN-only next hops for transparent bridge flows. */
++	bool has_bridge_nexthop;
++};
++
+ /**
+  * struct ppe_device - PPE device private data.
+  * @dev: PPE device structure.
+@@ -20,6 +79,15 @@
+  * @clk_rate: PPE clock rate.
+  * @num_ports: Number of PPE ports.
+  * @debugfs_root: Debugfs root entry.
++ * @ports: PPE MAC ports.
++ * @bridge: PPE bridge offload private data.
++ * @flowtable: PPE flowtable offload private data.
++ * @carrier_ok: Bitmap of hardware port identifiers with link up.
++ * @fdb_lock: Lock to serialize the hardware FDB operation registers.
++ * @fdb_cmd_id: Rolling command ID of the last issued FDB operation.
++ * @flow_lock: Lock to serialize the L3 flow operation registers.
++ * @flow_cmd_id: Rolling command ID of the last issued flow operation.
++ * @tunnel_lock: Lock serializing tunnel operands, commands and tables.
+  * @num_icc_paths: Number of interconnect paths.
+  * @icc_paths: Interconnect path array.
+  *
+@@ -30,9 +98,39 @@
+ struct ppe_device {
+ 	struct device *dev;
+ 	struct regmap *regmap;
++	const struct ppe_variant *variant;
+ 	unsigned long clk_rate;
+ 	unsigned int num_ports;
+ 	struct dentry *debugfs_root;
++	struct ppe_ports *ports;
++	struct ppe_bridge *bridge;
++	struct ppe_flowtable *flowtable;
++	struct ppe_vp *vp;
++	DECLARE_BITMAP(carrier_ok, PPE_PORT_ID_COUNT);
++	struct mutex fdb_lock;
++	u8 fdb_cmd_id;
++	/* Serialize the L3 flow operation registers. */
++	struct mutex flow_lock;
++	/* Serialize L3 interface and L3 port table updates. */
++	struct mutex l3_if_lock;
++	/* Outer lock for TBF and negotiated BM pause policy. */
++	struct mutex qos_lock;
++	unsigned long shaped_ports;
++	u8 flow_cmd_id;
++	/* A timed-out mutation is not permission to reuse its operands or leases.
++	 * Admission stays blocked until a hardware reset/reprobe reinitializes it.
++	 */
++	bool flow_pending;
++	u32 flow_pending_command;
++	u32 flow_pending_result_reg;
++	int flow_pending_index;
++	/* Serialize the APPE tunnel command and table registers. */
++	struct mutex tunnel_lock;
++	/* Serialize tunnel object ID and dedicated VP allocation. */
++	struct mutex tunnel_state_lock;
++	DECLARE_BITMAP(tunnel_id_map, PPE_TUNNEL_ID_COUNT);
++	DECLARE_BITMAP(tunnel_l3_if_map, PPE_TUNNEL_L3_IF_COUNT);
++	DECLARE_BITMAP(tunnel_vp_map, PPE_TUNNEL_VP_COUNT);
+ 	unsigned int num_icc_paths;
+ 	struct icc_bulk_data icc_paths[] __counted_by(num_icc_paths);
+ };

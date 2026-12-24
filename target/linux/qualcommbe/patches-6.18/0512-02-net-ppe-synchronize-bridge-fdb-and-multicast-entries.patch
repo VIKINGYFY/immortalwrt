@@ -1,0 +1,538 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: synchronize bridge FDB and multicast entries
+
+Maintain address entries and multicast groups and synchronize learned
+state with the Linux bridge.
+
+Split from:
+  0503-net-ethernet-qualcomm-ppe-report-learned-fdb-to-bridge.patch - [PATCH] net: ethernet: qualcomm: ppe: report learned FDB entries to the bridge
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch - [PATCH] net: ethernet: qualcomm: ppe: age out learned FDB entries
+  0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+
+Merged from:
+  0503-net-ethernet-qualcomm-ppe-report-learned-fdb-to-bridge.patch - [PATCH] net: ethernet: qualcomm: ppe: report learned FDB entries to the bridge
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch - [PATCH] net: ethernet: qualcomm: ppe: age out learned FDB entries
+  0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+
+Previous sources (0505-01-net-ppe-bridge-vlan-domains.patch):
+  Merged from:
+    0505-01-net-ethernet-qualcomm-ppe-add-vlan-config-helpers.patch
+    0505-02-net-ethernet-qualcomm-ppe-offload-vlan-aware-bridges.patch
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch):
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch):
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0691-net-ppe-verify-bridge-vsi-retirement.patch):
+  Merged from:
+    0691-net-ppe-verify-bridge-vsi-retirement.patch - net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+    0693-net-ppe-preserve-mac-tx-across-bridge-detach.patch - net: ethernet: qualcomm: ppe: preserve MAC TX on bridge detach
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_bridge.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_bridge.c
+@@ -484,6 +484,491 @@
+ 	WRITE_ONCE(port_priv->br_offload, offloaded);
+ }
+ 
++static u64 ppe_bridge_fdb_key(const unsigned char *addr, u8 vsi)
++{
++	return ether_addr_to_u64(addr) | (u64)vsi << 48;
++}
++
++static struct ppe_bridge_fdb *ppe_bridge_fdb_find(struct ppe_bridge *pb,
++						  const unsigned char *addr,
++						  u8 vsi)
++{
++	struct ppe_bridge_fdb *fdb;
++
++	hash_for_each_possible(pb->fdb_ht, fdb, node,
++			       ppe_bridge_fdb_key(addr, vsi))
++		if (fdb->vsi == vsi && ether_addr_equal(fdb->addr, addr))
++			return fdb;
++
++	return NULL;
++}
++
++static void ppe_bridge_fdb_notify(struct ppe_bridge *pb, unsigned long event,
++				  const unsigned char *addr, u8 port, u16 vid)
++{
++	struct switchdev_notifier_fdb_info info = {};
++	struct net_device *dev = pb->ports[port].dev;
++
++	if (!dev)
++		return;
++
++	info.addr = addr;
++	info.vid = vid;
++	info.offloaded = true;
++	call_switchdev_notifiers(event, dev, &info.info, NULL);
++}
++
++/* Drop shadow entries of a port leaving its bridge, and of a VSI when
++ * it is released. A negative port or VSI matches any. No notifications:
++ * the bridge deletes the entries of a leaving port and of a removed
++ * VLAN on its own.
++ */
++static void ppe_bridge_fdb_shadow_purge(struct ppe_bridge *pb, int port,
++					int vsi)
++{
++	struct ppe_bridge_fdb *fdb;
++	struct hlist_node *tmp;
++	int bkt;
++
++	hash_for_each_safe(pb->fdb_ht, bkt, tmp, fdb, node) {
++		if ((port >= 0 && fdb->port != port) ||
++		    (vsi >= 0 && fdb->vsi != vsi))
++			continue;
++
++		hash_del(&fdb->node);
++		kfree(fdb);
++	}
++}
++
++/**
++ * struct ppe_bridge_mdb - An offloaded multicast group.
++ * @node: Hash table node, hashed by MAC address and VSI.
++ * @addr: Multicast MAC address of the group.
++ * @vsi: VSI of the group.
++ * @ports: Bitmap of the PPE ports which are members of the group.
++ */
++struct ppe_bridge_mdb {
++	struct hlist_node node;
++	unsigned char addr[ETH_ALEN];
++	u8 vsi;
++	unsigned int ports;
++};
++
++static struct ppe_bridge_mdb *ppe_bridge_mdb_find(struct ppe_bridge *pb,
++						  const unsigned char *addr,
++						  u8 vsi)
++{
++	struct ppe_bridge_mdb *mdb;
++
++	hash_for_each_possible(pb->mdb_ht, mdb, node,
++			       ppe_bridge_fdb_key(addr, vsi))
++		if (mdb->vsi == vsi && ether_addr_equal(mdb->addr, addr))
++			return mdb;
++
++	return NULL;
++}
++
++/* Program the hardware FDB entry of a multicast group: its member
++ * ports, the multicast router ports of the bridge, and always the CPU
++ * port, so that membership reports to the group keep reaching the
++ * snooping bridge and the software ports of the bridge receive the
++ * group through it.
++ */
++static int ppe_bridge_mdb_hw_update(struct ppe_bridge *pb,
++				    struct ppe_bridge_mdb *mdb)
++{
++	struct ppe_bridge_vsi *v = &pb->vsis[mdb->vsi];
++	struct ppe_fdb_entry entry = {};
++	unsigned int ports = mdb->ports;
++	int i;
++
++	if (v->poisoned)
++		return 0;
++
++	for (i = 1; i < pb->ppe_dev->num_ports; i++)
++		if (pb->ports[i].mrouter && pb->ports[i].bridge == v->br)
++			ports |= BIT(i);
++
++	ether_addr_copy(entry.addr, mdb->addr);
++	entry.vsi = mdb->vsi;
++	entry.is_static = true;
++	entry.port_bitmap = BIT(0) | (ports & v->members);
++
++	return ppe_fdb_entry_add(pb->ppe_dev, &entry);
++}
++
++static int ppe_bridge_mdb_hw_remove(struct ppe_bridge *pb,
++				    struct ppe_bridge_mdb *mdb)
++{
++	struct ppe_fdb_entry entry = {};
++
++	ether_addr_copy(entry.addr, mdb->addr);
++	entry.vsi = mdb->vsi;
++	entry.is_static = true;
++	entry.port_bitmap = BIT(0);
++
++	return ppe_fdb_entry_del(pb->ppe_dev, &entry);
++}
++
++static int ppe_bridge_mdb_member_del(struct ppe_bridge *pb,
++				     struct ppe_bridge_mdb *mdb, int port)
++{
++	int ret;
++
++	mdb->ports &= ~BIT(port);
++	if (mdb->ports) {
++		ret = ppe_bridge_mdb_hw_update(pb, mdb);
++	} else {
++		ret = ppe_bridge_mdb_hw_remove(pb, mdb);
++		if (!ret || ret == -ENOENT) {
++			hash_del(&mdb->node);
++			kfree(mdb);
++			return 0;
++		}
++	}
++
++	if (ret)
++		mdb->ports |= BIT(port);
++
++	return ret;
++}
++
++static int ppe_bridge_mdb_port_flush(struct ppe_bridge *pb, int vsi, int port)
++{
++	struct ppe_bridge_mdb *mdb;
++	struct hlist_node *tmp;
++	int bkt, ret;
++
++	hash_for_each_safe(pb->mdb_ht, bkt, tmp, mdb, node) {
++		if (mdb->vsi != vsi)
++			continue;
++
++		if (mdb->ports & BIT(port))
++			ret = ppe_bridge_mdb_member_del(pb, mdb, port);
++		else if (pb->ports[port].mrouter)
++			ret = ppe_bridge_mdb_hw_update(pb, mdb);
++		else
++			continue;
++
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++/* Drop the offloaded groups of a released VSI, whose hardware entries
++ * the FDB flush of the release removes, or of a whole bridge, removing
++ * the hardware entries here. A NULL bridge with a negative VSI matches
++ * everything.
++ */
++static int ppe_bridge_mdb_purge(struct ppe_bridge *pb,
++				const struct net_device *br, int vsi)
++{
++	struct ppe_bridge_mdb *mdb;
++	struct hlist_node *tmp;
++	int bkt, err = 0, ret;
++
++	hash_for_each_safe(pb->mdb_ht, bkt, tmp, mdb, node) {
++		if (vsi >= 0 && mdb->vsi != vsi)
++			continue;
++		if (br) {
++			if (pb->vsis[mdb->vsi].br != br)
++				continue;
++
++			ret = ppe_bridge_mdb_hw_remove(pb, mdb);
++			if (ret) {
++				if (!err)
++					err = ret;
++				continue;
++			}
++		}
++
++		hash_del(&mdb->node);
++		kfree(mdb);
++	}
++
++	return err;
++}
++
++static int ppe_bridge_vsi_fdb_check(struct ppe_bridge *pb, int vsi)
++{
++	struct ppe_fdb_entry entry;
++	bool valid;
++	int i, ret;
++
++	for (i = 0; i < PPE_FDB_TBL_ENTRIES; i++) {
++		ret = ppe_fdb_entry_read(pb->ppe_dev, i, &entry, &valid);
++		if (ret)
++			return ret;
++		if (valid && entry.vsi == vsi)
++			return -EIO;
++	}
++
++	return 0;
++}
++
++/* Retire the ingress keys and stop learning before removing all address
++ * entries, including multicast and CPU entries. Publish a free slot only
++ * after a complete hardware walk confirms that nothing remains.
++ */
++static int ppe_bridge_vsi_release(struct ppe_bridge *pb, int vsi)
++{
++	struct ppe_bridge_vsi *v = &pb->vsis[vsi];
++	int err, ret;
++
++	err = ppe_bridge_vsi_hw_update(pb, vsi);
++	ret = ppe_bridge_vsi_xlt_update(pb, vsi);
++	if (!err)
++		err = ret;
++	ret = ppe_bridge_vsi_eg_update(pb, vsi);
++	if (!err)
++		err = ret;
++	if (!err)
++		err = ppe_fdb_vsi_flush(pb->ppe_dev, vsi);
++	if (!err)
++		err = ppe_bridge_vsi_fdb_check(pb, vsi);
++	if (err)
++		ppe_bridge_vsi_quarantine(pb, vsi, err);
++
++	ppe_bridge_fdb_shadow_purge(pb, -1, vsi);
++	ppe_bridge_mdb_purge(pb, NULL, vsi);
++	v->br = NULL;
++	v->vid = 0;
++
++	return err;
++}
++
++static int ppe_bridge_vsi_port_del(struct ppe_bridge *pb, int vsi, int port)
++{
++	struct ppe_bridge_vsi *v = &pb->vsis[vsi];
++	int ret;
++
++	if (!(v->members & BIT(port)))
++		return 0;
++
++	ppe_bridge_fdb_member_set(pb, vsi, port, false);
++	v->members &= ~BIT(port);
++	v->untagged &= ~BIT(port);
++	v->pvids &= ~BIT(port);
++
++	if (!v->members)
++		return ppe_bridge_vsi_release(pb, vsi);
++
++	ret = ppe_bridge_vsi_resync(pb, vsi);
++	if (!ret)
++		ret = ppe_fdb_port_vsi_flush(pb->ppe_dev, port, vsi);
++	if (!ret)
++		ret = ppe_bridge_mdb_port_flush(pb, vsi, port);
++	ppe_bridge_fdb_shadow_purge(pb, port, vsi);
++	if (ret)
++		ppe_bridge_vsi_quarantine(pb, vsi, ret);
++
++	return ret;
++}
++
++/* Synchronize the dynamic entries the hardware has learned to the
++ * bridge, so they show up in the bridge FDB and station moves reach the
++ * software ports, and age them out. The entries are reported as
++ * offloaded, which excludes them from the aging of the bridge, and the
++ * hardware aging engine is not running (its timer is zero out of reset),
++ * so aging is up to this walk: an entry seen with a fresh age value has
++ * had a source address hit and is knocked down to the stale value, an
++ * entry which stays stale past the ageing time of its bridge is deleted.
++ */
++static void ppe_bridge_fdb_sync_work(struct work_struct *work)
++{
++	struct ppe_bridge *pb = container_of(work, struct ppe_bridge,
++					     fdb_sync.work);
++	struct ppe_fdb_entry entry;
++	struct ppe_bridge_fdb *fdb;
++	struct hlist_node *tmp;
++	bool valid, active = false;
++	int i, bkt, ret;
++
++	rtnl_lock();
++
++	hash_for_each(pb->fdb_ht, bkt, fdb, node)
++		fdb->seen = false;
++
++	for (i = 0; i < PPE_FDB_TBL_ENTRIES; i++) {
++		ret = ppe_fdb_entry_read(pb->ppe_dev, i, &entry, &valid);
++		/* Do not treat unwalked entries as aged out. */
++		if (ret)
++			goto requeue;
++
++		/* Static entries mirror the software bridge already. */
++		if (!valid || entry.is_static)
++			continue;
++
++		if (!entry.port || entry.port >= pb->ppe_dev->num_ports)
++			continue;
++
++		/* Skip stale entries of a released VSI or of a port
++		 * which is no longer a member, they are about to be
++		 * flushed.
++		 */
++		if (!pb->vsis[entry.vsi].br || pb->vsis[entry.vsi].poisoned ||
++		    !(pb->vsis[entry.vsi].members & BIT(entry.port)))
++			continue;
++
++		fdb = ppe_bridge_fdb_find(pb, entry.addr, entry.vsi);
++		if (!fdb) {
++			fdb = kzalloc(sizeof(*fdb), GFP_KERNEL);
++			if (!fdb)
++				continue;
++
++			ether_addr_copy(fdb->addr, entry.addr);
++			fdb->vsi = entry.vsi;
++			fdb->port = entry.port;
++			fdb->last_used = jiffies;
++			hash_add(pb->fdb_ht, &fdb->node,
++				 ppe_bridge_fdb_key(fdb->addr, fdb->vsi));
++			ppe_bridge_fdb_notify(pb, SWITCHDEV_FDB_ADD_TO_BRIDGE,
++					      fdb->addr, fdb->port,
++					      pb->vsis[fdb->vsi].vid);
++		} else if (fdb->port != entry.port) {
++			/* Station move within the hardware bridge. */
++			fdb->port = entry.port;
++			ppe_bridge_fdb_notify(pb, SWITCHDEV_FDB_ADD_TO_BRIDGE,
++					      fdb->addr, fdb->port,
++					      pb->vsis[fdb->vsi].vid);
++		}
++
++		fdb->seen = true;
++
++		if (entry.age >= PPE_FDB_HIT_AGE_FRESH) {
++			fdb->last_used = jiffies;
++
++			/* Adding an existing address overwrites its entry
++			 * in place, the aging probe does not disturb the
++			 * forwarding. A station move racing the write is
++			 * healed by the next learned packet. Failure only
++			 * delays the aging.
++			 */
++			entry.age = PPE_FDB_HIT_AGE_STALE;
++			ppe_fdb_entry_add(pb->ppe_dev, &entry);
++		} else if (time_is_before_jiffies(fdb->last_used +
++						  pb->vsis[entry.vsi].ageing_time)) {
++			ret = ppe_fdb_entry_del(pb->ppe_dev, &entry);
++			if (ret && ret != -ENOENT)
++				continue;
++
++			ppe_bridge_fdb_notify(pb, SWITCHDEV_FDB_DEL_TO_BRIDGE,
++					      fdb->addr, fdb->port,
++					      pb->vsis[fdb->vsi].vid);
++			hash_del(&fdb->node);
++			kfree(fdb);
++		}
++	}
++
++	hash_for_each_safe(pb->fdb_ht, bkt, tmp, fdb, node) {
++		if (fdb->seen)
++			continue;
++
++		ppe_bridge_fdb_notify(pb, SWITCHDEV_FDB_DEL_TO_BRIDGE,
++				      fdb->addr, fdb->port,
++				      pb->vsis[fdb->vsi].vid);
++		hash_del(&fdb->node);
++		kfree(fdb);
++	}
++
++requeue:
++	for (i = 1; i < pb->ppe_dev->num_ports; i++)
++		if (pb->ports[i].bridge)
++			active = true;
++
++	if (active && !pb->shutdown)
++		queue_delayed_work(pb->fdb_wq, &pb->fdb_sync,
++				   PPE_BRIDGE_FDB_SYNC_INTERVAL);
++
++	rtnl_unlock();
++}
++
++static void ppe_bridge_port_quarantine(struct ppe_bridge *pb, int port,
++				       int err)
++{
++	int vsi;
++
++	pb->ports[port].poisoned = true;
++	for (vsi = 0; vsi < ARRAY_SIZE(pb->vsis); vsi++)
++		if (pb->vsis[vsi].members & BIT(port))
++			ppe_bridge_vsi_quarantine(pb, vsi, err);
++}
++
++/* Block switch forwarding and learning before switchdev replays deletions
++ * that can retire a VSI. The MAC TX gate follows the physical link and
++ * also controls frames sent from the CPU directly to the port.
++ */
++static void ppe_bridge_port_detach(struct ppe_bridge *pb,
++				   struct net_device *dev, bool offloaded)
++{
++	struct ppe_device *ppe_dev = pb->ppe_dev;
++	int port = ppe_bridge_port_id(dev);
++	struct ppe_bridge_port *p = &pb->ports[port];
++	bool vlan_aware = p->vsi < 0;
++	int err, ret, i;
++
++	err = ppe_port_stp_state_set(ppe_dev, port, PPE_STP_STATE_DISABLED);
++	ppe_bridge_port_offload_mark_set(dev, false);
++	ret = ppe_port_bridge_learning_set(ppe_dev, port, false);
++	if (!err)
++		err = ret;
++
++	if (!vlan_aware) {
++		ret = ppe_port_vsi_set(ppe_dev, port, -1);
++		if (!err)
++			err = ret;
++	}
++
++	ret = ppe_fdb_port_flush(ppe_dev, port, true);
++	if (!err)
++		err = ret;
++	if (err)
++		ppe_bridge_port_quarantine(pb, port, err);
++
++	if (offloaded)
++		switchdev_bridge_port_unoffload(dev, p, &pb->switchdev_nb,
++						&pb->switchdev_blocking_nb);
++
++	if (!err && p->poisoned)
++		err = -EIO;
++	if (p->pvid) {
++		ret = ppe_port_default_cvid_set(ppe_dev, port, -1);
++		if (ret)
++			ppe_bridge_port_quarantine(pb, port, ret);
++		if (!err)
++			err = ret;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(pb->vsis); i++) {
++		ret = ppe_bridge_vsi_port_del(pb, i, port);
++		if (!err)
++			err = ret;
++	}
++
++	ppe_bridge_fdb_shadow_purge(pb, port, -1);
++	p->bridge = NULL;
++	p->dev = NULL;
++	p->vsi = -1;
++	p->pvid = 0;
++	p->flags = 0;
++	p->mrouter = false;
++
++	if (!err && vlan_aware)
++		err = ppe_port_vlan_ingress_filter_set(ppe_dev, port, false);
++	if (!err)
++		err = ppe_port_bridge_learning_set(ppe_dev, port, true);
++	if (!err)
++		err = ppe_port_stp_state_set(ppe_dev, port, PPE_STP_STATE_FORWARDING);
++	if (err) {
++		ppe_bridge_port_quarantine(pb, port, err);
++		ret = ppe_port_stp_state_set(ppe_dev, port, PPE_STP_STATE_DISABLED);
++		netdev_err(dev, "quarantined bridge port: error %d, disable %d\n",
++			   err, ret);
++	}
++}
++
+ 		if (ret)
+ 			return ret;
+ 

@@ -1,0 +1,523 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: drain flows and report hardware resource usage
+
+Retire rules and report active flows, hardware counters, resource
+failures and offload reasons.
+
+Split from:
+  0612-net-ethernet-qualcomm-ppe-share-identical-next-hops.patch - [PATCH] net: ethernet: qualcomm: ppe: share identical next hops
+  0617-net-ethernet-qualcomm-ppe-report-ipv4-ipv6-flow-counts.patch - [PATCH] net: ethernet: qualcomm: ppe: report IPv4 and IPv6 flow counts
+  0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+  0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch - [PATCH] net: ethernet: qualcomm: ppe: harden QCA4B lifecycle
+  0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+  0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+  0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+  0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - [PATCH] net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+  0657-net-ppe-vp-uplink-lifecycle.patch - [PATCH] net: ethernet: qualcomm: manage virtual port uplink ownership
+  0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+  0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+  0684-net-ppe-retain-unknown-mutation-ownership.patch - [PATCH] net: ppe: retain ownership after ambiguous table mutations
+  0694-net-ppe-account-bridge-stats-before-flow-removal.patch - [PATCH] net: ethernet: qualcomm: ppe: account upper stats before flow removal
+
+Merged from:
+  0612-net-ethernet-qualcomm-ppe-share-identical-next-hops.patch - [PATCH] net: ethernet: qualcomm: ppe: share identical next hops
+  0617-net-ethernet-qualcomm-ppe-report-ipv4-ipv6-flow-counts.patch - [PATCH] net: ethernet: qualcomm: ppe: report IPv4 and IPv6 flow counts
+  0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+  0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch - [PATCH] net: ethernet: qualcomm: ppe: harden QCA4B lifecycle
+  0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+  0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+  0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+  0651-04-net-ppe-physical-flow-resource-diagnostics.patch - [PATCH] net: ppe: report directional and physical flow resource budgets
+  0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - [PATCH] net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+  0657-net-ppe-vp-uplink-lifecycle.patch - [PATCH] net: ethernet: qualcomm: manage virtual port uplink ownership
+  0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+  0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+  0684-net-ppe-retain-unknown-mutation-ownership.patch - [PATCH] net: ppe: retain ownership after ambiguous table mutations
+  0694-net-ppe-account-bridge-stats-before-flow-removal.patch - [PATCH] net: ethernet: qualcomm: ppe: account upper stats before flow removal
+
+Previous sources (0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch):
+  Quarantine a QCA4B VP when ATH or hardware rollback cannot restore the
+  previous state. Invalidate flows referencing a QCA4B VP when its MAC, MTU,
+  or bridge topology changes so stale hardware rows cannot survive
+  reconfigure.
+
+Previous sources (0648-net-ppe-flow-ownership-readback.patch):
+  Previous merged from (0648-net-ppe-flow-ownership-readback.patch):
+    0648-net-ethernet-qualcomm-ppe-add-indexed-flow-readback.patch
+    0649-net-ethernet-qualcomm-ppe-enforce-flow-index-ownership.patch
+
+Previous sources (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+  Merged from:
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - net: ppe: own flow identity and retirement lifecycle
+    0682-net-ppe-read-flow-byte-counters-consistently.patch - net: ppe: read flow byte counters consistently
+  Previous split from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+  Previous merged from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    0683-net-ppe-drain-flow-blocks-outside-rcu-walks.patch - net: ppe: drain flow blocks outside RCU hash walks
+  Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+    0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+    0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+
+Previous sources (0651-04-net-ppe-physical-flow-resource-diagnostics.patch):
+  Split from:
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+  Merged from:
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    0684-net-ppe-report-physical-flow-budget-in-diagnostics.patch - net: ppe: report physical flow budgets in resource diagnostics
+  Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+    0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+    0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+
+Previous sources (0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch):
+  Merged from:
+    0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+    0674-net-ppe-drop-quarantined-egress-reference.patch - net: ppe: release quarantined flow egress references
+
+Previous sources (0657-net-ppe-vp-uplink-lifecycle.patch):
+  Previous merged from (0657-net-ppe-vp-uplink-lifecycle.patch):
+    0657-net-ethernet-qualcomm-ppe-optimize-vp-uplink-tx.patch
+    0658-net-ethernet-qualcomm-ppe-protect-vp-uplink-handoff.patch
+    0659-net-ethernet-qualcomm-ppe-quiesce-vp-carrier-tx.patch
+    0661-net-ethernet-qualcomm-ppe-initialize-vp-network-header.patch
+
+Previous sources (0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch):
+  Link: https://github.com/everything411/qsdk/tree/21a8d13393aa8c7d2abf806e62a8dac2ba7af52f
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -4477,133 +4477,142 @@
+ 	return ret;
+ }
+ 
+-static int ppe_ft_flow_destroy(struct ppe_flowtable *ft,
+-			       struct flow_cls_offload *f)
++static void ppe_ft_flow_destroy_locked(struct ppe_flowtable *ft,
++				       struct ppe_ft_flow *flow)
+ {
+-	struct ppe_ft_flow *flow;
+-
+-	mutex_lock(&ft->lock);
+-
+-	flow = rhashtable_lookup_fast(&ft->flows, &f->cookie, ppe_ft_params);
+-	if (!flow) {
+-		mutex_unlock(&ft->lock);
+-		return -ENOENT;
+-	}
++	lockdep_assert_held(&ft->lock);
+ 
+ 	rhashtable_remove_fast(&ft->flows, &flow->node, ppe_ft_params);
+-	ppe_vp_flow_del(ft->ppe_dev, flow->ivp, &flow->vp_flow);
++	ppe_ft_flow_count_dec(ft, flow);
+ 
+-	if (ppe_ft_flow_hw_del(ft, flow)) {
+-		ppe_ft_host_put(ft, &flow->entry);
+-		clear_bit(flow->nexthop, ft->nexthop_used);
+-		ppe_ft_my_mac_put(ft, flow->my_mac);
+-		ppe_ft_my_mac_put(ft, flow->ingress_my_mac);
+-		ppe_ft_pppoe_put(ft, flow->pppoe);
+-		ppe_ft_vlan_put(ft, flow->vlan);
+-		ppe_ft_pub_ip_put(ft, flow->pub_ip);
+-		ppe_ft_tunnel_put(ft, flow->tunnel);
+-		ppe_vp_put(ft->ppe_dev, flow->vp);
+-		ppe_vp_put(ft->ppe_dev, flow->ivp);
+-		if (flow->egress_dev)
+-			dev_put(flow->egress_dev);
++	if (ppe_ft_flow_hw_del(ft, flow, true)) {
++		ppe_ft_flow_deps_put(ft, flow);
+ 	} else {
+ 		ppe_ft_flow_quarantine(ft, flow);
+ 		flow = NULL;
+ 	}
+ 
+-	mutex_unlock(&ft->lock);
+ 	kfree_rcu(flow, rcu);
++}
++
++static int ppe_ft_flow_destroy(struct ppe_flowtable *ft,
++			       struct flow_cls_offload *f)
++{
++	struct ppe_ft_flow *flow;
+ 
++	guard(mutex)(&ft->lock);
++	flow = rhashtable_lookup_fast(&ft->flows, &f->cookie, ppe_ft_params);
++	if (!flow)
++		return -ENOENT;
++
++	ppe_ft_flow_destroy_locked(ft, flow);
+ 	return 0;
+ }
+ 
+-/* Destroy every rule which survived flow-block unbind. The ordinary
+- * destroy path owns the complete, patch-level-specific dependency
+- * release transaction, so teardown cannot drift from it as new resources
+- * are added.
++/* The active list and its objects are stable under ft->lock. Hardware
++ * retirement may sleep, so do not perform it inside an RCU hash walk.
++ * One pass releases a block without revisiting unrelated blocks after
++ * every removal. A NULL block drains all rules left at final teardown.
+  */
+-static void ppe_ft_flow_drain(struct ppe_flowtable *ft)
++static void ppe_ft_flow_drain(struct ppe_flowtable *ft,
++			      const struct flow_block *block)
+ {
+-	struct rhashtable_iter iter;
+-	struct ppe_ft_flow *flow;
++	struct ppe_ft_flow *flow, *tmp;
+ 
+-	rhashtable_walk_enter(&ft->flows, &iter);
+-	rhashtable_walk_start(&iter);
+-	while ((flow = rhashtable_walk_next(&iter))) {
+-		struct flow_cls_offload f = {};
+-		int ret;
++	guard(mutex)(&ft->lock);
++	list_for_each_entry_safe(flow, tmp, &ft->active_flows, active_node) {
++		if (block && flow->block != block)
++			continue;
++		if (block)
++			atomic_long_inc(&ft->destroy_calls);
++		ppe_ft_flow_destroy_locked(ft, flow);
++	}
++}
+ 
+-		if (IS_ERR(flow)) {
+-			if (PTR_ERR(flow) == -EAGAIN)
+-				continue;
+-			break;
+-		}
++static void ppe_ft_invalidate_locked(struct ppe_flowtable *ft,
++				     struct ppe_ft_flow *flow)
++{
++	lockdep_assert_held(&ft->lock);
++	if (ppe_ft_flow_hw_del(ft, flow, true)) {
++		ppe_ft_flow_forget(ft, flow);
++	} else {
++		rhashtable_remove_fast(&ft->flows, &flow->node, ppe_ft_params);
++		ppe_ft_flow_count_dec(ft, flow);
++		ppe_ft_flow_quarantine(ft, flow);
++	}
++	ft->topology_invalidated++;
++}
+ 
+-		f.cookie = flow->cookie;
+-		ret = ppe_ft_flow_destroy(ft, &f);
+-		if (ret && ret != -ENOENT)
+-			dev_err(ft->ppe_dev->dev,
+-				"failed to drain flow cookie %lx: %d\n",
+-				f.cookie, ret);
++/* The owner array is stable under ft->lock. A bounded indexed walk avoids
++ * restarting a mutable hash walk after every deletion. Quarantine entries
++ * keep their hardware leases but are never retired a second time here.
++ */
++void ppe_flowtable_vp_invalidate(struct ppe_device *ppe_dev, int vp)
++{
++	struct ppe_flowtable *ft = ppe_dev->flowtable;
++	struct ppe_ft_flow *flow;
++	int i;
++
++	if (!ft || vp < 0)
++		return;
++	mutex_lock(&ft->lock);
++	ft->topology_seq++;
++	for (i = 0; i < ppe_dev->variant->num_flow_entries; i++) {
++		flow = ft->flow_owners[i];
++		if (!flow || !list_empty(&flow->zombie_node) ||
++		    (flow->vp != vp && flow->ivp != vp))
++			continue;
++		ppe_ft_invalidate_locked(ft, flow);
+ 	}
+-	rhashtable_walk_stop(&iter);
+-	rhashtable_walk_exit(&iter);
++	mutex_unlock(&ft->lock);
+ }
+ 
+ static int ppe_ft_flow_stats(struct ppe_flowtable *ft,
+ 			     struct flow_cls_offload *f)
+ {
+ 	struct ppe_ft_flow *flow;
+-	u32 packets;
+-	u64 bytes;
+ 	int ret;
+ 
+-	/* No flowtable lock: the flow table core issues at most one
+-	 * operation per flow at a time, so the counter snapshot below is
+-	 * unraced, and the RCU read side keeps the flow alive across a
+-	 * concurrent destroy of another flow. The regmap is MMIO with
+-	 * fast_io, so the read does not sleep.
++	/* Serialize the identity read with replacement and deletion. A counter
++	 * at an index is meaningful only while the complete row still matches.
+ 	 */
+-	rcu_read_lock();
++	mutex_lock(&ft->lock);
+ 
+ 	flow = rhashtable_lookup_fast(&ft->flows, &f->cookie, ppe_ft_params);
+ 	if (!flow) {
+-		rcu_read_unlock();
++		mutex_unlock(&ft->lock);
+ 		return -ENOENT;
+ 	}
+ 
+-	if (flow->egress_dev &&
+-	    (!netif_carrier_ok(flow->egress_dev) ||
+-	     ppe_ft_dsa_port(flow->egress_dev, NULL) != flow->egress_vid)) {
+-		rcu_read_unlock();
++	/* Leave a flow with unusable egress quiet so the flowtable can
++	 * expire it instead of refreshing its conntrack timeout.
++	 */
++	if (!ppe_ft_flow_egress_ready(ft, flow)) {
++		mutex_unlock(&ft->lock);
+ 		return 0;
+ 	}
+ 
+-	/* Hardware-forwarded packets never revalidate the route in
+-	 * software, and the hit counter of a flow counts at ingress
+-	 * lookup whether or not egress delivery still works: a flow
+-	 * whose egress link is down must not be reported as active, or
+-	 * it would refresh its conntrack timeout forever while
+-	 * black-holing. Going quiet instead lets the flowtable expire
+-	 * and re-offload it.
+-	 */
+-	if (!test_bit(flow->eport, ft->ppe_dev->carrier_ok)) {
+-		rcu_read_unlock();
++	if (ft->flow_owners[flow->index] != flow) {
++		atomic_long_inc(&ft->flow_stale_stats);
++		mutex_unlock(&ft->lock);
+ 		return 0;
+ 	}
+ 
+-	ret = ppe_flow_stats_get(ft->ppe_dev, flow->index, &packets, &bytes);
+-	if (!ret && (packets != flow->packets || bytes != flow->bytes)) {
+-		/* The hardware byte counter is 40 bits wide and wraps. */
+-		flow_stats_update(&f->stats,
+-				  (bytes - flow->bytes) & GENMASK_ULL(39, 0),
+-				  packets - flow->packets, 0, jiffies,
+-				  FLOW_ACTION_HW_STATS_DELAYED);
+-		flow->packets = packets;
+-		flow->bytes = bytes;
++	ret = ppe_flow_entry_matches(ft->ppe_dev, flow->index, &flow->entry);
++	if (ret == -ENOENT || ret == -ESTALE) {
++		atomic_long_inc(&ft->flow_stale_stats);
++		mutex_unlock(&ft->lock);
++		return 0;
++	}
++	if (ret) {
++		atomic_long_inc(&ft->flow_readback_failures);
++		mutex_unlock(&ft->lock);
++		return ret;
+ 	}
+ 
+-	rcu_read_unlock();
++	ret = ppe_ft_flow_collect_stats(ft, flow, &f->stats);
++
++	mutex_unlock(&ft->lock);
+ 
+ 	return ret;
+ }
+@@ -4612,6 +4621,8 @@
+ {
+ 	if (cpu) {
+ 		switch (code) {
++		case 89:
++			return "L3 flow source interface check failed";
+ 		case 148:
+ 			return "L3 route host mismatch action";
+ 		case 162:
+@@ -4693,7 +4704,7 @@
+  * its hardware row index, the live VALID bit and the hit counters read
+  * back from the hardware. The walk runs under RCU (flows are freed
+  * through kfree_rcu) and the reads use the non-sleeping MMIO regmap.
+- * The brief zombie-count snapshot takes the flowtable mutex.
++ * The brief zombie-count and topology snapshots take the flowtable mutex.
+  */
+ static int ppe_ft_flows_show(struct seq_file *seq, void *data)
+ {
+@@ -4701,31 +4712,52 @@
+ 	struct rhashtable_iter iter;
+ 	struct ppe_ft_flow *flow;
+ 	struct list_head *pos;
++	u64 topology_seq, topology_invalidated;
+ 	int i, zombies = 0;
+ 
+ 	mutex_lock(&ft->lock);
+ 	list_for_each(pos, &ft->zombies)
+ 		zombies++;
++	topology_seq = ft->topology_seq;
++	topology_invalidated = ft->topology_invalidated;
++	seq_printf(seq, "mutation_pending:%u command:%#x result_reg:%#x expected_index:%d\n",
++		   READ_ONCE(ft->ppe_dev->flow_pending),
++		   ft->ppe_dev->flow_pending_command,
++		   ft->ppe_dev->flow_pending_result_reg,
++		   ft->ppe_dev->flow_pending_index);
+ 	mutex_unlock(&ft->lock);
+ 
+ 	seq_printf(seq,
+-		   "bound:%d replace:%ld unsupported:%ld failed:%ld destroy:%ld zombies:%d\n",
++		   "bound:%d replace:%ld unsupported:%ld failed:%ld destroy:%ld zombies:%d index_conflict:%ld readback_fail:%ld stale_replace:%ld stale_stats:%ld stale_destroy:%ld\n",
+ 		   !list_empty(&ft->block_cb_list),
+ 		   atomic_long_read(&ft->replace_calls),
+ 		   atomic_long_read(&ft->replace_unsupported),
+ 		   atomic_long_read(&ft->replace_failed),
+-		   atomic_long_read(&ft->destroy_calls), zombies);
++		   atomic_long_read(&ft->destroy_calls), zombies,
++		   atomic_long_read(&ft->flow_index_conflicts),
++		   atomic_long_read(&ft->flow_readback_failures),
++		   atomic_long_read(&ft->flow_stale_replaces),
++		   atomic_long_read(&ft->flow_stale_stats),
++		   atomic_long_read(&ft->flow_stale_destroys));
++	seq_printf(seq, "topology seq:%llu invalidated:%llu\n",
++		   (unsigned long long)topology_seq,
++		   (unsigned long long)topology_invalidated);
+ 	seq_puts(seq, "reject");
+ 	for (i = 0; i < PPE_FT_REJECT_MAX; i++)
+ 		seq_printf(seq, " %s:%ld", ppe_ft_reject_names[i],
+ 			   atomic_long_read(&ft->rejects[i]));
+ 	seq_putc(seq, '\n');
++	seq_printf(seq, "rule refresh:%ld replace:%ld\n",
++		   atomic_long_read(&ft->flow_rule_refreshes),
++		   atomic_long_read(&ft->flow_rule_replaces));
+ 
+ 	rhashtable_walk_enter(&ft->flows, &iter);
+ 	rhashtable_walk_start(&iter);
+ 	while ((flow = rhashtable_walk_next(&iter))) {
+-		u32 w0 = 0, packets = 0;
++		u32 f[3] = {}, packets = 0, qos[2] = {};
+ 		u64 bytes = 0;
++		u8 hw_priority, hw_profile;
++		int flow_err, qos_err, stats_err;
+ 
+ 		if (IS_ERR(flow)) {
+ 			if (PTR_ERR(flow) == -EAGAIN)
+@@ -4733,10 +4765,19 @@
+ 			break;
+ 		}
+ 
+-		regmap_read(ft->ppe_dev->regmap,
+-			    PPE_FLOW_TBL_ADDR + PPE_FLOW_TBL_INC * flow->index,
+-			    &w0);
+-		ppe_flow_stats_get(ft->ppe_dev, flow->index, &packets, &bytes);
++		flow_err = regmap_bulk_read(ft->ppe_dev->regmap,
++					    PPE_FLOW_TBL_ADDR +
++					    PPE_FLOW_TBL_INC * flow->index,
++					    f, ARRAY_SIZE(f));
++		hw_profile = FIELD_GET(PPE_FLOW_W1_PRI_PROFILE_LO, f[1]) |
++			     FIELD_GET(PPE_FLOW_W2_PRI_PROFILE_HI, f[2]) << 1;
++		qos_err = regmap_bulk_read(ft->ppe_dev->regmap,
++					   PPE_QOS_MAPPING_TBL_ADDR +
++					   PPE_QOS_MAPPING_TBL_INC * flow->index,
++					   qos, ARRAY_SIZE(qos));
++		hw_priority = FIELD_GET(PPE_QOS_MAPPING_W0_INT_PRI, qos[0]);
++		stats_err = ppe_flow_stats_get(ft->ppe_dev, flow->index,
++					       &packets, &bytes);
+ 
+ 		if (flow->entry.is_ipv6)
+ 			seq_printf(seq, "[%pI6c]:%u -> [%pI6c]:%u",
+@@ -4751,12 +4792,17 @@
+ 				   &flow->entry.dip.ip4,
+ 				   be16_to_cpu(flow->entry.dport));
+ 		seq_printf(seq,
+-			   " proto:%u index:%d valid:%u host:%u host_dst:%u nexthop:%u ivp:%d vp:%d packets:%u bytes:%llu\n",
+-			   flow->entry.proto, flow->index,
+-			   !!(w0 & PPE_FLOW_W0_VALID), flow->entry.host_index,
+-			   !!(w0 & PPE_FLOW_W0_HOST_INDEX_TYPE), flow->nexthop,
+-			   flow->ivp, flow->vp,
+-			   packets, (unsigned long long)bytes);
++			   " proto:%u priority:%u priority_valid:%u hw_priority:%u hw_priority_valid:%u hw_profile:%u index:%d valid:%u host:%u host_dst:%u nexthop:%d ivp:%d vp:%d flow_read:%d qos_read:%d stats_read:%d packets:%u bytes:%llu fwd_type:%u hw_fwd_type:%u source_if:%u bridge_port:%u\n",
++			   flow->entry.proto, flow->entry.priority,
++			   flow->entry.priority_valid, hw_priority,
++			   !!(qos[0] & PPE_QOS_MAPPING_W0_INT_PRI_EN), hw_profile,
++			   flow->index, !!(f[0] & PPE_FLOW_W0_VALID),
++			   flow->entry.host_index,
++			   !!(f[0] & PPE_FLOW_W0_HOST_INDEX_TYPE), flow->nexthop,
++			   flow->ivp, flow->vp, flow_err, qos_err, stats_err,
++			   packets, (unsigned long long)bytes,
++			   flow->entry.fwd_type, (u32)FIELD_GET(PPE_FLOW_W0_FWD_TYPE, f[0]),
++			   flow->entry.src_l3_if, flow->entry.bridge_port);
+ 	}
+ 	rhashtable_walk_stop(&iter);
+ 	rhashtable_walk_exit(&iter);
+@@ -4769,16 +4815,68 @@
+ {
+ 	struct ppe_flowtable *ft = seq->private;
+ 	unsigned int capacity;
++	int ipv4, ipv6;
+ 
+-	/* Every installed flow currently owns one next-hop table entry. */
+-	capacity = min(ft->ppe_dev->variant->num_flow_entries,
+-		       ft->ppe_dev->variant->num_nexthop_entries);
+-	seq_printf(seq, "%d %u\n", atomic_read(&ft->flows.nelems), capacity);
++	/* QSDK MPPE exposes one shared flow-index pool for IPv4 and IPv6. */
++	capacity = ft->ppe_dev->variant->num_flow_entries;
++	ipv4 = atomic_read(&ft->ipv4_flows);
++	ipv6 = atomic_read(&ft->ipv6_flows);
++	seq_printf(seq, "%d %d %d/%u\n",
++		   ipv4, ipv6, ipv4 + ipv6, capacity);
+ 
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(ppe_ft_active_flows);
+ 
++static int ppe_ft_resource_stats_show(struct seq_file *seq, void *data)
++{
++	struct ppe_flowtable *ft = seq->private;
++	struct ppe_ft_host *host;
++	struct ppe_ft_flow *flow;
++	unsigned int quarantined = 0, quarantine_slots = 0;
++	unsigned int hosts = 0;
++	int ipv4, ipv6;
++	int bucket;
++
++	mutex_lock(&ft->lock);
++	ipv4 = atomic_read(&ft->ipv4_flows);
++	ipv6 = atomic_read(&ft->ipv6_flows);
++	list_for_each_entry(flow, &ft->zombies, zombie_node) {
++		quarantined++;
++		quarantine_slots += flow->entry.is_ipv6 ? 2 : 1;
++	}
++	hash_for_each(ft->hosts, bucket, host, node)
++		hosts++;
++	seq_printf(seq, "host active:%u capacity:%u flow active:%d/%d capacity:%u\n",
++		   hosts, ft->ppe_dev->variant->num_host_entries,
++		   atomic_read(&ft->ipv4_flows), atomic_read(&ft->ipv6_flows),
++		   ft->ppe_dev->variant->num_flow_entries);
++	seq_printf(seq,
++		   "flow ipv4_directions:%d ipv6_directions:%d active_slots:%d capacity:%u\n",
++		   ipv4, ipv6, ipv4 + 2 * ipv6,
++		   ft->ppe_dev->variant->num_flow_entries);
++	seq_printf(seq, "quarantine rules:%u slots_budget:%u\n",
++		   quarantined, quarantine_slots);
++	for (bucket = 0; bucket < PPE_FT_RES_MAX; bucket++) {
++		unsigned long *counts = ft->resource_failures[bucket];
++
++		seq_printf(seq,
++			   "failure stage:%s enoent:%lu enospc:%lu enomem:%lu eio:%lu timeout:%lu other:%lu last_errno:%d\n",
++			   ppe_ft_resource_names[bucket], counts[0], counts[1],
++			   counts[2], counts[3], counts[4], counts[5],
++			   ft->resource_last_errno[bucket]);
++	}
++	seq_printf(seq,
++		   "nexthop active:%u capacity:%u alloc:%lu reuse:%lu free:%lu\n",
++		   ft->nexthop_active,
++		   ft->ppe_dev->variant->num_nexthop_entries,
++		   ft->nexthop_allocs, ft->nexthop_reuses, ft->nexthop_frees);
++	mutex_unlock(&ft->lock);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ppe_ft_resource_stats);
++
+ /**
+  * ppe_flowtable_debugfs_init - Expose the flowtable state in debugfs
+  * @ppe_dev: PPE device
+@@ -4804,6 +4902,9 @@
+ 	ft->debugfs_reasons = debugfs_create_file("reason_counters", 0400,
+ 						  ppe_dev->debugfs_root, ft,
+ 						  &ppe_ft_reason_counters_fops);
++	ft->debugfs_resources = debugfs_create_file("resource_stats", 0400,
++						    ppe_dev->debugfs_root, ft,
++						    &ppe_ft_resource_stats_fops);
+ }
+ 
+ static int ppe_ft_block_cb(enum tc_setup_type type, void *type_data,

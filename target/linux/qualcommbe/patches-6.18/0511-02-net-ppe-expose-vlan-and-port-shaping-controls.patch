@@ -1,0 +1,122 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: expose VLAN and port shaping controls
+
+Publish dual-tag translation and port shaping operations for use by
+forwarding and traffic control.
+
+Split from:
+  0515-net-ethernet-qualcomm-ppe-offload-TBF-with-shaper-precision.patch - [PATCH] net: ethernet: qualcomm: ppe: offload root TBF with precise shaper arithmetic
+  0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch - [PATCH] net: ethernet: qualcomm: ppe: offload TBF queue limit
+  0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+  0650-net-ethernet-qualcomm-ppe-program-dual-vlan-transactions.patch - [PATCH] net: ethernet: qualcomm: ppe: program dual-VLAN transactions
+  0675-net-ppe-offload-pppoe-over-qca4b-vlans.patch - [PATCH] net: ppe: offload PPPoE over QCA4B customer VLANs
+  0678-net-ppe-rtl837x-ingress-source-vp.patch - [PATCH] net: ppe: select exact RTL837x ingress source virtual ports
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+  0692-net-ppe-assign-native-bridge-pvid-on-ingress.patch - [PATCH] net: qualcomm: ppe: assign the bridge PVID in ingress translation
+  0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+
+Merged from:
+  0515-net-ethernet-qualcomm-ppe-offload-TBF-with-shaper-precision.patch - [PATCH] net: ethernet: qualcomm: ppe: offload root TBF with precise shaper arithmetic
+  0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch - [PATCH] net: ethernet: qualcomm: ppe: offload TBF queue limit
+  0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+  0650-net-ethernet-qualcomm-ppe-program-dual-vlan-transactions.patch - [PATCH] net: ethernet: qualcomm: ppe: program dual-VLAN transactions
+  0675-net-ppe-offload-pppoe-over-qca4b-vlans.patch - [PATCH] net: ppe: offload PPPoE over QCA4B customer VLANs
+  0678-net-ppe-rtl837x-ingress-source-vp.patch - [PATCH] net: ppe: select exact RTL837x ingress source virtual ports
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+  0692-net-ppe-assign-native-bridge-pvid-on-ingress.patch - [PATCH] net: qualcomm: ppe: assign the bridge PVID in ingress translation
+  0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+
+Previous sources (0515-net-ethernet-qualcomm-ppe-offload-TBF-with-shaper-precision.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+  Source-patch: 0515-net-ethernet-qualcomm-ppe-offload-tbf-to-port-shapers.patch
+  Source-patch: 0614-net-ethernet-qualcomm-ppe-preserve-shaper-precision.patch
+
+Previous sources (0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch):
+  Previous merged from (0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch):
+    0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch - net: ethernet: qualcomm: ppe: offload TBF queue limit
+    0685-net-ppe-recompute-tbf-queues-after-mtu-changes.patch - net: ppe: recompute TBF queues after MTU changes
+
+Previous sources (0678-net-ppe-rtl837x-ingress-source-vp.patch):
+  Merged from:
+    0678-net-ppe-rtl837x-ingress-source-vp.patch - net: ppe: select exact RTL837x ingress source virtual ports
+    0686-net-ppe-defer-vp-slot-reuse-until-rcu-grace.patch - net: ppe: defer virtual port slot reuse until readers retire
+  Previous split from (0678-net-ppe-rtl837x-ingress-source-vp.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Previous sources (0691-net-ppe-verify-bridge-vsi-retirement.patch):
+  Merged from:
+    0691-net-ppe-verify-bridge-vsi-retirement.patch - net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+    0693-net-ppe-preserve-mac-tx-across-bridge-detach.patch - net: ethernet: qualcomm: ppe: preserve MAC TX on bridge detach
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_config.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_config.h
+@@ -11,6 +11,11 @@
+ 
+ #include "ppe.h"
+ 
++struct ppe_port;
++
++extern const struct ppe_queue_profile ppe_ipq5332_queue_profile;
++extern const struct ppe_queue_profile ppe_ipq9574_queue_profile;
++
+ /* There are different table index ranges for configuring queue base ID of
+  * the destination port, CPU code and service code.
+  */
+@@ -21,6 +26,9 @@
+ #define PPE_QUEUE_INTER_PRI_NUM			16
+ #define PPE_QUEUE_HASH_NUM			256
+ 
++/* Four RSS buckets make up each user-port QoS band. */
++#define PPE_FLOW_SPREAD_QUEUES			4
++
+ /* The service code is used by EDMA port to transmit packet to PPE. */
+ #define PPE_EDMA_SC_BYPASS_ID			1
+ 
+@@ -312,6 +320,9 @@
+  * below them.
+  */
+ #define PPE_L3_VLAN_UPLINKS			8
++#define PPE_L3_PORT_FALLBACKS			8
++#define PPE_L3_RESERVED_VSIS			(PPE_L3_VLAN_UPLINKS + \
++						 PPE_L3_PORT_FALLBACKS)
+ 
+ /**
+  * struct ppe_fdb_entry - PPE hardware FDB entry.
+@@ -345,14 +356,29 @@
+ int ppe_port_default_cvid_set(struct ppe_device *ppe_dev, int port, int vid);
+ int ppe_port_vlan_ingress_filter_set(struct ppe_device *ppe_dev, int port,
+ 				     bool enable);
++int ppe_port_vlan_ingress_type_set(struct ppe_device *ppe_dev, int port,
++				   bool core);
++int ppe_port_vlan_egress_type_set(struct ppe_device *ppe_dev, int port,
++				  bool core);
+ int ppe_ing_xlt_rule_set(struct ppe_device *ppe_dev, int index,
+-			 unsigned int port_bitmap, int vid, int vsi,
+-			 bool strip_cvid);
++			 unsigned int port_value, bool is_vp, int svid, int cvid,
++			 int vsi, bool strip_svid, bool strip_cvid, int new_cvid);
+ int ppe_ing_xlt_rule_clear(struct ppe_device *ppe_dev, int index);
+-int ppe_port_bridge_txmac_set(struct ppe_device *ppe_dev, int port,
+-			      bool enable);
++int ppe_ing_xlt_l3_if_set(struct ppe_device *ppe_dev, int index, int l3_if);
++int ppe_ing_xlt_source_vp_set(struct ppe_device *ppe_dev, int index, int vp);
++int ppe_vsi_bridge_members_set(struct ppe_device *ppe_dev, int vsi, u32 members);
++int ppe_eg_xlt_rule_set(struct ppe_device *ppe_dev, int index,
++			unsigned int port_bitmap, int svid, int cvid,
++			int vsi, bool add_svid, bool add_cvid);
++int ppe_eg_xlt_rule_clear(struct ppe_device *ppe_dev, int index);
+ int ppe_port_bridge_learning_set(struct ppe_device *ppe_dev, int port,
+ 				 bool enable);
++int ppe_port_shaper_set(struct ppe_device *ppe_dev, int port, u64 rate,
++			u32 burst);
++int ppe_port_tbf_set(struct ppe_port *port, u32 handle, u64 rate,
++		     u32 burst, u32 limit, u32 mtu);
++int ppe_port_tbf_destroy(struct ppe_port *port, u32 handle);
++int ppe_port_tbf_stats(struct ppe_port *port, u32 handle);
+ int ppe_port_stp_state_set(struct ppe_device *ppe_dev, int port,
+ 			   enum ppe_stp_state state);
+ int ppe_fdb_entry_add(struct ppe_device *ppe_dev,

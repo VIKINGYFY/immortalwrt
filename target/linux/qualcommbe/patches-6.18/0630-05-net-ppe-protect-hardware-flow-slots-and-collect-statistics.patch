@@ -1,0 +1,358 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: protect hardware flow slots and collect statistics
+
+Reconcile indexed operations, quarantine unresolved entries and preserve
+packet and byte deltas until a slot is released.
+
+Split from:
+  0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+  0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+  0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - [PATCH] net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+  0657-net-ppe-vp-uplink-lifecycle.patch - [PATCH] net: ethernet: qualcomm: manage virtual port uplink ownership
+  0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+  0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+  0684-net-ppe-retain-unknown-mutation-ownership.patch - [PATCH] net: ppe: retain ownership after ambiguous table mutations
+  0694-net-ppe-account-bridge-stats-before-flow-removal.patch - [PATCH] net: ethernet: qualcomm: ppe: account upper stats before flow removal
+  0706-net-ppe-bound-flow-byte-accounting-by-packet-deltas.patch - [PATCH] net: ppe: bound flow byte accounting by packet deltas
+
+Merged from:
+  0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+  0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+  0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - [PATCH] net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+  0657-net-ppe-vp-uplink-lifecycle.patch - [PATCH] net: ethernet: qualcomm: manage virtual port uplink ownership
+  0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+  0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+  0684-net-ppe-retain-unknown-mutation-ownership.patch - [PATCH] net: ppe: retain ownership after ambiguous table mutations
+  0694-net-ppe-account-bridge-stats-before-flow-removal.patch - [PATCH] net: ethernet: qualcomm: ppe: account upper stats before flow removal
+  0706-net-ppe-bound-flow-byte-accounting-by-packet-deltas.patch - [PATCH] net: ppe: bound flow byte accounting by packet deltas
+
+Previous sources (0648-net-ppe-flow-ownership-readback.patch):
+  Previous merged from (0648-net-ppe-flow-ownership-readback.patch):
+    0648-net-ethernet-qualcomm-ppe-add-indexed-flow-readback.patch
+    0649-net-ethernet-qualcomm-ppe-enforce-flow-index-ownership.patch
+
+Previous sources (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+  Merged from:
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - net: ppe: own flow identity and retirement lifecycle
+    0682-net-ppe-read-flow-byte-counters-consistently.patch - net: ppe: read flow byte counters consistently
+  Previous split from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+  Previous merged from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    0683-net-ppe-drain-flow-blocks-outside-rcu-walks.patch - net: ppe: drain flow blocks outside RCU hash walks
+  Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+    0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+    0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+
+Previous sources (0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch):
+  Merged from:
+    0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+    0674-net-ppe-drop-quarantined-egress-reference.patch - net: ppe: release quarantined flow egress references
+
+Previous sources (0657-net-ppe-vp-uplink-lifecycle.patch):
+  Previous merged from (0657-net-ppe-vp-uplink-lifecycle.patch):
+    0657-net-ethernet-qualcomm-ppe-optimize-vp-uplink-tx.patch
+    0658-net-ethernet-qualcomm-ppe-protect-vp-uplink-handoff.patch
+    0659-net-ethernet-qualcomm-ppe-quiesce-vp-carrier-tx.patch
+    0661-net-ethernet-qualcomm-ppe-initialize-vp-network-header.patch
+
+Previous sources (0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch):
+  Previous split from (0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -2618,7 +2618,8 @@
+ 
+ /* Add or reference the source host before inserting its flow. */
+ static int ppe_ft_host_get(struct ppe_flowtable *ft,
+-			   struct ppe_flow_entry *flow)
++			   struct ppe_flow_entry *flow,
++			   struct ppe_flow_op_result *operation)
+ {
+ 	u32 key = ppe_ft_host_key(flow);
+ 	struct ppe_ft_host *host;
+@@ -2626,6 +2627,8 @@
+ 
+ 	hash_for_each_possible(ft->hosts, host, node, key)
+ 		if (ppe_ft_host_match(host, flow)) {
++			if (host->index < 0)
++				return -EBUSY;
+ 			host->refcnt++;
+ 			flow->host_index = host->index;
+ 			return 0;
+@@ -2639,9 +2642,16 @@
+ 	else
+ 		host->sip.ip4 = flow->sip.ip4;
+ 	host->is_ipv6 = flow->is_ipv6;
+-	ret = ppe_host_entry_add(ft->ppe_dev, flow);
++	ret = ppe_host_entry_add(ft->ppe_dev, flow, operation);
+ 	if (ret < 0) {
+-		kfree(host);
++		if (operation->pending) {
++			/* Retain the unknown host identity until the next HW reset. */
++			host->index = -1;
++			host->refcnt = 1;
++			hash_add(ft->hosts, &host->node, key);
++		} else {
++			kfree(host);
++		}
+ 		return ret;
+ 	}
+ 	host->index = ret;
+@@ -2660,6 +2670,8 @@
+ 
+ 	hash_for_each_possible(ft->hosts, host, node, key)
+ 		if (ppe_ft_host_match(host, flow)) {
++			if (host->index < 0)
++				return;
+ 			if (--host->refcnt)
+ 				return;
+ 			ret = ppe_host_entry_del(ft->ppe_dev, host->index);
+@@ -2677,14 +2689,179 @@
+ 		}
+ }
+ 
+-/* Delete a flow by the index returned by its add operation. */
+-static bool ppe_ft_flow_hw_del(struct ppe_flowtable *ft,
++/* Flow-index ownership is protected by the flowtable lock. */
++static void ppe_ft_flow_owner_clear(struct ppe_flowtable *ft,
++				    struct ppe_ft_flow *flow)
++{
++	if (flow->index >= 0 &&
++	    flow->index < ft->ppe_dev->variant->num_flow_entries &&
++	    ft->flow_owners[flow->index] == flow)
++		ft->flow_owners[flow->index] = NULL;
++}
++
++/* These references describe topology, not hardware table ownership. */
++static void ppe_ft_path_put(struct ppe_ft_flow *flow)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(flow->path_dev); i++) {
++		if (!flow->path_dev[i])
++			continue;
++		dev_put(flow->path_dev[i]);
++		flow->path_dev[i] = NULL;
++	}
++}
++
++static void ppe_ft_flow_deps_put(struct ppe_flowtable *ft,
++				 struct ppe_ft_flow *flow)
++{
++	ppe_ft_host_put(ft, &flow->entry);
++	ppe_ft_nexthop_put(ft, flow->nexthop);
++	ppe_ft_my_mac_put(ft, flow->my_mac);
++	ppe_ft_my_mac_put(ft, flow->ingress_my_mac);
++	ppe_ft_pppoe_put(ft, flow->pppoe);
++	ppe_ft_pppoe_put(ft, flow->ingress_pppoe);
++	ppe_ft_vlan_bridge_peer_put(ft, flow->vlan, flow->bridge_peer);
++	ppe_ft_vlan_put(ft, flow->vlan);
++	ppe_ft_core_port_put(ft, flow->core_egress_port, false);
++	ppe_ft_pub_ip_put(ft, flow->pub_ip);
++	ppe_ft_tunnel_put(ft, flow->tunnel);
++	ppe_vp_put(ft->ppe_dev, flow->vp);
++	ppe_vp_put(ft->ppe_dev, flow->ivp);
++	ppe_ft_path_put(flow);
++	ppe_flow_account_put(&flow->rx_account);
++	ppe_flow_account_put(&flow->tx_account);
++	if (flow->egress_dev) {
++		dev_put(flow->egress_dev);
++		flow->egress_dev = NULL;
++	}
++}
++
++/* Forget an object whose hardware row is known to be empty or owned by a
++ * different flow. Do not issue a delete-by-index here: that is precisely the
++ * operation which could remove the replacement row.
++ */
++static void ppe_ft_flow_forget(struct ppe_flowtable *ft,
+ 			       struct ppe_ft_flow *flow)
+ {
+-	int ret = ppe_flow_entry_del(ft->ppe_dev, flow->index);
++	if (list_empty(&flow->zombie_node)) {
++		rhashtable_remove_fast(&ft->flows, &flow->node, ppe_ft_params);
++		ppe_ft_flow_count_dec(ft, flow);
++		ppe_vp_flow_del(ft->ppe_dev, flow->ivp, &flow->vp_flow);
++	} else {
++		list_del_init(&flow->zombie_node);
++	}
++
++	ppe_ft_flow_owner_clear(ft, flow);
++	ppe_ft_flow_deps_put(ft, flow);
++	kfree_rcu(flow, rcu);
++}
++
++static bool ppe_ft_flow_egress_ready(struct ppe_flowtable *ft,
++				     struct ppe_ft_flow *flow)
++{
++	struct ppe_ft_dsa_path dsa = { .vid = -1 };
++
++	/* Flow hits are counted at ingress even if egress cannot deliver. */
++	if (!test_bit(flow->eport, ft->ppe_dev->carrier_ok))
++		return false;
++
++	return !flow->egress_dev ||
++	       (netif_carrier_ok(flow->egress_dev) &&
++		ppe_ft_dsa_resolve(flow->egress_dev, &dsa) >= 0 &&
++		dsa.vid == flow->egress_vid);
++}
++
++static int ppe_ft_flow_collect_stats(struct ppe_flowtable *ft,
++				     struct ppe_ft_flow *flow,
++				     struct flow_stats *stats)
++{
++	const u32 max_frame = FIELD_MAX(PPE_MRU_MTU_CTRL_W0_MRU);
++	u32 packets, delta_packets;
++	u64 bytes, delta_bytes;
++	int ret, i;
++
++	lockdep_assert_held(&ft->lock);
++
++	for (i = 0; i < 2; i++) {
++		ret = ppe_flow_stats_get(ft->ppe_dev, flow->index,
++					 &packets, &bytes);
++		if (ret || (packets == flow->packets && bytes == flow->bytes))
++			return ret;
++
++		/* A regressing sample can look like a 40-bit wrap. Allow
++		 * one extra frame for skew between packet and byte reads.
++		 */
++		delta_packets = packets - flow->packets;
++		delta_bytes = (bytes - flow->bytes) & GENMASK_ULL(39, 0);
++		if (delta_bytes <= ((u64)delta_packets + 1) * max_frame)
++			break;
++
++		/* Keep packet hits and rebase if the retry also fails. */
++		delta_bytes = 0;
++	}
++
++	if (!delta_packets && !delta_bytes) {
++		flow->bytes = bytes;
++		return 0;
++	}
++
++	ppe_flow_account_update(&flow->rx_account, true,
++				delta_packets, delta_bytes);
++	ppe_flow_account_update(&flow->tx_account, false,
++				delta_packets, delta_bytes);
++	if (stats)
++		flow_stats_update(stats, delta_bytes, delta_packets, 0,
++				  jiffies, FLOW_ACTION_HW_STATS_DELAYED);
++
++	flow->packets = packets;
++	flow->bytes = bytes;
++	return 0;
++}
++
++/* Delete only while the hardware row still matches this software owner. */
++static bool ppe_ft_flow_hw_del(struct ppe_flowtable *ft,
++			       struct ppe_ft_flow *flow, bool account)
++{
++	int ret;
++
++	/* Cover destroy, replacement and failed publication before the first
++	 * hardware retirement operation or release of a stale owner's leases.
++	 */
++	ppe_vp_flow_del(ft->ppe_dev, flow->ivp, &flow->vp_flow);
++
++	if (flow->index < 0 ||
++	    flow->index >= ft->ppe_dev->variant->num_flow_entries ||
++	    ft->flow_owners[flow->index] != flow) {
++		atomic_long_inc(&ft->flow_stale_destroys);
++		return true;
++	}
++
++	ret = ppe_flow_entry_matches(ft->ppe_dev, flow->index, &flow->entry);
++	if (ret == -ENOENT || ret == -ESTALE) {
++		atomic_long_inc(&ft->flow_stale_destroys);
++		ppe_ft_flow_owner_clear(ft, flow);
++		return true;
++	}
++	if (ret) {
++		atomic_long_inc(&ft->flow_readback_failures);
++		WARN_ONCE(1, "leaking a PPE flow after readback failure\n");
++		return false;
++	}
+ 
+-	if (!ret || ret == -ENOENT)
++	/* Fold the last delta before the verified hardware row is removed.
++	 * Counter read errors must not prevent retiring the row.
++	 */
++	if (account && (flow->rx_account.count || flow->tx_account.count) &&
++	    ppe_ft_flow_egress_ready(ft, flow))
++		ppe_ft_flow_collect_stats(ft, flow, NULL);
++
++	ret = ppe_flow_entry_del(ft->ppe_dev, flow->index);
++	if (!ret || ret == -ENOENT) {
++		ppe_ft_flow_owner_clear(ft, flow);
+ 		return true;
++	}
++
+ 	WARN_ONCE(1, "leaking the resources of an undeletable PPE flow\n");
+ 	return false;
+ }
+@@ -2694,13 +2871,47 @@
+  * the object remains on the quarantine list even when that succeeds because
+  * the table row was not proven reusable.
+  */
++/* Keep every side-table lease of an issued mutation with no known index.
++ * No second mutation is issued until hardware reset/reprobe. This bounded
++ * fail-closed recovery path cannot confuse a wrapped command ID with proof.
++ */
++static void ppe_ft_flow_pending(struct ppe_flowtable *ft,
++				   struct ppe_ft_flow *flow)
++{
++	/* Statistics are not hardware dependencies and must not pin an upper
++	 * behind a quarantined row that has no further stats callbacks.
++	 */
++	ppe_ft_path_put(flow);
++	ppe_flow_account_put(&flow->rx_account);
++	ppe_flow_account_put(&flow->tx_account);
++	if (flow->egress_dev) {
++		dev_put(flow->egress_dev);
++		flow->egress_dev = NULL;
++	}
++
++	list_add_tail(&flow->zombie_node, &ft->zombies);
++}
++
+ static void ppe_ft_flow_quarantine(struct ppe_flowtable *ft,
+ 				   struct ppe_ft_flow *flow)
+ {
+ 	int ret;
+ 
+-	ret = ppe_flow_entry_enable(ft->ppe_dev, flow->index, false);
+-	if (ret)
++	/* Statistics are not hardware dependencies and must not pin an upper
++	 * behind a quarantined row that has no further stats callbacks.
++	 */
++	ppe_ft_path_put(flow);
++	ppe_flow_account_put(&flow->rx_account);
++	ppe_flow_account_put(&flow->tx_account);
++	if (flow->egress_dev) {
++		dev_put(flow->egress_dev);
++		flow->egress_dev = NULL;
++	}
++
++	ret = ppe_flow_entry_matches(ft->ppe_dev, flow->index, &flow->entry);
++	if (!ret)
++		ret = ppe_flow_entry_enable(ft->ppe_dev, flow->index, false);
++	if (ret && ret != -ENOENT && ret != -ESTALE)
+ 		dev_err(ft->ppe_dev->dev,
+ 			"failed to disable quarantined flow %d: %d\n",
+ 			flow->index, ret);
+@@ -2710,6 +2921,9 @@
+ 
+ static void ppe_ft_flow_release(struct ppe_ft_flow *flow)
+ {
++	ppe_ft_path_put(flow);
++	ppe_flow_account_put(&flow->rx_account);
++	ppe_flow_account_put(&flow->tx_account);
+ 	if (flow->egress_dev)
+ 		dev_put(flow->egress_dev);
+ 	kfree(flow);

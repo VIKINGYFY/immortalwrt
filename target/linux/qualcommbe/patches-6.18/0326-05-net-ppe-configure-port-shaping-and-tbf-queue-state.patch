@@ -1,0 +1,513 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: configure port shaping and TBF queue state
+
+Save queue and shaper state, apply the requested rate and burst settings
+and restore saved values on failure or teardown.
+
+Split from:
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0515-net-ethernet-qualcomm-ppe-offload-TBF-with-shaper-precision.patch - [PATCH] net: ethernet: qualcomm: ppe: offload root TBF with precise shaper arithmetic
+  0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch - [PATCH] net: ethernet: qualcomm: ppe: offload TBF queue limit
+  0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+  0646-net-ethernet-qualcomm-ppe-reset-tbf-credit-and-report-runtime-state.patch - [PATCH] net: qualcomm: ppe: reset TBF credit and report state
+  0681-net-ppe-coordinate-tbf-and-bm-pause-policy.patch - [PATCH] net: ppe: coordinate TBF with negotiated BM pause policy
+
+Merged from:
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0515-net-ethernet-qualcomm-ppe-offload-TBF-with-shaper-precision.patch - [PATCH] net: ethernet: qualcomm: ppe: offload root TBF with precise shaper arithmetic
+  0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch - [PATCH] net: ethernet: qualcomm: ppe: offload TBF queue limit
+  0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+  0646-net-ethernet-qualcomm-ppe-reset-tbf-credit-and-report-runtime-state.patch - [PATCH] net: qualcomm: ppe: reset TBF credit and report state
+  0681-net-ppe-coordinate-tbf-and-bm-pause-policy.patch - [PATCH] net: ppe: coordinate TBF with negotiated BM pause policy
+
+Previous sources (0500-02-net-ppe-bridge-membership.patch):
+  Previous merged from (0500-02-net-ppe-bridge-membership.patch):
+    0500-02-net-ethernet-qualcomm-ppe-add-l2-bridge-config-helpers.patch
+    0500-03-net-ethernet-qualcomm-ppe-prepare-edma-for-bridge-offload.patch
+    0500-04-net-ethernet-qualcomm-ppe-add-switchdev-bridge-offload.patch
+
+Previous sources (0515-net-ethernet-qualcomm-ppe-offload-TBF-with-shaper-precision.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+  Source-patch: 0515-net-ethernet-qualcomm-ppe-offload-tbf-to-port-shapers.patch
+  Source-patch: 0614-net-ethernet-qualcomm-ppe-preserve-shaper-precision.patch
+
+Previous sources (0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch):
+  Previous merged from (0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch):
+    0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch - net: ethernet: qualcomm: ppe: offload TBF queue limit
+    0685-net-ppe-recompute-tbf-queues-after-mtu-changes.patch - net: ppe: recompute TBF queues after MTU changes
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_config.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_config.c
+@@ -2260,6 +2260,468 @@
+ 				  enable ? mask : 0);
+ }
+ 
++static int ppe_port_shaper_state_clear(struct ppe_device *ppe_dev, int port)
++{
++	int ret;
++
++	ret = regmap_write(ppe_dev->regmap,
++			   PPE_PSCH_SHP_CREDIT_TBL_ADDR +
++			   PPE_PSCH_SHP_RUNTIME_TBL_INC * port, 0);
++	if (ret)
++		return ret;
++
++	return regmap_write(ppe_dev->regmap,
++			    PPE_PSCH_SHP_SIGN_TBL_ADDR +
++			    PPE_PSCH_SHP_RUNTIME_TBL_INC * port, 0);
++}
++
++/* One refresh credit per token unit, byte based metering. */
++static const u32 ppe_shaper_token_units[] = {
++	2048 * 8, 512 * 8, 128 * 8, 32 * 8, 8 * 8, 2 * 8, 4, 1
++};
++
++/* The bucket size unit of the shapers, in bytes per token unit. */
++#define PPE_SHAPER_BURST_UNIT		65536
++
++/**
++ * ppe_port_shaper_set - Configure the egress token bucket shaper of a port
++ * @ppe_dev: PPE device
++ * @port: PPE port to shape
++ * @rate: Committed rate in bytes per second, 0 to disable the shaper
++ * @burst: Burst size in bytes
++ *
++ * Program the per-port shaper with byte based metering. The token
++ * unit scales both the refresh credits and the bucket size: the
++ * shaper refreshes every port slot time, making one credit worth
++ * 8000 * clock_kHz / (token * slot_ns) bits per second, and the
++ * finest token unit whose maximums cover the requested rate and burst
++ * is selected.
++ *
++ * Return: 0 on success, -ERANGE when the rate or burst exceed what
++ * the shaper can express, other negative error code on failure.
++ */
++int ppe_port_shaper_set(struct ppe_device *ppe_dev, int port, u64 rate,
++			u32 burst)
++{
++	u32 reg = PPE_PSCH_SHP_CFG_TBL_ADDR + PPE_PSCH_SHP_CFG_TBL_INC * port;
++	u64 rate_bits, rate_max, burst_max, burst_bit, cir;
++	u32 val[2] = {}, slot, cycle_ns, token;
++	int i, ret;
++
++	if (!rate) {
++		ret = regmap_bulk_write(ppe_dev->regmap, reg, val,
++					ARRAY_SIZE(val));
++		if (ret)
++			return ret;
++
++		return ppe_port_shaper_state_clear(ppe_dev, port);
++	}
++	if (rate > U64_MAX / 8)
++		return -ERANGE;
++
++	rate_bits = rate * 8;
++
++	ret = regmap_read(ppe_dev->regmap, PPE_PSCH_SHP_SLOT_CFG_PORT_ADDR,
++			  &slot);
++	if (ret)
++		return ret;
++
++	cycle_ns = FIELD_GET(PPE_PSCH_SHP_SLOT_CFG_PORT_TIME, slot) * 8;
++	if (!cycle_ns)
++		return -EINVAL;
++
++	for (i = 0; i < ARRAY_SIZE(ppe_shaper_token_units); i++) {
++		token = ppe_shaper_token_units[i];
++
++		rate_max = div_u64((u64)FIELD_MAX(PPE_PSCH_SHP_W0_CIR) *
++				   8000 * ppe_dev->variant->shaper_clock_khz,
++				   (u64)token * cycle_ns);
++		burst_max = div_u64((u64)PPE_SHAPER_BURST_UNIT *
++				    FIELD_MAX(PPE_PSCH_SHP_W0_CBS), token) *
++			    1000;
++
++		burst_bit = div_u64(burst_max, FIELD_MAX(PPE_PSCH_SHP_W0_CBS));
++		if (!rate_max || !burst_bit)
++			continue;
++
++		if (rate_bits <= rate_max &&
++		    (u64)burst * 1000 <= burst_max)
++			break;
++	}
++
++	if (i == ARRAY_SIZE(ppe_shaper_token_units))
++		return -ERANGE;
++
++	/* Scaling against the full range avoids truncating the rate of one
++	 * refresh credit when calculating the CIR field.
++	 */
++	cir = mul_u64_u64_div_u64(rate_bits,
++				  FIELD_MAX(PPE_PSCH_SHP_W0_CIR), rate_max);
++	cir = clamp_t(u64, cir, 1, FIELD_MAX(PPE_PSCH_SHP_W0_CIR));
++	val[0] = FIELD_PREP(PPE_PSCH_SHP_W0_CIR, cir);
++	val[0] |= FIELD_PREP(PPE_PSCH_SHP_W0_CBS,
++			     clamp_t(u64, div_u64((u64)burst * 1000, burst_bit),
++				     1, FIELD_MAX(PPE_PSCH_SHP_W0_CBS)));
++	val[1] = FIELD_PREP(PPE_PSCH_SHP_W1_TOKEN_UNIT, i);
++	val[1] |= PPE_PSCH_SHP_W1_SHAPER_ENABLE;
++
++	return regmap_bulk_write(ppe_dev->regmap, reg, val, ARRAY_SIZE(val));
++}
++
++#define PPE_TBF_BUFFER_SIZE	256
++#define PPE_TBF_MIN_FRAMES	8
++#define PPE_TBF_FALLBACK_US	10000
++
++static int ppe_tbf_queue_read(struct ppe_device *ppe_dev, int queue,
++			      u32 *cfg)
++{
++	u32 reg;
++
++	if (queue < 0 || queue >= PPE_AC_UNICAST_QUEUE_CFG_TBL_ENTRIES)
++		return -EINVAL;
++
++	reg = PPE_AC_UNICAST_QUEUE_CFG_TBL_ADDR +
++	      PPE_AC_UNICAST_QUEUE_CFG_TBL_INC * queue;
++
++	return regmap_bulk_read(ppe_dev->regmap, reg, cfg,
++				PPE_TBF_QUEUE_CFG_WORDS);
++}
++
++static int ppe_tbf_queue_write(struct ppe_device *ppe_dev, int queue,
++			       const u32 *cfg)
++{
++	u32 reg;
++
++	if (queue < 0 || queue >= PPE_AC_UNICAST_QUEUE_CFG_TBL_ENTRIES)
++		return -EINVAL;
++
++	reg = PPE_AC_UNICAST_QUEUE_CFG_TBL_ADDR +
++	      PPE_AC_UNICAST_QUEUE_CFG_TBL_INC * queue;
++
++	return regmap_bulk_write(ppe_dev->regmap, reg, cfg,
++				 PPE_TBF_QUEUE_CFG_WORDS);
++}
++
++static void ppe_tbf_queues_rollback(struct ppe_port *port, int queue_base,
++				    const u32 (*cfg)[PPE_TBF_QUEUE_CFG_WORDS],
++				    int count)
++{
++	struct ppe_device *ppe_dev = port->ppe_dev;
++	int i, ret;
++
++	for (i = 0; i < count; i++) {
++		ret = ppe_tbf_queue_write(ppe_dev, queue_base + i, cfg[i]);
++		if (!ret)
++			continue;
++
++		port->tbf.rollback_failures++;
++		dev_err(ppe_dev->dev,
++			"port %d failed to roll back TBF queue %d: %d\n",
++			port->port_id, queue_base + i, ret);
++	}
++}
++
++static int ppe_tbf_shaper_read(struct ppe_device *ppe_dev, int port, u32 *cfg)
++{
++	u32 reg;
++
++	if (port < 0 || port >= PPE_PSCH_SHP_CFG_TBL_ENTRIES)
++		return -EINVAL;
++
++	reg = PPE_PSCH_SHP_CFG_TBL_ADDR + PPE_PSCH_SHP_CFG_TBL_INC * port;
++
++	return regmap_bulk_read(ppe_dev->regmap, reg, cfg,
++				PPE_TBF_SHAPER_CFG_WORDS);
++}
++
++static int ppe_tbf_shaper_write(struct ppe_device *ppe_dev, int port,
++				const u32 *cfg)
++{
++	int ret;
++	u32 reg;
++
++	if (port < 0 || port >= PPE_PSCH_SHP_CFG_TBL_ENTRIES)
++		return -EINVAL;
++
++	reg = PPE_PSCH_SHP_CFG_TBL_ADDR + PPE_PSCH_SHP_CFG_TBL_INC * port;
++
++	ret = regmap_bulk_write(ppe_dev->regmap, reg, cfg,
++				PPE_TBF_SHAPER_CFG_WORDS);
++	if (ret || cfg[1] & PPE_PSCH_SHP_W1_SHAPER_ENABLE)
++		return ret;
++
++	return ppe_port_shaper_state_clear(ppe_dev, port);
++}
++
++static u32 ppe_tbf_queue_buffers(u64 rate, u32 limit, u32 mtu, u32 ceiling)
++{
++	u32 buffers, min_buffers;
++
++	min_buffers = DIV_ROUND_UP((mtu + ETH_HLEN + ETH_FCS_LEN) *
++				   PPE_TBF_MIN_FRAMES, PPE_TBF_BUFFER_SIZE);
++	min_buffers = min(min_buffers, ceiling);
++
++	if (limit)
++		buffers = limit / PPE_TBF_BUFFER_SIZE;
++	else
++		buffers = mul_u64_u32_div(rate, PPE_TBF_FALLBACK_US,
++					  PPE_TBF_BUFFER_SIZE * USEC_PER_SEC);
++
++	return clamp_t(u32, buffers, min_buffers, ceiling);
++}
++
++/**
++ * ppe_port_tbf_set - Configure a port shaper and its default QoS-band limit
++ * @port: PPE port to shape
++ * @handle: Root TBF qdisc handle
++ * @rate: Committed rate in bytes per second
++ * @burst: Burst size in bytes
++ * @limit: Queue limit requested by TBF, in bytes
++ * @mtu: Port MTU used to keep at least eight complete frames per bucket
++ *
++ * The default band is four queues selected by the flow RSS hash. Divide the
++ * requested depth between them and retain every original four-word entry
++ * across replacements. Queue and shaper changes are one transaction: a
++ * partial failure restores the live state that preceded the callback.
++ *
++ * Return: 0 on success or a negative error code on failure.
++ */
++int ppe_port_tbf_set(struct ppe_port *port, u32 handle, u64 rate,
++		     u32 burst, u32 limit, u32 mtu)
++{
++	struct ppe_port_tbf *tbf = &port->tbf;
++	struct ppe_device *ppe_dev = port->ppe_dev;
++	u32 old_cfg[PPE_TBF_QUEUE_COUNT][PPE_TBF_QUEUE_CFG_WORDS];
++	u32 new_cfg[PPE_TBF_QUEUE_COUNT][PPE_TBF_QUEUE_CFG_WORDS];
++	u32 bucket_buffers[PPE_TBF_QUEUE_COUNT];
++	u32 old_shaper[PPE_TBF_SHAPER_CFG_WORDS];
++	u32 bucket_limit, ceiling, total_buffers = 0;
++	u64 bucket_rate;
++	unsigned long old_shaped;
++	int port_id = port->port_id;
++	int queue, queue_end, i;
++	int ret, shaper_ret;
++
++	if (!rate)
++		return -EINVAL;
++
++	mutex_lock(&ppe_dev->qos_lock);
++	old_shaped = ppe_dev->shaped_ports;
++	mutex_lock(&port->tbf_lock);
++
++	ret = ppe_port_resource_get(ppe_dev, port->port_id, PPE_RES_UCAST,
++				    &queue, &queue_end);
++	if (ret)
++		goto out_unlock;
++	if (queue > queue_end || queue + PPE_TBF_QUEUE_COUNT - 1 > queue_end ||
++	    queue + PPE_TBF_QUEUE_COUNT - 1 >=
++	    PPE_AC_UNICAST_QUEUE_CFG_TBL_ENTRIES) {
++		ret = -EINVAL;
++		goto out_unlock;
++	}
++	if (tbf->active && tbf->queue_base != queue) {
++		ret = -EINVAL;
++		goto out_unlock;
++	}
++
++	for (i = 0; i < PPE_TBF_QUEUE_COUNT; i++) {
++		ret = ppe_tbf_queue_read(ppe_dev, queue + i, old_cfg[i]);
++		if (ret)
++			goto out_unlock;
++	}
++	ret = ppe_tbf_shaper_read(ppe_dev, port->port_id, old_shaper);
++	if (ret)
++		goto out_unlock;
++
++	bucket_limit = limit ? DIV_ROUND_UP(limit, PPE_TBF_QUEUE_COUNT) : 0;
++	bucket_rate = div_u64(rate + PPE_TBF_QUEUE_COUNT - 1,
++			      PPE_TBF_QUEUE_COUNT);
++	for (i = 0; i < PPE_TBF_QUEUE_COUNT; i++) {
++		ceiling = FIELD_GET(PPE_AC_UNICAST_QUEUE_CFG_W0_THRESHOLD,
++				    tbf->active ? tbf->saved_cfg[i][0] :
++				    old_cfg[i][0]);
++		if (!ceiling) {
++			ret = -EINVAL;
++			goto out_unlock;
++		}
++
++		bucket_buffers[i] =
++			ppe_tbf_queue_buffers(bucket_rate, bucket_limit, mtu,
++					      ceiling);
++		total_buffers += bucket_buffers[i];
++		memcpy(new_cfg[i], old_cfg[i], sizeof(new_cfg[i]));
++		new_cfg[i][0] &= ~(PPE_AC_UNICAST_QUEUE_CFG_W0_DYNAMIC |
++				     PPE_AC_UNICAST_QUEUE_CFG_W0_THRESHOLD);
++		new_cfg[i][0] |= PPE_AC_UNICAST_QUEUE_CFG_W0_EN |
++				 PPE_AC_UNICAST_QUEUE_CFG_W0_FORCE_EN |
++				 FIELD_PREP(PPE_AC_UNICAST_QUEUE_CFG_W0_THRESHOLD,
++					    bucket_buffers[i]);
++	}
++
++	ret = ppe_port_pause_set(ppe_dev, old_shaped | BIT(port_id));
++	if (ret)
++		goto out_unlock;
++
++	for (i = 0; i < PPE_TBF_QUEUE_COUNT; i++) {
++		ret = ppe_tbf_queue_write(ppe_dev, queue + i, new_cfg[i]);
++		if (ret) {
++			ppe_tbf_queues_rollback(port, queue, old_cfg, i + 1);
++			goto out_unlock;
++		}
++	}
++
++	ret = ppe_port_shaper_set(ppe_dev, port->port_id, rate, burst);
++	if (ret) {
++		shaper_ret = ppe_tbf_shaper_write(ppe_dev, port_id, old_shaper);
++		if (shaper_ret) {
++			tbf->rollback_failures++;
++			dev_err(ppe_dev->dev,
++				"port %d failed to roll back TBF shaper: %d\n",
++				port->port_id, shaper_ret);
++		}
++		ppe_tbf_queues_rollback(port, queue, old_cfg,
++					PPE_TBF_QUEUE_COUNT);
++		goto out_unlock;
++	}
++
++	if (!tbf->active) {
++		memcpy(tbf->saved_cfg, old_cfg, sizeof(tbf->saved_cfg));
++		memcpy(tbf->saved_shaper, old_shaper,
++		       sizeof(tbf->saved_shaper));
++	}
++	tbf->active = true;
++	tbf->handle = handle;
++	tbf->rate = rate;
++	tbf->burst = burst;
++	tbf->requested_limit = limit;
++	tbf->applied_buffers = total_buffers;
++	memcpy(tbf->bucket_buffers, bucket_buffers,
++	       sizeof(tbf->bucket_buffers));
++	tbf->queue_base = queue;
++
++out_unlock:
++	if (ret && ppe_dev->shaped_ports != old_shaped &&
++	    ppe_port_pause_set(ppe_dev, old_shaped)) {
++		tbf->rollback_failures++;
++		dev_err(ppe_dev->dev, "port %d failed to restore TBF pause policy\n",
++			port_id);
++	}
++	mutex_unlock(&port->tbf_lock);
++	mutex_unlock(&ppe_dev->qos_lock);
++	return ret;
++}
++
++/**
++ * ppe_port_tbf_destroy - Remove hardware state owned by a root TBF
++ * @port: PPE port
++ * @handle: Handle of the qdisc being destroyed
++ *
++ * Return: 0 on success or a negative error code on failure.
++ */
++int ppe_port_tbf_destroy(struct ppe_port *port, u32 handle)
++{
++	struct ppe_port_tbf *tbf = &port->tbf;
++	struct ppe_device *ppe_dev = port->ppe_dev;
++	u32 old_cfg[PPE_TBF_QUEUE_COUNT][PPE_TBF_QUEUE_CFG_WORDS];
++	u32 old_shaper[PPE_TBF_SHAPER_CFG_WORDS];
++	int port_id = port->port_id;
++	int i, ret, shaper_ret;
++
++	mutex_lock(&ppe_dev->qos_lock);
++	mutex_lock(&port->tbf_lock);
++	if (!tbf->active || tbf->handle != handle) {
++		ret = 0;
++		goto out_unlock;
++	}
++
++	for (i = 0; i < PPE_TBF_QUEUE_COUNT; i++) {
++		ret = ppe_tbf_queue_read(ppe_dev, tbf->queue_base + i,
++					 old_cfg[i]);
++		if (ret)
++			goto out_unlock;
++	}
++	ret = ppe_tbf_shaper_read(ppe_dev, port->port_id, old_shaper);
++	if (ret)
++		goto out_unlock;
++
++	ret = ppe_tbf_shaper_write(ppe_dev, port->port_id,
++				   tbf->saved_shaper);
++	if (ret) {
++		shaper_ret = ppe_tbf_shaper_write(ppe_dev, port_id, old_shaper);
++		if (shaper_ret) {
++			tbf->rollback_failures++;
++			dev_err(ppe_dev->dev,
++				"port %d failed to roll back TBF shaper: %d\n",
++				port->port_id, shaper_ret);
++		}
++		goto out_unlock;
++	}
++
++	for (i = 0; i < PPE_TBF_QUEUE_COUNT; i++) {
++		ret = ppe_tbf_queue_write(ppe_dev, tbf->queue_base + i,
++					  tbf->saved_cfg[i]);
++		if (ret) {
++			ppe_tbf_queues_rollback(port, tbf->queue_base, old_cfg,
++						i + 1);
++			shaper_ret =
++				ppe_tbf_shaper_write(ppe_dev, port_id, old_shaper);
++			if (shaper_ret) {
++				tbf->rollback_failures++;
++				dev_err(ppe_dev->dev,
++					"port %d failed to roll back TBF shaper: %d\n",
++					port->port_id, shaper_ret);
++			}
++			goto out_unlock;
++		}
++	}
++
++	ret = ppe_port_pause_set(ppe_dev, ppe_dev->shaped_ports & ~BIT(port_id));
++	if (ret) {
++		ppe_tbf_queues_rollback(port, tbf->queue_base, old_cfg,
++				       PPE_TBF_QUEUE_COUNT);
++		if (ppe_tbf_shaper_write(ppe_dev, port_id, old_shaper)) {
++			tbf->rollback_failures++;
++			dev_err(ppe_dev->dev, "port %d failed to restore TBF shaper\n",
++				port_id);
++		}
++		goto out_unlock;
++	}
++
++	tbf->active = false;
++	tbf->handle = 0;
++	tbf->rate = 0;
++	tbf->burst = 0;
++	tbf->requested_limit = 0;
++	tbf->applied_buffers = 0;
++	memset(tbf->bucket_buffers, 0, sizeof(tbf->bucket_buffers));
++	tbf->queue_base = 0;
++	memset(tbf->saved_cfg, 0, sizeof(tbf->saved_cfg));
++	memset(tbf->saved_shaper, 0, sizeof(tbf->saved_shaper));
++
++out_unlock:
++	mutex_unlock(&port->tbf_lock);
++	mutex_unlock(&ppe_dev->qos_lock);
++	return ret;
++}
++
++/**
++ * ppe_port_tbf_stats - Validate ownership for a root TBF stats request
++ * @port: PPE port
++ * @handle: Handle of the qdisc requesting stats
++ *
++ * Return: 0 for the active owner or -EOPNOTSUPP otherwise.
++ */
++int ppe_port_tbf_stats(struct ppe_port *port, u32 handle)
++{
++	int ret;
++
++	mutex_lock(&port->tbf_lock);
++	ret = port->tbf.active && port->tbf.handle == handle ? 0 : -EOPNOTSUPP;
++	mutex_unlock(&port->tbf_lock);
++
++	return ret;
++}
++
+ static int ppe_config_bm_threshold(struct ppe_device *ppe_dev, int bm_port_id,
+ 				   const struct ppe_bm_port_config port_cfg)
+ {

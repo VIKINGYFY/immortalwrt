@@ -1,0 +1,291 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: apply bridge port and multicast policy
+
+Handle STP transitions, ageing, bridge flags, multicast routers and
+snooping state.
+
+Split from:
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+  0504-net-ethernet-qualcomm-ppe-offload-bridge-port-flags.patch - [PATCH] net: ethernet: qualcomm: ppe: offload bridge port flags
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch - [PATCH] net: ethernet: qualcomm: ppe: age out learned FDB entries
+  0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+  0505-04-net-ethernet-qualcomm-ppe-offload-tx-flooding.patch - [PATCH] net: ethernet: qualcomm: ppe: offload TX flooding of VLAN-unaware bridges
+  0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
+  0689-net-ppe-preserve-linux-bridge-transmit-destinations.patch - [PATCH] net: ethernet: qualcomm: ppe: preserve bridge transmit destinations
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+
+Merged from:
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+  0504-net-ethernet-qualcomm-ppe-offload-bridge-port-flags.patch - [PATCH] net: ethernet: qualcomm: ppe: offload bridge port flags
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch - [PATCH] net: ethernet: qualcomm: ppe: age out learned FDB entries
+  0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+  0505-04-net-ethernet-qualcomm-ppe-offload-tx-flooding.patch - [PATCH] net: ethernet: qualcomm: ppe: offload TX flooding of VLAN-unaware bridges
+  0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
+  0689-net-ppe-preserve-linux-bridge-transmit-destinations.patch - [PATCH] net: ethernet: qualcomm: ppe: preserve bridge transmit destinations
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+
+Previous sources (0500-02-net-ppe-bridge-membership.patch):
+  Previous merged from (0500-02-net-ppe-bridge-membership.patch):
+    0500-02-net-ethernet-qualcomm-ppe-add-l2-bridge-config-helpers.patch
+    0500-03-net-ethernet-qualcomm-ppe-prepare-edma-for-bridge-offload.patch
+    0500-04-net-ethernet-qualcomm-ppe-add-switchdev-bridge-offload.patch
+
+Previous sources (0505-01-net-ppe-bridge-vlan-domains.patch):
+  Merged from:
+    0505-01-net-ethernet-qualcomm-ppe-add-vlan-config-helpers.patch
+    0505-02-net-ethernet-qualcomm-ppe-offload-vlan-aware-bridges.patch
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch):
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch):
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0505-04-net-ethernet-qualcomm-ppe-offload-tx-flooding.patch):
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0677-net-ppe-mppe-bridge-vlan-nexthop.patch):
+  Merged from:
+    0677-net-ppe-mppe-bridge-vlan-nexthop.patch - net: ppe: encode MPPE bridge VLAN next hops
+    0690-net-ppe-validate-active-bridge-vlan-mode.patch - net: ethernet: qualcomm: ppe: validate active bridge VLAN mode
+  Previous split from (0677-net-ppe-mppe-bridge-vlan-nexthop.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Previous sources (0691-net-ppe-verify-bridge-vsi-retirement.patch):
+  Merged from:
+    0691-net-ppe-verify-bridge-vsi-retirement.patch - net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+    0693-net-ppe-preserve-mac-tx-across-bridge-detach.patch - net: ethernet: qualcomm: ppe: preserve MAC TX on bridge detach
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_bridge.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_bridge.c
+@@ -1313,4 +1313,217 @@
+ 	return ppe_bridge_mdb_member_del(pb, mdb, port);
+ }
+ 
++static int ppe_bridge_stp_state_set(struct ppe_bridge *pb,
++				    struct net_device *dev, u8 state)
++{
++	struct ppe_device *ppe_dev = pb->ppe_dev;
++	int port = ppe_bridge_port_id(dev);
++	enum ppe_stp_state stp_state;
++	int ret;
++
++	switch (state) {
++	case BR_STATE_DISABLED:
++		stp_state = PPE_STP_STATE_DISABLED;
++		break;
++	case BR_STATE_BLOCKING:
++	case BR_STATE_LISTENING:
++		stp_state = PPE_STP_STATE_BLOCKING;
++		break;
++	case BR_STATE_LEARNING:
++		stp_state = PPE_STP_STATE_LEARNING;
++		break;
++	case BR_STATE_FORWARDING:
++		stp_state = PPE_STP_STATE_FORWARDING;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	ret = ppe_port_stp_state_set(ppe_dev, port, stp_state);
++	if (ret)
++		return ret;
++
++	if (stp_state != PPE_STP_STATE_FORWARDING)
++		ret = ppe_fdb_port_flush(ppe_dev, port, false);
++
++	return ret;
++}
++
++static int ppe_bridge_flags_set(struct ppe_bridge *pb,
++				struct net_device *dev,
++				struct switchdev_brport_flags flags)
++{
++	struct ppe_device *ppe_dev = pb->ppe_dev;
++	int port = ppe_bridge_port_id(dev);
++	unsigned long old_flags;
++	int i, ret;
++
++	old_flags = pb->ports[port].flags;
++	pb->ports[port].flags &= ~flags.mask;
++	pb->ports[port].flags |= flags.val & flags.mask;
++
++	if (flags.mask & BR_LEARNING) {
++		ret = ppe_port_bridge_learning_set(ppe_dev, port,
++						   flags.val & BR_LEARNING);
++		if (ret) {
++			pb->ports[port].flags = old_flags;
++			return ret;
++		}
++	}
++
++	if (flags.mask & (BR_FLOOD | BR_MCAST_FLOOD | BR_BCAST_FLOOD)) {
++		for (i = 0; i < ARRAY_SIZE(pb->vsis); i++) {
++			if (!pb->vsis[i].br ||
++			    !(pb->vsis[i].members & BIT(port)))
++				continue;
++
++			ret = ppe_bridge_vsi_hw_update(pb, i);
++			if (ret)
++				goto rollback;
++		}
++	}
++
++	return 0;
++
++rollback:
++	pb->ports[port].flags = old_flags;
++	for (i = 0; i < ARRAY_SIZE(pb->vsis); i++) {
++		if (pb->vsis[i].br && (pb->vsis[i].members & BIT(port)))
++			ppe_bridge_vsi_hw_update(pb, i);
++	}
++	if (flags.mask & BR_LEARNING)
++		ppe_port_bridge_learning_set(ppe_dev, port,
++					     old_flags & BR_LEARNING);
++	return ret;
++}
++
++/* Apply the ageing time of the bridge to all its VSIs. Any value is
++ * honored, with the FDB synchronization interval as the effective
++ * granularity and lower bound.
++ */
++static int ppe_bridge_ageing_time_set(struct ppe_bridge *pb,
++				      struct net_device *dev,
++				      clock_t ageing_time)
++{
++	int port = ppe_bridge_port_id(dev);
++	struct net_device *br = pb->ports[port].bridge;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(pb->vsis); i++)
++		if (pb->vsis[i].br == br)
++			pb->vsis[i].ageing_time =
++				clock_t_to_jiffies(ageing_time);
++
++	return 0;
++}
++
++/* A port towards a multicast router must receive every group, fold it
++ * into the group entries of its bridge.
++ */
++static int ppe_bridge_mrouter_set(struct ppe_bridge *pb,
++				  struct net_device *dev, bool mrouter)
++{
++	int port = ppe_bridge_port_id(dev);
++	struct net_device *br = pb->ports[port].bridge;
++	struct ppe_bridge_mdb *mdb;
++	int bkt, ret;
++
++	if (pb->ports[port].mrouter == mrouter)
++		return 0;
++
++	pb->ports[port].mrouter = mrouter;
++
++	hash_for_each(pb->mdb_ht, bkt, mdb, node) {
++		if (pb->vsis[mdb->vsi].br != br)
++			continue;
++
++		ret = ppe_bridge_mdb_hw_update(pb, mdb);
++		if (ret)
++			goto rollback;
++	}
++
++	return 0;
++
++rollback:
++	pb->ports[port].mrouter = !mrouter;
++	hash_for_each(pb->mdb_ht, bkt, mdb, node) {
++		if (pb->vsis[mdb->vsi].br == br)
++			ppe_bridge_mdb_hw_update(pb, mdb);
++	}
++	return ret;
++}
++
++/* Multicast snooping was toggled. On disable the bridge floods all
++ * multicast, ignoring its MDB: drop the group entries of the bridge, so
++ * the hardware floods along the VSI bitmaps as well. The groups are
++ * reported again as membership builds back up after re-enabling.
++ */
++static int ppe_bridge_mc_disabled_set(struct ppe_bridge *pb,
++				      struct net_device *dev, bool disabled)
++{
++	int port = ppe_bridge_port_id(dev);
++	struct net_device *br = pb->ports[port].bridge;
++
++	if (!disabled)
++		return 0;
++
++	return ppe_bridge_mdb_purge(pb, br, -1);
++}
++
++static int ppe_bridge_attr_set(struct net_device *dev, const void *ctx,
++			       const struct switchdev_attr *attr,
++			       struct netlink_ext_ack *extack)
++{
++	struct edma_port_priv *port_priv = netdev_priv(dev);
++	struct ppe_bridge *pb = port_priv->ppe_port->ppe_dev->bridge;
++	int port = ppe_bridge_port_id(dev);
++	bool vlan_aware = pb->ports[port].vsi < 0;
++
++	if (ctx && ctx != &pb->ports[port])
++		return -EOPNOTSUPP;
++
++	if (!pb->ports[port].bridge)
++		return -EOPNOTSUPP;
++
++	switch (attr->id) {
++	case SWITCHDEV_ATTR_ID_PORT_STP_STATE:
++		return ppe_bridge_stp_state_set(pb, dev, attr->u.stp_state);
++	case SWITCHDEV_ATTR_ID_PORT_PRE_BRIDGE_FLAGS:
++		if (attr->u.brport_flags.mask & ~PPE_BRIDGE_SUPPORTED_FLAGS)
++			return -EINVAL;
++		return 0;
++	case SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS:
++		return ppe_bridge_flags_set(pb, dev, attr->u.brport_flags);
++	case SWITCHDEV_ATTR_ID_PORT_MROUTER:
++		return ppe_bridge_mrouter_set(pb, dev, attr->u.mrouter);
++	case SWITCHDEV_ATTR_ID_BRIDGE_MC_DISABLED:
++		return ppe_bridge_mc_disabled_set(pb, dev,
++						  attr->u.mc_disabled);
++	case SWITCHDEV_ATTR_ID_BRIDGE_AGEING_TIME:
++		return ppe_bridge_ageing_time_set(pb, dev,
++						  attr->u.ageing_time);
++	case SWITCHDEV_ATTR_ID_BRIDGE_VLAN_FILTERING:
++		if (attr->orig_dev != pb->ports[port].bridge)
++			return -EOPNOTSUPP;
++		if (attr->u.vlan_filtering == vlan_aware)
++			return 0;
++
++		NL_SET_ERR_MSG_MOD(extack,
++				   "Detach PPE bridge ports before changing VLAN filtering");
++		return -EBUSY;
++	case SWITCHDEV_ATTR_ID_BRIDGE_VLAN_PROTOCOL:
++		if (attr->orig_dev != pb->ports[port].bridge)
++			return -EOPNOTSUPP;
++		if (!vlan_aware ||
++		    attr->u.vlan_protocol == ETH_P_8021Q)
++			return 0;
++
++		NL_SET_ERR_MSG_MOD(extack,
++				   "PPE VLAN filtering requires the 802.1Q protocol");
++		return -EBUSY;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
+ }

@@ -1,0 +1,466 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: connect switchdev and bridge notifications
+
+Subscribe to bridge and FDB changes and balance notifier and workqueue
+lifetime with bridge setup and teardown.
+
+Split from:
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+  0502-net-ethernet-qualcomm-ppe-trap-bpdu-to-cpu.patch - [PATCH] net: ethernet: qualcomm: ppe: trap BPDUs to the CPU port
+  0503-net-ethernet-qualcomm-ppe-report-learned-fdb-to-bridge.patch - [PATCH] net: ethernet: qualcomm: ppe: report learned FDB entries to the bridge
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+  0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+
+Merged from:
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+  0502-net-ethernet-qualcomm-ppe-trap-bpdu-to-cpu.patch - [PATCH] net: ethernet: qualcomm: ppe: trap BPDUs to the CPU port
+  0503-net-ethernet-qualcomm-ppe-report-learned-fdb-to-bridge.patch - [PATCH] net: ethernet: qualcomm: ppe: report learned FDB entries to the bridge
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+  0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+
+Previous sources (0500-02-net-ppe-bridge-membership.patch):
+  Previous merged from (0500-02-net-ppe-bridge-membership.patch):
+    0500-02-net-ethernet-qualcomm-ppe-add-l2-bridge-config-helpers.patch
+    0500-03-net-ethernet-qualcomm-ppe-prepare-edma-for-bridge-offload.patch
+    0500-04-net-ethernet-qualcomm-ppe-add-switchdev-bridge-offload.patch
+
+Previous sources (0505-01-net-ppe-bridge-vlan-domains.patch):
+  Merged from:
+    0505-01-net-ethernet-qualcomm-ppe-add-vlan-config-helpers.patch
+    0505-02-net-ethernet-qualcomm-ppe-offload-vlan-aware-bridges.patch
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch):
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0677-net-ppe-mppe-bridge-vlan-nexthop.patch):
+  Merged from:
+    0677-net-ppe-mppe-bridge-vlan-nexthop.patch - net: ppe: encode MPPE bridge VLAN next hops
+    0690-net-ppe-validate-active-bridge-vlan-mode.patch - net: ethernet: qualcomm: ppe: validate active bridge VLAN mode
+  Previous split from (0677-net-ppe-mppe-bridge-vlan-nexthop.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Previous sources (0691-net-ppe-verify-bridge-vsi-retirement.patch):
+  Merged from:
+    0691-net-ppe-verify-bridge-vsi-retirement.patch - net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+    0693-net-ppe-preserve-mac-tx-across-bridge-detach.patch - net: ethernet: qualcomm: ppe: preserve MAC TX on bridge detach
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_bridge.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_bridge.c
+@@ -1526,4 +1526,404 @@
+ 	}
+ }
+ 
++static int ppe_bridge_netdev_event(struct notifier_block *nb,
++				   unsigned long event, void *ptr)
++{
++	struct ppe_bridge *pb = container_of(nb, struct ppe_bridge,
++					     netdev_nb);
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++	struct netdev_notifier_changeupper_info *info;
++	int ret = 0;
++
++	if (!edma_port_dev_check(dev))
++		return NOTIFY_DONE;
++
++	switch (event) {
++	case NETDEV_CHANGEUPPER:
++		info = ptr;
++		if (!netif_is_bridge_master(info->upper_dev))
++			break;
++
++		if (info->linking)
++			ret = ppe_bridge_port_join(pb, dev, info->upper_dev,
++						   netdev_notifier_info_to_extack(&info->info));
++		else
++			ppe_bridge_port_leave(pb, dev);
++		break;
++	}
++
++	return notifier_from_errno(ret);
++}
++
++static void ppe_bridge_fdb_work_fn(struct work_struct *work)
++{
++	struct ppe_bridge_fdb_work *fdb_work;
++	struct ppe_fdb_entry entry = {};
++	struct ppe_bridge *pb;
++	int port, vsi, ret;
++
++	fdb_work = container_of(work, struct ppe_bridge_fdb_work, work);
++	pb = fdb_work->pb;
++
++	rtnl_lock();
++
++	port = ppe_bridge_port_id(fdb_work->dev);
++
++	vsi = fdb_work->vsi;
++	/* The same domain may be in use by a different membership now. */
++	if (pb->vsis[vsi].fdb_cookie[port] != fdb_work->cookie)
++		goto out;
++
++	ether_addr_copy(entry.addr, fdb_work->addr);
++	entry.vsi = vsi;
++	entry.port = fdb_work->host_addr ? 0 : port;
++	entry.is_static = true;
++
++	if (fdb_work->event == SWITCHDEV_FDB_ADD_TO_DEVICE) {
++		ret = ppe_fdb_entry_add(pb->ppe_dev, &entry);
++		if (ret) {
++			netdev_dbg(fdb_work->dev,
++				   "failed to add FDB entry %pM: %d\n",
++				   fdb_work->addr, ret);
++			goto out;
++		}
++
++		if (fdb_work->notify_offloaded) {
++			struct switchdev_notifier_fdb_info info = {};
++
++			info.addr = fdb_work->addr;
++			info.vid = fdb_work->vid;
++			info.offloaded = true;
++			call_switchdev_notifiers(SWITCHDEV_FDB_OFFLOADED,
++						 fdb_work->dev, &info.info,
++						 NULL);
++		}
++	} else {
++		ppe_fdb_entry_del(pb->ppe_dev, &entry);
++	}
++out:
++	rtnl_unlock();
++	dev_put(fdb_work->dev);
++	kfree(fdb_work);
++}
++
++/* Decide what to do with an FDB event dispatched to a PPE port and
++ * queue the hardware update. Runs in atomic context.
++ *
++ * Entries of the port itself are learned and aged by the hardware,
++ * only entries added by the user are programmed. Entries reported for
++ * a software port of the bridge (@orig_dev, e.g. a wireless interface)
++ * or for the bridge itself are installed towards the CPU port, so
++ * known unicast to those destinations does not flood the VSI forever
++ * (assisted learning). Their removal follows the software bridge, of
++ * which the hardware knows nothing, so they are installed as static
++ * entries and deleted when the bridge ages them out.
++ */
++static int ppe_bridge_fdb_event(struct net_device *dev,
++				struct net_device *orig_dev,
++				unsigned long event, const void *ctx,
++				const struct switchdev_notifier_fdb_info *fdb_info)
++{
++	struct edma_port_priv *port_priv = netdev_priv(dev);
++	struct ppe_bridge *pb = port_priv->ppe_port->ppe_dev->bridge;
++	struct ppe_bridge_fdb_work *fdb_work;
++	struct net_device *br;
++	int port = ppe_bridge_port_id(dev);
++	bool host_addr;
++	u32 cookie;
++	u8 vsi;
++
++	if (ctx && ctx != &pb->ports[port])
++		return 0;
++
++	if (fdb_info->locked)
++		return 0;
++
++	if (fdb_info->is_local || dev != orig_dev)
++		host_addr = true;
++	else if (fdb_info->added_by_user)
++		host_addr = false;
++	else
++		return 0;
++
++	/* The switchdev FDB walk runs in RCU context. */
++	br = netif_is_bridge_master(orig_dev) ? orig_dev :
++		netdev_master_upper_dev_get_rcu(orig_dev);
++	if (!br)
++		return 0;
++
++	cookie = ppe_bridge_fdb_member_find(pb, br, port, fdb_info->vid, &vsi);
++	if (!cookie)
++		return 0;
++
++	fdb_work = kzalloc(sizeof(*fdb_work), GFP_ATOMIC);
++	if (!fdb_work)
++		return -ENOMEM;
++
++	INIT_WORK(&fdb_work->work, ppe_bridge_fdb_work_fn);
++	fdb_work->pb = pb;
++	fdb_work->dev = dev;
++	fdb_work->event = event;
++	ether_addr_copy(fdb_work->addr, fdb_info->addr);
++	fdb_work->vid = fdb_info->vid;
++	fdb_work->cookie = cookie;
++	fdb_work->vsi = vsi;
++	fdb_work->host_addr = host_addr;
++	fdb_work->notify_offloaded = !host_addr &&
++				     event == SWITCHDEV_FDB_ADD_TO_DEVICE;
++
++	dev_hold(dev);
++	queue_work(pb->fdb_wq, &fdb_work->work);
++
++	return 0;
++}
++
++static bool ppe_bridge_foreign_dev_check(const struct net_device *dev,
++					 const struct net_device *foreign_dev)
++{
++	const struct edma_port_priv *port_priv = netdev_priv(dev);
++	const struct edma_port_priv *foreign_priv;
++
++	/* The switchdev walk must find our bridge before it can replicate
++	 * a foreign port's FDB event to its PPE ports for assisted learning.
++	 */
++	if (netif_is_bridge_master(foreign_dev))
++		return netdev_master_upper_dev_get_rcu((struct net_device *)dev) != foreign_dev;
++
++	if (!edma_port_dev_check(foreign_dev))
++		return true;
++
++	foreign_priv = netdev_priv(foreign_dev);
++	return port_priv->ppe_port->ppe_dev != foreign_priv->ppe_port->ppe_dev;
++}
++
++static int ppe_bridge_switchdev_event(struct notifier_block *nb,
++				      unsigned long event, void *ptr)
++{
++	struct net_device *dev = switchdev_notifier_info_to_dev(ptr);
++	int ret;
++
++	switch (event) {
++	case SWITCHDEV_FDB_ADD_TO_DEVICE:
++	case SWITCHDEV_FDB_DEL_TO_DEVICE:
++		ret = switchdev_handle_fdb_event_to_device(dev, event, ptr,
++							   edma_port_dev_check,
++							   ppe_bridge_foreign_dev_check,
++							   ppe_bridge_fdb_event);
++		return notifier_from_errno(ret);
++	}
++
++	return NOTIFY_DONE;
++}
++
++static int ppe_bridge_obj_add(struct net_device *dev, const void *ctx,
++			      const struct switchdev_obj *obj,
++			      struct netlink_ext_ack *extack)
++{
++	struct edma_port_priv *port_priv = netdev_priv(dev);
++	struct ppe_bridge *pb = port_priv->ppe_port->ppe_dev->bridge;
++	int port = ppe_bridge_port_id(dev);
++
++	if (ctx && ctx != &pb->ports[port])
++		return -EOPNOTSUPP;
++
++	/* VLANs of the bridge device itself terminate at the CPU port,
++	 * which is a member of every VSI already. Host multicast joins
++	 * are covered the same way, the CPU port is in the bitmap of
++	 * every offloaded group.
++	 */
++	if (netif_is_bridge_master(obj->orig_dev))
++		return 0;
++
++	switch (obj->id) {
++	case SWITCHDEV_OBJ_ID_PORT_VLAN:
++		return ppe_bridge_port_vlan_add(pb, dev,
++						SWITCHDEV_OBJ_PORT_VLAN(obj),
++						extack);
++	case SWITCHDEV_OBJ_ID_PORT_MDB:
++		return ppe_bridge_port_mdb_add(pb, dev,
++					       SWITCHDEV_OBJ_PORT_MDB(obj));
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int ppe_bridge_obj_del(struct net_device *dev, const void *ctx,
++			      const struct switchdev_obj *obj)
++{
++	struct edma_port_priv *port_priv = netdev_priv(dev);
++	struct ppe_bridge *pb = port_priv->ppe_port->ppe_dev->bridge;
++	int port = ppe_bridge_port_id(dev);
++
++	if (ctx && ctx != &pb->ports[port])
++		return -EOPNOTSUPP;
++
++	if (netif_is_bridge_master(obj->orig_dev))
++		return 0;
++
++	switch (obj->id) {
++	case SWITCHDEV_OBJ_ID_PORT_VLAN:
++		return ppe_bridge_port_vlan_del(pb, dev,
++						SWITCHDEV_OBJ_PORT_VLAN(obj));
++	case SWITCHDEV_OBJ_ID_PORT_MDB:
++		return ppe_bridge_port_mdb_del(pb, dev,
++					       SWITCHDEV_OBJ_PORT_MDB(obj));
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int ppe_bridge_switchdev_blocking_event(struct notifier_block *nb,
++					       unsigned long event, void *ptr)
++{
++	struct net_device *dev = switchdev_notifier_info_to_dev(ptr);
++	int ret;
++
++	switch (event) {
++	case SWITCHDEV_PORT_OBJ_ADD:
++		ret = switchdev_handle_port_obj_add(dev, ptr,
++						    edma_port_dev_check,
++						    ppe_bridge_obj_add);
++		return notifier_from_errno(ret);
++	case SWITCHDEV_PORT_OBJ_DEL:
++		ret = switchdev_handle_port_obj_del(dev, ptr,
++						    edma_port_dev_check,
++						    ppe_bridge_obj_del);
++		return notifier_from_errno(ret);
++	case SWITCHDEV_PORT_ATTR_SET:
++		ret = switchdev_handle_port_attr_set(dev, ptr,
++						     edma_port_dev_check,
++						     ppe_bridge_attr_set);
++		return notifier_from_errno(ret);
++	}
++
++	return NOTIFY_DONE;
++}
++
++/**
++ * ppe_bridge_setup - Set up the bridge offload of the PPE ports
++ * @ppe_dev: PPE device
++ *
++ * Register the notifiers which offload the software bridging between
++ * the PPE port net devices to the PPE L2 bridge.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_bridge_setup(struct ppe_device *ppe_dev)
++{
++	const u8 bpdu_addr[ETH_ALEN] = { 0x01, 0x80, 0xc2, 0x00, 0x00, 0x00 };
++	struct ppe_bridge *pb;
++	int i, ret;
++
++	/* Trap BPDUs to the CPU port. Within a VSI they would otherwise
++	 * be flooded like any multicast, and a port in the blocking
++	 * state would not receive them at all, so spanning tree could
++	 * never break a loop between offloaded ports.
++	 */
++	ret = ppe_mac_trap_set(ppe_dev, 0, bpdu_addr);
++	if (ret)
++		return ret;
++
++	pb = kzalloc(struct_size(pb, ports, ppe_dev->num_ports),
++		     GFP_KERNEL);
++	if (!pb) {
++		ret = -ENOMEM;
++		goto err_trap;
++	}
++
++	pb->ppe_dev = ppe_dev;
++	for (i = 0; i < ppe_dev->num_ports; i++)
++		pb->ports[i].vsi = -1;
++
++	spin_lock_init(&pb->fdb_cookie_lock);
++	hash_init(pb->fdb_ht);
++	hash_init(pb->mdb_ht);
++	INIT_DELAYED_WORK(&pb->fdb_sync, ppe_bridge_fdb_sync_work);
++
++	pb->fdb_wq = alloc_ordered_workqueue("ppe_bridge_fdb", 0);
++	if (!pb->fdb_wq) {
++		ret = -ENOMEM;
++		goto err_free;
++	}
++
++	pb->netdev_nb.notifier_call = ppe_bridge_netdev_event;
++	ret = register_netdevice_notifier(&pb->netdev_nb);
++	if (ret)
++		goto err_wq;
++
++	pb->switchdev_nb.notifier_call = ppe_bridge_switchdev_event;
++	ret = register_switchdev_notifier(&pb->switchdev_nb);
++	if (ret)
++		goto err_netdev_nb;
++
++	pb->switchdev_blocking_nb.notifier_call = ppe_bridge_switchdev_blocking_event;
++	/* Reject unsupported bridge-wide mode changes before a DSA
++	 * member can apply them to its hardware.
++	 */
++	pb->switchdev_blocking_nb.priority = 1;
++	ret = register_switchdev_blocking_notifier(&pb->switchdev_blocking_nb);
++	if (ret)
++		goto err_switchdev_nb;
++
++	ppe_dev->bridge = pb;
++
++	return 0;
++
++err_switchdev_nb:
++	unregister_switchdev_notifier(&pb->switchdev_nb);
++err_netdev_nb:
++	unregister_netdevice_notifier(&pb->netdev_nb);
++err_wq:
++	destroy_workqueue(pb->fdb_wq);
++err_free:
++	kfree(pb);
++err_trap:
++	if (ppe_mac_trap_clear(ppe_dev, 0))
++		dev_err(ppe_dev->dev, "failed to clear BPDU trap\n");
++
++	return ret;
++}
++
++/**
++ * ppe_bridge_destroy - Tear down the bridge offload of the PPE ports
++ * @ppe_dev: PPE device
++ *
++ * Unregister the bridge offload notifiers. The PPE port net devices
++ * are already unregistered, which made them leave their bridges and
++ * release their offload state beforehand.
++ */
++void ppe_bridge_destroy(struct ppe_device *ppe_dev)
++{
++	struct ppe_bridge *pb = ppe_dev->bridge;
++	struct ppe_bridge_fdb *fdb;
++	struct hlist_node *tmp;
++	int bkt;
++
++	if (!pb)
++		return;
++
++	unregister_switchdev_blocking_notifier(&pb->switchdev_blocking_nb);
++	unregister_switchdev_notifier(&pb->switchdev_nb);
++	unregister_netdevice_notifier(&pb->netdev_nb);
++
++	/* Stop the FDB synchronization from rescheduling itself before
++	 * cancelling it, the flag is checked under RTNL.
++	 */
++	rtnl_lock();
++	pb->shutdown = true;
++	rtnl_unlock();
++	cancel_delayed_work_sync(&pb->fdb_sync);
++	destroy_workqueue(pb->fdb_wq);
++
++	hash_for_each_safe(pb->fdb_ht, bkt, tmp, fdb, node) {
++		hash_del(&fdb->node);
++		kfree(fdb);
++	}
++
++	ppe_bridge_mdb_purge(pb, NULL, -1);
++
++	if (ppe_mac_trap_clear(ppe_dev, 0))
++		dev_err(ppe_dev->dev, "failed to clear BPDU trap\n");
++	ppe_dev->bridge = NULL;
++	kfree(pb);
+ }

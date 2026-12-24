@@ -1,0 +1,482 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: manage STP state and hardware FDB operations
+
+Program port state, control MAC traps and manage verified FDB reads,
+writes and flushes.
+
+Split from:
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+  0502-net-ethernet-qualcomm-ppe-trap-bpdu-to-cpu.patch - [PATCH] net: ethernet: qualcomm: ppe: trap BPDUs to the CPU port
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch - [PATCH] net: ethernet: qualcomm: ppe: age out learned FDB entries
+  0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+  0620-net-ethernet-qualcomm-ppe-wait-for-FDB-results.patch - [PATCH] net: ethernet: qualcomm: ppe: wait for FDB results
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+
+Merged from:
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+  0502-net-ethernet-qualcomm-ppe-trap-bpdu-to-cpu.patch - [PATCH] net: ethernet: qualcomm: ppe: trap BPDUs to the CPU port
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch - [PATCH] net: ethernet: qualcomm: ppe: age out learned FDB entries
+  0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+  0620-net-ethernet-qualcomm-ppe-wait-for-FDB-results.patch - [PATCH] net: ethernet: qualcomm: ppe: wait for FDB results
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+
+Previous sources (0500-02-net-ppe-bridge-membership.patch):
+  Previous merged from (0500-02-net-ppe-bridge-membership.patch):
+    0500-02-net-ethernet-qualcomm-ppe-add-l2-bridge-config-helpers.patch
+    0500-03-net-ethernet-qualcomm-ppe-prepare-edma-for-bridge-offload.patch
+    0500-04-net-ethernet-qualcomm-ppe-add-switchdev-bridge-offload.patch
+
+Previous sources (0505-01-net-ppe-bridge-vlan-domains.patch):
+  Merged from:
+    0505-01-net-ethernet-qualcomm-ppe-add-vlan-config-helpers.patch
+    0505-02-net-ethernet-qualcomm-ppe-offload-vlan-aware-bridges.patch
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch):
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch):
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0691-net-ppe-verify-bridge-vsi-retirement.patch):
+  Merged from:
+    0691-net-ppe-verify-bridge-vsi-retirement.patch - net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+    0693-net-ppe-preserve-mac-tx-across-bridge-detach.patch - net: ethernet: qualcomm: ppe: preserve MAC TX on bridge detach
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_config.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_config.c
+@@ -2722,6 +2722,423 @@
+ 	return ret;
+ }
+ 
++/**
++ * ppe_port_stp_state_set - Set the spanning tree state of a PPE port
++ * @ppe_dev: PPE device
++ * @port: PPE port to configure
++ * @state: Spanning tree state
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_port_stp_state_set(struct ppe_device *ppe_dev, int port,
++			   enum ppe_stp_state state)
++{
++	u32 reg = PPE_CST_STATE_ADDR + PPE_CST_STATE_INC * port;
++
++	return regmap_update_bits(ppe_dev->regmap, reg,
++				  PPE_CST_STATE_PORT_STATE,
++				  FIELD_PREP(PPE_CST_STATE_PORT_STATE, state));
++}
++
++/**
++ * ppe_mac_trap_update - Update a reserved destination MAC trap
++ * @ppe_dev: PPE device
++ * @index: Index of the reserved MAC address and of its trap rule
++ * @addr: MAC address to trap when enabling the rule
++ * @enable: Enable the trap, or remove it when false
++ *
++ * Program the reserved MAC address table and a control packet rule to
++ * redirect matching packets to the CPU port from all ports, bypassing
++ * the ingress spanning tree state and VLAN filtering. Used to trap
++ * link-local protocol packets such as BPDUs, which must reach the CPU
++ * even on a port in the blocking state.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++static int ppe_mac_trap_update(struct ppe_device *ppe_dev, int index,
++			       const u8 *addr, bool enable)
++{
++	u32 rfdb_reg, app_reg, rfdb_old[2], app_old[3];
++	u32 rfdb_cfg[2] = {}, app_cfg[3] = {};
++	int ret, err;
++
++	if (index < 0 || index >= PPE_RFDB_TBL_ENTRIES ||
++	    index >= PPE_APP_CTRL_ENTRIES || (enable && !addr))
++		return -EINVAL;
++
++	rfdb_reg = PPE_RFDB_TBL_ADDR + PPE_RFDB_TBL_INC * index;
++	app_reg = PPE_APP_CTRL_ADDR + PPE_APP_CTRL_INC * index;
++	ret = regmap_bulk_read(ppe_dev->regmap, rfdb_reg, rfdb_old,
++			       ARRAY_SIZE(rfdb_old));
++	if (ret)
++		return ret;
++	ret = regmap_bulk_read(ppe_dev->regmap, app_reg, app_old,
++			       ARRAY_SIZE(app_old));
++	if (ret)
++		return ret;
++
++	if (enable) {
++		rfdb_cfg[0] = (u32)addr[2] << 24 | addr[3] << 16 |
++			      addr[4] << 8 | addr[5];
++		rfdb_cfg[1] = FIELD_PREP(PPE_RFDB_W1_MAC_ADDR_HI,
++					 addr[0] << 8 | addr[1]) |
++			      PPE_RFDB_W1_VALID;
++		app_cfg[0] = PPE_APP_CTRL_W0_VALID |
++			     PPE_APP_CTRL_W0_RFDB_INCLUDE |
++			     FIELD_PREP(PPE_APP_CTRL_W0_RFDB_BITMAP_LO,
++					index < 30 ? BIT(index) : 0);
++		app_cfg[1] = FIELD_PREP(PPE_APP_CTRL_W1_RFDB_BITMAP_HI,
++					index < 30 ? 0 : BIT(index - 30));
++		app_cfg[2] = PPE_APP_CTRL_W2_IN_VLAN_FLTR_BYP |
++			     PPE_APP_CTRL_W2_IN_STG_BYP |
++			     FIELD_PREP(PPE_APP_CTRL_W2_CMD,
++					PPE_ACTION_REDIRECT_TO_CPU);
++	}
++
++	/* Publish the application rule last and invalidate it first. */
++	if (!enable) {
++		ret = regmap_bulk_write(ppe_dev->regmap, app_reg, app_cfg,
++					ARRAY_SIZE(app_cfg));
++		if (ret)
++			return ret;
++	}
++	ret = regmap_bulk_write(ppe_dev->regmap, rfdb_reg, rfdb_cfg,
++				ARRAY_SIZE(rfdb_cfg));
++	if (!ret && enable)
++		ret = regmap_bulk_write(ppe_dev->regmap, app_reg, app_cfg,
++					ARRAY_SIZE(app_cfg));
++	if (!ret)
++		return 0;
++
++	/* Restore with the same invalidate-before-key ordering. */
++	err = regmap_bulk_write(ppe_dev->regmap, app_reg, app_cfg,
++				ARRAY_SIZE(app_cfg));
++	err |= regmap_bulk_write(ppe_dev->regmap, rfdb_reg, rfdb_old,
++				 ARRAY_SIZE(rfdb_old));
++	err |= regmap_bulk_write(ppe_dev->regmap, app_reg, app_old,
++				 ARRAY_SIZE(app_old));
++	if (err)
++		dev_err(ppe_dev->dev,
++			"failed to restore reserved MAC trap %d\n", index);
++	return ret;
++}
++
++int ppe_mac_trap_set(struct ppe_device *ppe_dev, int index, const u8 *addr)
++{
++	return ppe_mac_trap_update(ppe_dev, index, addr, true);
++}
++
++int ppe_mac_trap_clear(struct ppe_device *ppe_dev, int index)
++{
++	return ppe_mac_trap_update(ppe_dev, index, NULL, false);
++}
++
++/* Pack an FDB entry into the 3-word layout shared by the FDB table and
++ * the FDB operation data registers.
++ */
++static void ppe_fdb_entry_pack(const struct ppe_fdb_entry *entry, u32 *val)
++{
++	u32 dst_info;
++
++	if (entry->port_bitmap) {
++		dst_info = FIELD_PREP(PPE_FDB_DST_INFO_TYPE,
++				      PPE_FDB_DST_INFO_TYPE_PORT_BITMAP);
++		dst_info |= FIELD_PREP(PPE_FDB_DST_INFO_VALUE,
++				       entry->port_bitmap);
++	} else {
++		dst_info = FIELD_PREP(PPE_FDB_DST_INFO_TYPE,
++				      PPE_FDB_DST_INFO_TYPE_PORT_ID);
++		dst_info |= FIELD_PREP(PPE_FDB_DST_INFO_VALUE, entry->port);
++	}
++
++	val[0] = (u32)entry->addr[2] << 24 | entry->addr[3] << 16 |
++		 entry->addr[4] << 8 | entry->addr[5];
++	val[1] = FIELD_PREP(PPE_FDB_W1_MAC_ADDR_HI,
++			    entry->addr[0] << 8 | entry->addr[1]);
++	val[1] |= PPE_FDB_W1_ENTRY_VALID | PPE_FDB_W1_LOOKUP_VALID;
++	val[1] |= FIELD_PREP(PPE_FDB_W1_VSI, entry->vsi);
++	val[1] |= FIELD_PREP(PPE_FDB_W1_DST_INFO_LO,
++			     FIELD_GET(PPE_FDB_DST_INFO_LO, dst_info));
++	val[2] = FIELD_PREP(PPE_FDB_W2_DST_INFO_HI,
++			    FIELD_GET(PPE_FDB_DST_INFO_HI, dst_info));
++	val[2] |= FIELD_PREP(PPE_FDB_W2_SA_CMD, PPE_ACTION_FORWARD);
++	val[2] |= FIELD_PREP(PPE_FDB_W2_DA_CMD, PPE_ACTION_FORWARD);
++	val[2] |= FIELD_PREP(PPE_FDB_W2_HIT_AGE,
++			     entry->is_static ? PPE_FDB_HIT_AGE_STATIC :
++			     entry->age);
++}
++
++/* Unpack the 3-word layout of the FDB table and the FDB operation result
++ * data registers into an FDB entry. Entries with a port bitmap destination
++ * are reported with the invalid port PPE_FDB_PORT_NONE.
++ */
++static void ppe_fdb_entry_unpack(const u32 *val, struct ppe_fdb_entry *entry,
++				 bool *valid)
++{
++	u32 mac_hi, dst_info;
++
++	*valid = !!(val[1] & PPE_FDB_W1_ENTRY_VALID);
++	if (!*valid)
++		return;
++
++	mac_hi = FIELD_GET(PPE_FDB_W1_MAC_ADDR_HI, val[1]);
++	entry->addr[0] = mac_hi >> 8;
++	entry->addr[1] = mac_hi & 0xff;
++	entry->addr[2] = val[0] >> 24;
++	entry->addr[3] = (val[0] >> 16) & 0xff;
++	entry->addr[4] = (val[0] >> 8) & 0xff;
++	entry->addr[5] = val[0] & 0xff;
++
++	entry->vsi = FIELD_GET(PPE_FDB_W1_VSI, val[1]);
++
++	dst_info = FIELD_PREP(PPE_FDB_DST_INFO_LO,
++			      FIELD_GET(PPE_FDB_W1_DST_INFO_LO, val[1]));
++	dst_info |= FIELD_PREP(PPE_FDB_DST_INFO_HI,
++			       FIELD_GET(PPE_FDB_W2_DST_INFO_HI, val[2]));
++	if (FIELD_GET(PPE_FDB_DST_INFO_TYPE, dst_info) ==
++	    PPE_FDB_DST_INFO_TYPE_PORT_ID) {
++		entry->port = FIELD_GET(PPE_FDB_DST_INFO_VALUE, dst_info);
++		entry->port_bitmap = 0;
++	} else {
++		entry->port = PPE_FDB_PORT_NONE;
++		entry->port_bitmap = FIELD_GET(PPE_FDB_DST_INFO_VALUE,
++					       dst_info);
++	}
++
++	entry->age = FIELD_GET(PPE_FDB_W2_HIT_AGE, val[2]);
++	entry->is_static = entry->age == PPE_FDB_HIT_AGE_STATIC;
++}
++
++/* Issue a command to the FDB operation registers and wait for its result.
++ * Must be called with the FDB lock held.
++ */
++#define PPE_FDB_OP_RETRIES	1000
++
++static int ppe_fdb_op_issue(struct ppe_device *ppe_dev, u32 op_reg,
++			    u32 rslt_reg, u32 op_type, u32 op_mode, int index,
++			    u32 *result_data)
++{
++	u32 val, cmd_id, valid_count;
++	int i, ret;
++
++	cmd_id = ppe_dev->fdb_cmd_id;
++	ppe_dev->fdb_cmd_id = (cmd_id + 1) % 15;
++
++	val = FIELD_PREP(PPE_FDB_OP_CMD_ID, cmd_id);
++	val |= FIELD_PREP(PPE_FDB_OP_TYPE, op_type);
++	val |= FIELD_PREP(PPE_FDB_OP_HASH_BLOCK_BITMAP, 0x3);
++	val |= FIELD_PREP(PPE_FDB_OP_MODE, op_mode);
++	val |= FIELD_PREP(PPE_FDB_OP_ENTRY_INDEX, index);
++
++	ret = regmap_write(ppe_dev->regmap, op_reg, val);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < PPE_FDB_OP_RETRIES; i++) {
++		/* Reading the result register consumes the queue entry, so the
++		 * data must be captured first in the same polling pass.
++		 */
++		if (result_data) {
++			ret = regmap_bulk_read(ppe_dev->regmap,
++					       PPE_FDB_TBL_RD_OP_RSLT_DATA_ADDR,
++					       result_data, PPE_FDB_TBL_WORDS);
++			if (ret)
++				return ret;
++		}
++
++		ret = regmap_read(ppe_dev->regmap, rslt_reg, &val);
++		if (ret)
++			return ret;
++
++		valid_count = FIELD_GET(PPE_FDB_OP_RSLT_VALID_CNT, val);
++		if (valid_count && valid_count <= PPE_FDB_OP_FIFO_DEPTH &&
++		    FIELD_GET(PPE_FDB_OP_RSLT_CMD_ID, val) == cmd_id)
++			return val & PPE_FDB_OP_RSLT_FAIL ? -ENOENT : 0;
++
++		usleep_range(10, 20);
++	}
++
++	return -ETIMEDOUT;
++}
++
++/**
++ * ppe_fdb_entry_add - Add an entry to the PPE hardware FDB
++ * @ppe_dev: PPE device
++ * @entry: FDB entry to add
++ *
++ * Return: 0 on success, -ENOENT when all hash slots of the MAC address
++ * are occupied, other negative error code on failure.
++ */
++int ppe_fdb_entry_add(struct ppe_device *ppe_dev,
++		      const struct ppe_fdb_entry *entry)
++{
++	u32 val[PPE_FDB_TBL_WORDS];
++	int ret;
++
++	ppe_fdb_entry_pack(entry, val);
++
++	mutex_lock(&ppe_dev->fdb_lock);
++	ret = regmap_bulk_write(ppe_dev->regmap, PPE_FDB_TBL_OP_DATA_ADDR,
++				val, ARRAY_SIZE(val));
++	if (!ret)
++		ret = ppe_fdb_op_issue(ppe_dev, PPE_FDB_TBL_OP_ADDR,
++				       PPE_FDB_TBL_OP_RSLT_ADDR,
++				       PPE_FDB_OP_TYPE_ADD,
++				       PPE_FDB_OP_MODE_HASH, 0, NULL);
++	mutex_unlock(&ppe_dev->fdb_lock);
++
++	return ret;
++}
++
++/**
++ * ppe_fdb_entry_del - Delete an entry from the PPE hardware FDB
++ * @ppe_dev: PPE device
++ * @entry: FDB entry to delete, matched by MAC address and VSI
++ *
++ * Return: 0 on success, -ENOENT when no matching entry exists, other
++ * negative error code on failure.
++ */
++int ppe_fdb_entry_del(struct ppe_device *ppe_dev,
++		      const struct ppe_fdb_entry *entry)
++{
++	u32 val[PPE_FDB_TBL_WORDS];
++	int ret;
++
++	ppe_fdb_entry_pack(entry, val);
++
++	mutex_lock(&ppe_dev->fdb_lock);
++	ret = regmap_bulk_write(ppe_dev->regmap, PPE_FDB_TBL_OP_DATA_ADDR,
++				val, ARRAY_SIZE(val));
++	if (!ret)
++		ret = ppe_fdb_op_issue(ppe_dev, PPE_FDB_TBL_OP_ADDR,
++				       PPE_FDB_TBL_OP_RSLT_ADDR,
++				       PPE_FDB_OP_TYPE_DEL,
++				       PPE_FDB_OP_MODE_HASH, 0, NULL);
++	mutex_unlock(&ppe_dev->fdb_lock);
++
++	return ret;
++}
++
++/**
++ * ppe_fdb_entry_read - Read an entry of the PPE hardware FDB by index
++ * @ppe_dev: PPE device
++ * @index: Index into the FDB table
++ * @entry: Returned FDB entry, filled in when the entry is valid
++ * @valid: Returned validity of the FDB entry at the index
++ *
++ * Read entries through the read operation registers, which return an
++ * entry atomically with respect to concurrent hardware FDB learning and
++ * aging. Reading an invalid (empty) entry is not an error.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_fdb_entry_read(struct ppe_device *ppe_dev, int index,
++		       struct ppe_fdb_entry *entry, bool *valid)
++{
++	u32 val[PPE_FDB_TBL_WORDS] = {};
++	int ret;
++
++	*valid = false;
++
++	mutex_lock(&ppe_dev->fdb_lock);
++	ret = regmap_bulk_write(ppe_dev->regmap, PPE_FDB_TBL_RD_OP_DATA_ADDR,
++				val, ARRAY_SIZE(val));
++	if (ret)
++		goto out;
++
++	ret = ppe_fdb_op_issue(ppe_dev, PPE_FDB_TBL_RD_OP_ADDR,
++			       PPE_FDB_TBL_RD_OP_RSLT_ADDR,
++			       PPE_FDB_OP_TYPE_GET,
++			       PPE_FDB_OP_MODE_INDEX, index, val);
++	if (ret) {
++		/* The read of an invalid entry fails the operation. */
++		if (ret == -ENOENT)
++			ret = 0;
++		goto out;
++	}
++
++	ppe_fdb_entry_unpack(val, entry, valid);
++out:
++	mutex_unlock(&ppe_dev->fdb_lock);
++
++	return ret;
++}
++
++/* The FDB flush command of the hardware acts on the whole FDB including
++ * static entries, so scoped flushing is done by walking the FDB table
++ * and deleting the matching entries. Negative port or VSI matches any.
++ * May sleep, must be called from process context.
++ */
++static int ppe_fdb_flush(struct ppe_device *ppe_dev, int port, int vsi,
++			 bool static_too)
++{
++	struct ppe_fdb_entry entry;
++	bool valid;
++	int i, ret;
++
++	for (i = 0; i < PPE_FDB_TBL_ENTRIES; i++) {
++		ret = ppe_fdb_entry_read(ppe_dev, i, &entry, &valid);
++		if (ret)
++			return ret;
++
++		if (!valid ||
++		    (port >= 0 && entry.port != port) ||
++		    (vsi >= 0 && entry.vsi != vsi) ||
++		    (entry.is_static && !static_too))
++			continue;
++
++		ret = ppe_fdb_entry_del(ppe_dev, &entry);
++		if (ret && ret != -ENOENT)
++			return ret;
++	}
++
++	return 0;
++}
++
++/**
++ * ppe_fdb_port_flush - Flush entries of a port from the PPE FDB
++ * @ppe_dev: PPE device
++ * @port: PPE port to flush the FDB entries of
++ * @static_too: Flush static entries along with the dynamic ones
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_fdb_port_flush(struct ppe_device *ppe_dev, int port, bool static_too)
++{
++	return ppe_fdb_flush(ppe_dev, port, -1, static_too);
++}
++
++/**
++ * ppe_fdb_port_vsi_flush - Flush entries of a port in one VSI
++ * @ppe_dev: PPE device
++ * @port: PPE port to flush the FDB entries of
++ * @vsi: VSI to restrict the flush to
++ *
++ * Flush learned and static addresses when a port leaves a bridge VLAN.
++ * Deferred switchdev updates for the retired membership are obsolete.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_fdb_port_vsi_flush(struct ppe_device *ppe_dev, int port, int vsi)
++{
++	return ppe_fdb_flush(ppe_dev, port, vsi, true);
++}
++
++/**
++ * ppe_fdb_vsi_flush - Flush all entries of a VSI from the PPE FDB
++ * @ppe_dev: PPE device
++ * @vsi: VSI to flush the FDB entries of
++ *
++ * Flush dynamic and static entries of the VSI, including entries which
++ * point to the CPU port, when the VSI is released.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_fdb_vsi_flush(struct ppe_device *ppe_dev, int vsi)
++{
++	return ppe_fdb_flush(ppe_dev, -1, vsi, true);
++}
++
+ static int ppe_config_bm_threshold(struct ppe_device *ppe_dev, int bm_port_id,
+ 				   const struct ppe_bm_port_config port_cfg)
+ {

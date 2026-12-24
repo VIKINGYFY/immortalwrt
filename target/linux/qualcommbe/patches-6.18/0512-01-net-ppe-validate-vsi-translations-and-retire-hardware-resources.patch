@@ -1,0 +1,315 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: validate VSI translations and retire hardware resources
+
+Verify translation updates and synchronize hardware membership with the
+Linux bridge. Retain hardware forwarding for switched ingress traffic
+and leave CPU transmit destination selection with the bridge.
+
+Split from:
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+  0503-net-ethernet-qualcomm-ppe-report-learned-fdb-to-bridge.patch - [PATCH] net: ethernet: qualcomm: ppe: report learned FDB entries to the bridge
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0650-net-ethernet-qualcomm-ppe-program-dual-vlan-transactions.patch - [PATCH] net: ethernet: qualcomm: ppe: program dual-VLAN transactions
+  0675-net-ppe-offload-pppoe-over-qca4b-vlans.patch - [PATCH] net: ppe: offload PPPoE over QCA4B customer VLANs
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+  0692-net-ppe-assign-native-bridge-pvid-on-ingress.patch - [PATCH] net: qualcomm: ppe: assign the bridge PVID in ingress translation
+
+Merged from:
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+  0503-net-ethernet-qualcomm-ppe-report-learned-fdb-to-bridge.patch - [PATCH] net: ethernet: qualcomm: ppe: report learned FDB entries to the bridge
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0650-net-ethernet-qualcomm-ppe-program-dual-vlan-transactions.patch - [PATCH] net: ethernet: qualcomm: ppe: program dual-VLAN transactions
+  0675-net-ppe-offload-pppoe-over-qca4b-vlans.patch - [PATCH] net: ppe: offload PPPoE over QCA4B customer VLANs
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+  0692-net-ppe-assign-native-bridge-pvid-on-ingress.patch - [PATCH] net: qualcomm: ppe: assign the bridge PVID in ingress translation
+
+Previous sources (0500-02-net-ppe-bridge-membership.patch):
+  Previous merged from (0500-02-net-ppe-bridge-membership.patch):
+    0500-02-net-ethernet-qualcomm-ppe-add-l2-bridge-config-helpers.patch
+    0500-03-net-ethernet-qualcomm-ppe-prepare-edma-for-bridge-offload.patch
+    0500-04-net-ethernet-qualcomm-ppe-add-switchdev-bridge-offload.patch
+
+Previous sources (0505-01-net-ppe-bridge-vlan-domains.patch):
+  Merged from:
+    0505-01-net-ethernet-qualcomm-ppe-add-vlan-config-helpers.patch
+    0505-02-net-ethernet-qualcomm-ppe-offload-vlan-aware-bridges.patch
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0691-net-ppe-verify-bridge-vsi-retirement.patch):
+  Merged from:
+    0691-net-ppe-verify-bridge-vsi-retirement.patch - net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+    0693-net-ppe-preserve-mac-tx-across-bridge-detach.patch - net: ethernet: qualcomm: ppe: preserve MAC TX on bridge detach
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_bridge.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_bridge.c
+@@ -24,6 +24,7 @@
+ #include <linux/netdevice.h>
+ #include <linux/notifier.h>
+ #include <linux/rtnetlink.h>
++#include <linux/spinlock.h>
+ #include <linux/slab.h>
+ #include <linux/workqueue.h>
+ #include <net/switchdev.h>
+@@ -51,6 +52,7 @@
+  * allocated.
+  * @ageing_time: Ageing time of the bridge in jiffies, applied to the
+  * dynamic hardware FDB entries of the VSI.
++ * @fdb_cookie: Published membership identity per PPE port, or zero.
+  * @poisoned: Hardware teardown failed; never allocate this slot again.
+  */
+ struct ppe_bridge_vsi {
+@@ -62,6 +64,7 @@
+ 	int xlt_tagged;
+ 	int xlt_pvid;
+ 	unsigned long ageing_time;
++	u32 fdb_cookie[PPE_PORT_MAX];
+ 	bool poisoned;
+ };
+ 
+@@ -77,6 +80,7 @@
+  * @flags: Offloaded bridge port flags of the port.
+  * @mrouter: Port leads to a multicast router and is included in the
+  * bitmap of every offloaded multicast group of its bridge.
++ * @poisoned: The port's hardware bridge state could not be retired.
+  */
+ struct ppe_bridge_port {
+ 	struct net_device *bridge;
+@@ -85,6 +89,7 @@
+ 	u16 pvid;
+ 	unsigned long flags;
+ 	bool mrouter;
++	bool poisoned;
+ };
+ 
+ /* The bridge port flags the offload supports, matching the defaults of
+@@ -100,6 +105,8 @@
+  * @switchdev_nb: Notifier for atomic switchdev events (FDB).
+  * @switchdev_blocking_nb: Notifier for blocking switchdev events.
+  * @fdb_wq: Ordered workqueue processing the deferred FDB events.
++ * @fdb_cookie_lock: Protects publication and atomic lookup of membership.
++ * @next_fdb_cookie: Sequence for distinct port/VSI memberships.
+  * @fdb_sync: Delayed work synchronizing hardware-learned FDB entries
+  * to the bridge and aging them out, running while any port is
+  * offloaded.
+@@ -116,7 +123,8 @@
+  * All state is protected by RTNL: bridge join and leave events run
+  * under RTNL, and the deferred switchdev attribute events, the FDB
+  * work items and the FDB synchronization are processed under RTNL
+- * as well.
++ * as well. The cookie lock also lets the atomic FDB notifier read the
++ * identity of an active membership without taking RTNL.
+  */
+ struct ppe_bridge {
+ 	struct ppe_device *ppe_dev;
+@@ -124,6 +132,8 @@
+ 	struct notifier_block switchdev_nb;
+ 	struct notifier_block switchdev_blocking_nb;
+ 	struct workqueue_struct *fdb_wq;
++	spinlock_t fdb_cookie_lock; /* Active membership cookies */
++	u32 next_fdb_cookie;
+ 	struct delayed_work fdb_sync;
+ 	DECLARE_HASHTABLE(fdb_ht, 8);
+ 	DECLARE_HASHTABLE(mdb_ht, 6);
+@@ -172,6 +182,8 @@
+  * @event: SWITCHDEV_FDB_ADD_TO_DEVICE or SWITCHDEV_FDB_DEL_TO_DEVICE.
+  * @addr: MAC address of the FDB entry.
+  * @vid: VLAN ID of the FDB entry, 0 on VLAN-unaware bridges.
++ * @vsi: Hardware domain selected when the event was queued.
++ * @cookie: Identity of the port's membership in that domain.
+  * @host_addr: Entry points to the CPU port instead of the PPE port,
+  * used for the addresses of the bridge itself and for addresses on
+  * software ports of the bridge (assisted learning).
+@@ -183,7 +195,9 @@
+ 	struct net_device *dev;
+ 	unsigned long event;
+ 	unsigned char addr[ETH_ALEN];
++	u32 cookie;
+ 	u16 vid;
++	u8 vsi;
+ 	bool host_addr;
+ 	bool notify_offloaded;
+ };
+@@ -219,9 +233,9 @@
+ 
+ 	vsi = ppe_bridge_vsi_find(pb, br, vid);
+ 	if (vsi >= 0)
+-		return vsi;
++		return pb->vsis[vsi].poisoned ? -EIO : vsi;
+ 
+-	for (i = 0; i < ARRAY_SIZE(pb->vsis) - PPE_L3_VLAN_UPLINKS; i++) {
++	for (i = 0; i < ARRAY_SIZE(pb->vsis) - PPE_L3_RESERVED_VSIS; i++) {
+ 		if (pb->vsis[i].br || pb->vsis[i].poisoned)
+ 			continue;
+ 
+@@ -240,6 +254,68 @@
+ 	return -ENOSPC;
+ }
+ 
++/* A cookie only exists after the hardware membership is installed. The
++ * bridge and VID stay stable while any cookie of the VSI is published.
++ */
++static void ppe_bridge_fdb_member_set(struct ppe_bridge *pb, int vsi,
++				      int port, bool present)
++{
++	u32 cookie = 0;
++
++	spin_lock_bh(&pb->fdb_cookie_lock);
++	if (present) {
++		cookie = ++pb->next_fdb_cookie;
++		if (!cookie)
++			cookie = ++pb->next_fdb_cookie;
++	}
++	pb->vsis[vsi].fdb_cookie[port] = cookie;
++	spin_unlock_bh(&pb->fdb_cookie_lock);
++}
++
++static u32 ppe_bridge_fdb_member_find(struct ppe_bridge *pb,
++				      struct net_device *br, int port,
++				      u16 vid, u8 *vsi)
++{
++	u32 cookie = 0;
++	int i;
++
++	spin_lock_bh(&pb->fdb_cookie_lock);
++	for (i = 0; i < ARRAY_SIZE(pb->vsis); i++) {
++		struct ppe_bridge_vsi *v = &pb->vsis[i];
++
++		if (!v->fdb_cookie[port] || v->br != br || v->vid != vid)
++			continue;
++
++		cookie = v->fdb_cookie[port];
++		*vsi = i;
++		break;
++	}
++	spin_unlock_bh(&pb->fdb_cookie_lock);
++
++	return cookie;
++}
++
++/* Preserve the VSI number after an uncertain hardware transition. Park
++ * the datapath if possible even if some of its ingress keys still exist.
++ */
++static void ppe_bridge_vsi_quarantine(struct ppe_bridge *pb, int vsi, int err)
++{
++	struct ppe_bridge_vsi *v = &pb->vsis[vsi];
++	int ret;
++
++	if (v->poisoned)
++		return;
++
++	v->poisoned = true;
++	spin_lock_bh(&pb->fdb_cookie_lock);
++	memset(v->fdb_cookie, 0, sizeof(v->fdb_cookie));
++	spin_unlock_bh(&pb->fdb_cookie_lock);
++
++	ret = ppe_vsi_members_set(pb->ppe_dev, vsi, BIT(0), BIT(0), BIT(0), BIT(0));
++	dev_err(pb->ppe_dev->dev, "quarantined bridge VSI %d: error %d, park %d\n",
++		vsi, err, ret);
++}
++
+ /* Update the member and flood bitmaps of a VSI from its members and
+  * their bridge port flags. The CPU port is always a member and a flood
+  * target, so that packets without a hit on a hardware FDB entry reach
+@@ -250,6 +326,10 @@
+ 	unsigned int member, uuc, umc, bc;
+ 	int i;
+ 
++	if (pb->vsis[vsi].poisoned)
++		return ppe_vsi_members_set(pb->ppe_dev, vsi, BIT(0), BIT(0),
++					   BIT(0), BIT(0));
++
+ 	member = BIT(0) | pb->vsis[vsi].members;
+ 	uuc = BIT(0);
+ 	umc = BIT(0);
+@@ -290,7 +370,7 @@
+ 	int i, mode;
+ 
+ 	for (i = 0; i < pb->ppe_dev->num_ports; i++) {
+-		if (!v->vid)
++		if (!v->vid || !v->members)
+ 			mode = PPE_EG_VLAN_MODE_UNMODIFIED;
+ 		else if (i == 0)
+ 			mode = PPE_EG_VLAN_MODE_TAGGED;
+@@ -319,10 +399,11 @@
+ 	struct {
+ 		unsigned int bitmap;
+ 		int vid;
++		int new_cvid;
+ 		int *index;
+ 	} rules[2] = {
+-		{ v->members, v->vid, &v->xlt_tagged },
+-		{ v->pvids, -1, &v->xlt_pvid },
++		{ v->members, v->vid, -1, &v->xlt_tagged },
++		{ v->pvids, -1, v->vid, &v->xlt_pvid },
+ 	};
+ 	int i, idx, ret;
+ 
+@@ -351,14 +432,58 @@
+ 		if (idx < 0) {
+ 			idx = find_first_zero_bit(pb->xlt_used,
+ 						  PPE_XLT_RULE_TBL_ENTRIES -
+-						  PPE_L3_VLAN_UPLINKS);
++						  PPE_L3_RESERVED_VSIS);
+ 			if (idx >= PPE_XLT_RULE_TBL_ENTRIES -
+-				   PPE_L3_VLAN_UPLINKS)
++				   PPE_L3_RESERVED_VSIS)
+ 				return -ENOSPC;
++
++			/* Own the key before the first write. A failed
++			 * readback leaves it reserved until a verified clear.
++			 */
++			set_bit(idx, pb->xlt_used);
++			*rules[i].index = idx;
+ 		}
+ 
+ 		ret = ppe_ing_xlt_rule_set(pb->ppe_dev, idx, rules[i].bitmap,
+-					   rules[i].vid, vsi, false);
++					   false, -1, rules[i].vid, vsi,
++					   false, false, rules[i].new_cvid);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++/* Resync a VSI's hardware to its current software view - ingress
++ * translation rules, member configuration and egress tag mode. Used on
++ * the best-effort paths (port leave, VLAN delete, VLAN-add rollback)
++ * where the software state is already updated. All three are resynced
++ * together: a caller must not drop the egress update just because
++ * ppe_vsi_eg_mode_set happens to be a single atomic write today.
++ */
++static int ppe_bridge_vsi_resync(struct ppe_bridge *pb, int vsi)
++{
++	int ret;
++
++	ret = ppe_bridge_vsi_xlt_update(pb, vsi);
++	if (ret)
++		return ret;
++
++	ret = ppe_bridge_vsi_hw_update(pb, vsi);
++	if (ret)
++		return ret;
++
++	return ppe_bridge_vsi_eg_update(pb, vsi);
++}
++
++static void ppe_bridge_port_offload_mark_set(struct net_device *dev,
++					     bool offloaded)
++{
++	struct edma_port_priv *port_priv = netdev_priv(dev);
++
++	WRITE_ONCE(port_priv->br_offload, offloaded);
++}
++
+ 		if (ret)
+ 			return ret;
+ 

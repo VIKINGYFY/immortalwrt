@@ -1,0 +1,169 @@
+From: Luo Jie <quic_luoj@quicinc.com>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: expose scheduler and switch configuration interfaces
+
+Declare port scheduling, queue, VLAN and forwarding controls used by the
+controller and bridge code.
+
+Split from:
+  0326-02-net-ppe-scheduler-configuration.patch - [PATCH] net: ppe: provide scheduler configuration
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+  0502-net-ethernet-qualcomm-ppe-trap-bpdu-to-cpu.patch - [PATCH] net: ethernet: qualcomm: ppe: trap BPDUs to the CPU port
+  0504-net-ethernet-qualcomm-ppe-offload-bridge-port-flags.patch - [PATCH] net: ethernet: qualcomm: ppe: offload bridge port flags
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch - [PATCH] net: ethernet: qualcomm: ppe: age out learned FDB entries
+  0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+
+Merged from:
+  0326-02-net-ppe-scheduler-configuration.patch - [PATCH] net: ppe: provide scheduler configuration
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+  0502-net-ethernet-qualcomm-ppe-trap-bpdu-to-cpu.patch - [PATCH] net: ethernet: qualcomm: ppe: trap BPDUs to the CPU port
+  0504-net-ethernet-qualcomm-ppe-offload-bridge-port-flags.patch - [PATCH] net: ethernet: qualcomm: ppe: offload bridge port flags
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch - [PATCH] net: ethernet: qualcomm: ppe: age out learned FDB entries
+  0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+
+Previous sources (0326-02-net-ppe-scheduler-configuration.patch):
+  Split from:
+    0342-net-qualcomm-Update-IPQ9574-PPE-driver.patch - net: qualcomm: Update IPQ9574 PPE driver
+  Merged from:
+    0326-net-ethernet-qualcomm-Add-PPE-scheduler-config.patch - net: ethernet: qualcomm: Add PPE scheduler config
+    0342-net-qualcomm-Update-IPQ9574-PPE-driver.patch - net: qualcomm: Update IPQ9574 PPE driver
+
+Previous sources (0500-02-net-ppe-bridge-membership.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+  Previous merged from (0500-02-net-ppe-bridge-membership.patch):
+    0500-02-net-ethernet-qualcomm-ppe-add-l2-bridge-config-helpers.patch
+    0500-03-net-ethernet-qualcomm-ppe-prepare-edma-for-bridge-offload.patch
+    0500-04-net-ethernet-qualcomm-ppe-add-switchdev-bridge-offload.patch
+
+Previous sources (0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0502-net-ethernet-qualcomm-ppe-trap-bpdu-to-cpu.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0504-net-ethernet-qualcomm-ppe-offload-bridge-port-flags.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0505-01-net-ppe-bridge-vlan-domains.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+  Merged from:
+    0505-01-net-ethernet-qualcomm-ppe-add-vlan-config-helpers.patch
+    0505-02-net-ethernet-qualcomm-ppe-offload-vlan-aware-bridges.patch
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Signed-off-by: Luo Jie <quic_luoj@quicinc.com>
+Signed-off-by: Alexandru Gagniuc <mr.nuke.me@gmail.com>
+Signed-off-by: Balsam CHIHI <balsam.chihi@moment.tech>
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_config.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_config.h
+@@ -6,6 +6,7 @@
+ #ifndef __PPE_CONFIG_H__
+ #define __PPE_CONFIG_H__
+ 
++#include <linux/if_ether.h>
+ #include <linux/types.h>
+ 
+ #include "ppe.h"
+@@ -287,10 +288,84 @@
+ 	u8 hash_fin_outer[PPE_RSS_HASH_TUPLES];
+ };
+ 
++/**
++ * enum ppe_stp_state - PPE port spanning tree states.
++ * @PPE_STP_STATE_DISABLED: Ingress traffic is dropped, no learning.
++ * @PPE_STP_STATE_BLOCKING: Ingress traffic is dropped, no learning.
++ * @PPE_STP_STATE_LEARNING: Ingress traffic is dropped, SA learning happens.
++ * @PPE_STP_STATE_FORWARDING: Traffic is forwarded, SA learning happens.
++ */
++enum ppe_stp_state {
++	PPE_STP_STATE_DISABLED = 0,
++	PPE_STP_STATE_BLOCKING = 1,
++	PPE_STP_STATE_LEARNING = 2,
++	PPE_STP_STATE_FORWARDING = 3,
++};
++
++/* Destination port of FDB entries which do not point to a single port,
++ * such as entries with a port bitmap destination.
++ */
++#define PPE_FDB_PORT_NONE			0xff
++
++/**
++ * struct ppe_fdb_entry - PPE hardware FDB entry.
++ * @addr: MAC address.
++ * @vsi: VSI (bridge domain) the MAC address belongs to.
++ * @port: Destination PPE port of the MAC address, PPE_FDB_PORT_NONE
++ * when the destination is a port bitmap.
++ * @port_bitmap: Destination PPE port bitmap of the MAC address, used
++ * instead of @port when non-zero. Multicast addresses forward to all
++ * ports of their bitmap.
++ * @is_static: Entry is excluded from hardware aging.
++ * @age: Age value of a dynamic entry (PPE_FDB_HIT_AGE_*).
++ */
++struct ppe_fdb_entry {
++	u8 addr[ETH_ALEN];
++	u8 vsi;
++	u8 port;
++	unsigned int port_bitmap;
++	bool is_static;
++	u8 age;
++};
++
+ int ppe_hw_config(struct ppe_device *ppe_dev);
++int ppe_vsi_members_set(struct ppe_device *ppe_dev, int vsi,
++			unsigned int member_bitmap,
++			unsigned int uuc_bitmap,
++			unsigned int umc_bitmap,
++			unsigned int bc_bitmap);
++int ppe_port_vsi_set(struct ppe_device *ppe_dev, int port, int vsi);
++int ppe_vsi_eg_mode_set(struct ppe_device *ppe_dev, int vsi, u32 port_modes);
++int ppe_port_default_cvid_set(struct ppe_device *ppe_dev, int port, int vid);
++int ppe_port_vlan_ingress_filter_set(struct ppe_device *ppe_dev, int port,
++				     bool enable);
++int ppe_ing_xlt_rule_set(struct ppe_device *ppe_dev, int index,
++			 unsigned int port_bitmap, int vid, int vsi,
++			 bool strip_cvid);
++int ppe_ing_xlt_rule_clear(struct ppe_device *ppe_dev, int index);
++int ppe_port_bridge_txmac_set(struct ppe_device *ppe_dev, int port,
++			      bool enable);
++int ppe_port_bridge_learning_set(struct ppe_device *ppe_dev, int port,
++				 bool enable);
++int ppe_port_stp_state_set(struct ppe_device *ppe_dev, int port,
++			   enum ppe_stp_state state);
++int ppe_fdb_entry_add(struct ppe_device *ppe_dev,
++		      const struct ppe_fdb_entry *entry);
++int ppe_fdb_entry_del(struct ppe_device *ppe_dev,
++		      const struct ppe_fdb_entry *entry);
++int ppe_fdb_entry_read(struct ppe_device *ppe_dev, int index,
++		       struct ppe_fdb_entry *entry, bool *valid);
++int ppe_fdb_port_flush(struct ppe_device *ppe_dev, int port, bool static_too);
++int ppe_fdb_port_vsi_flush(struct ppe_device *ppe_dev, int port, int vsi);
++int ppe_fdb_vsi_flush(struct ppe_device *ppe_dev, int vsi);
++int ppe_mac_trap_set(struct ppe_device *ppe_dev, int index, const u8 *addr);
++int ppe_mac_trap_clear(struct ppe_device *ppe_dev, int index);
+ int ppe_queue_scheduler_set(struct ppe_device *ppe_dev,
+ 			    int node_id, bool flow_level, int port,
+ 			    struct ppe_scheduler_cfg scheduler_cfg);
++int ppe_queue_scheduler_get(struct ppe_device *ppe_dev,
++			    int node_id, bool flow_level, int *port,
++			    struct ppe_scheduler_cfg *scheduler_cfg);
+ int ppe_queue_ucast_base_set(struct ppe_device *ppe_dev,
+ 			     struct ppe_queue_ucast_dest queue_dst,
+ 			     int queue_base,

@@ -1,0 +1,800 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: own EDMA resources across controller teardown
+
+Track initialized interrupt, ring and port resources, spread completion
+IRQs and unwind the controller safely.
+
+Split from:
+  0642-01-net-ppe-edma-controller-resource-lifetime.patch - [PATCH] net: ppe: track the lifetime of EDMA controller resources
+  0663-net-ppe-direct-switch-transport.patch - [PATCH] net: ethernet: qualcomm: implement Direct Switch ring transport
+  0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+
+Merged from:
+  0642-01-net-ppe-edma-controller-resource-lifetime.patch - [PATCH] net: ppe: track the lifetime of EDMA controller resources
+  0663-net-ppe-direct-switch-transport.patch - [PATCH] net: ethernet: qualcomm: implement Direct Switch ring transport
+  0697-net-ethernet-qualcomm-ppe-spread-edma-tx-completion-irqs.patch - [PATCH] net: ethernet: qualcomm: ppe: spread EDMA Tx completion IRQs
+  0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+
+Previous sources (0642-01-net-ppe-edma-controller-resource-lifetime.patch):
+  Split from:
+    0642-net-ethernet-qualcomm-ppe-fix-edma-resource-lifecycle.patch - net: ethernet: qualcomm: ppe: fix EDMA resource lifecycle
+    0643-net-ethernet-qualcomm-ppe-bound-low-memory-rx-allocation.patch - net: ethernet: qualcomm: ppe: bound low-memory RX allocation
+  Merged from:
+    0642-net-ethernet-qualcomm-ppe-fix-edma-resource-lifecycle.patch - net: ethernet: qualcomm: ppe: fix EDMA resource lifecycle
+    0643-net-ethernet-qualcomm-ppe-bound-low-memory-rx-allocation.patch - net: ethernet: qualcomm: ppe: bound low-memory RX allocation
+
+Previous sources (0663-net-ppe-direct-switch-transport.patch):
+  Original-author: JiaY-shi <shi05275@163.com>
+  Merged from:
+    0663-net-ethernet-qualcomm-ppe-add-direct-switch-ring-transport.patch
+    0664-net-ethernet-qualcomm-ppe-coalesce-DS-index-retries.patch
+    0665-net-ethernet-qualcomm-ppe-wake-stalled-DS-refill.patch
+    0666-net-ethernet-qualcomm-ppe-expose-DS-availability.patch
+  Based on work by:
+    JiaY-shi <shi05275@163.com>
+  Link: https://git.codelinaro.org/clo/qsdk/oss/lklm/nss-dp/-/tree/23928147cfb6f55638cc0a27f700831623ed679c
+  Link: https://git.codelinaro.org/clo/qsdk/oss/lklm/nss-ppe/-/tree/d53eff24bf257a8bb1b2f68beb3aa06332bfd567
+
+Previous sources (0697-net-ethernet-qualcomm-ppe-spread-edma-tx-completion-irqs.patch):
+  Original-author: Alex Rau <alex@retroduction.org>
+  Link: https://github.com/openwrt/openwrt/pull/26741
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: Alex Rau <alex@retroduction.org>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/edma.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma.c
+@@ -7,17 +7,19 @@
+   */
+ 
+ #include <linux/clk.h>
++#include <linux/cpumask.h>
+ #include <linux/delay.h>
++#include <linux/interrupt.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/netdevice.h>
+ #include <linux/of_irq.h>
+-#include <linux/platform_device.h>
+ #include <linux/printk.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
+ 
+ #include "edma.h"
++#include "ppe_ds.h"
+ #include "edma_port.h"
+ #include "edma_cfg_tx.h"
+ #include "edma_cfg_rx.h"
+@@ -144,7 +146,7 @@
+ };
+ 
+ /* HW info for IPQ5332. */
+-static struct edma_hw_info ipq5332_hw_info = {
++struct edma_hw_info edma_ipq5332_hw_info = {
+ 	.rxfill = &ipq5332_rxfill_ring_info,
+ 	.rx = &ipq5332_rx_ring_info,
+ 	.tx = &ipq5332_tx_ring_info,
+@@ -155,7 +157,7 @@
+ };
+ 
+ /* HW info for IPQ9574. */
+-static struct edma_hw_info ipq9574_hw_info = {
++struct edma_hw_info edma_ipq9574_hw_info = {
+ 	.rxfill = &ipq9574_rxfill_ring_info,
+ 	.rx = &ipq9574_rx_ring_info,
+ 	.tx = &ipq9574_tx_ring_info,
+@@ -166,41 +168,55 @@
+ };
+ 
+ static int edma_clock_set_and_enable(struct device *dev,
+-				     const char *id, unsigned long rate)
++				     const char *id, unsigned long rate,
++				     struct clk **enabled_clk)
+ {
+ 	struct device_node *edma_np;
+ 	struct clk *clk = NULL;
+ 	int ret;
+ 
+ 	edma_np = of_get_child_by_name(dev->of_node, EDMA_NODE_NAME);
++	if (!edma_np)
++		return -ENODEV;
+ 
+ 	clk = devm_get_clk_from_child(dev, edma_np, id);
++	of_node_put(edma_np);
+ 	if (IS_ERR(clk)) {
+ 		dev_err(dev, "clk %s get failed\n", id);
+-		of_node_put(edma_np);
+ 		return PTR_ERR(clk);
+ 	}
+ 
+ 	ret = clk_set_rate(clk, rate);
+ 	if (ret) {
+ 		dev_err(dev, "set %lu rate for %s failed\n", rate, id);
+-		of_node_put(edma_np);
+ 		return ret;
+ 	}
+ 
+ 	ret = clk_prepare_enable(clk);
+ 	if (ret) {
+ 		dev_err(dev, "clk %s enable failed\n", id);
+-		of_node_put(edma_np);
+ 		return ret;
+ 	}
+ 
+-	of_node_put(edma_np);
++	*enabled_clk = clk;
+ 	dev_dbg(dev, "set %lu rate for %s\n", rate, id);
+ 
+ 	return 0;
+ }
+ 
++static void edma_clock_disable(void)
++{
++	if (edma_ctx->apb_clk) {
++		clk_disable_unprepare(edma_ctx->apb_clk);
++		edma_ctx->apb_clk = NULL;
++	}
++
++	if (edma_ctx->sys_clk) {
++		clk_disable_unprepare(edma_ctx->sys_clk);
++		edma_ctx->sys_clk = NULL;
++	}
++}
++
+ static int edma_clock_configure(void)
+ {
+ 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
+@@ -211,14 +227,16 @@
+ 	ppe_rate = ppe_dev->clk_rate;
+ 
+ 	ret = edma_clock_set_and_enable(dev, clock_name[EDMA_SYS_CLK],
+-					ppe_rate);
++					ppe_rate, &edma_ctx->sys_clk);
+ 	if (ret)
+ 		return ret;
+ 
+ 	ret = edma_clock_set_and_enable(dev, clock_name[EDMA_APB_CLK],
+-					ppe_rate);
+-	if (ret)
++					ppe_rate, &edma_ctx->apb_clk);
++	if (ret) {
++		edma_clock_disable();
+ 		return ret;
++	}
+ 
+ 	dev_dbg(dev, "EDMA clocks are configured\n");
+ 
+@@ -343,6 +361,15 @@
+ 	regmap_read(regmap, reg, &data);
+ 	misc_intr_status = data & edma_ctx->intr_info.intr_mask_misc;
+ 
++	if (misc_intr_status & (EDMA_MISC_AXI_RD_ERR_MASK |
++				EDMA_MISC_AXI_WR_ERR_MASK)) {
++		/* An AXI fault can remain asserted. Keep management and recovery
++		 * alive instead of livelocking the CPU in an unbounded error IRQ.
++		 */
++		regmap_write(regmap, EDMA_BASE_OFFSET + EDMA_REG_MISC_INT_MASK_ADDR, 0);
++		ppe_ds_dma_error(ppe_dev);
++	}
++
+ 	pr_debug("Received misc irq %d, status: %d\n", irq, misc_intr_status);
+ 
+ 	if (FIELD_GET(EDMA_MISC_AXI_RD_ERR_MASK, misc_intr_status)) {
+@@ -418,6 +445,56 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++static void edma_irq_names_free(void)
++{
++	struct edma_hw_info *hw_info = edma_ctx->hw_info;
++	u32 i;
++
++	if (edma_rxdesc_irq_name) {
++		for (i = 0; i < hw_info->rx->num_rings; i++)
++			kfree(edma_rxdesc_irq_name[i]);
++		kfree(edma_rxdesc_irq_name);
++		edma_rxdesc_irq_name = NULL;
++	}
++
++	if (edma_txcmpl_irq_name) {
++		for (i = 0; i < hw_info->txcmpl->num_rings; i++)
++			kfree(edma_txcmpl_irq_name[i]);
++		kfree(edma_txcmpl_irq_name);
++		edma_txcmpl_irq_name = NULL;
++	}
++}
++
++static void edma_irq_unregister(void)
++{
++	struct device *dev = edma_ctx->ppe_dev->dev;
++	u32 i;
++
++	if (edma_ctx->misc_irq_registered) {
++		synchronize_irq(edma_ctx->intr_info.intr_misc);
++		free_irq(edma_ctx->intr_info.intr_misc, dev);
++		edma_ctx->misc_irq_registered = false;
++	}
++
++	while (edma_ctx->rxdesc_irqs_registered) {
++		i = --edma_ctx->rxdesc_irqs_registered;
++		synchronize_irq(edma_ctx->intr_info.intr_rx[i]);
++		irq_update_affinity_hint(edma_ctx->intr_info.intr_rx[i], NULL);
++		free_irq(edma_ctx->intr_info.intr_rx[i],
++			 &edma_ctx->rx_rings[i]);
++	}
++
++	while (edma_ctx->txcmpl_irqs_registered) {
++		i = --edma_ctx->txcmpl_irqs_registered;
++		synchronize_irq(edma_ctx->intr_info.intr_txcmpl[i]);
++		irq_update_affinity_hint(edma_ctx->intr_info.intr_txcmpl[i], NULL);
++		free_irq(edma_ctx->intr_info.intr_txcmpl[i],
++			 &edma_ctx->txcmpl_rings[i]);
++	}
++
++	edma_irq_names_free();
++}
++
+ static int edma_irq_register(void)
+ {
+ 	struct edma_hw_info *hw_info = edma_ctx->hw_info;
+@@ -429,16 +506,18 @@
+ 	u32 i;
+ 
+ 	/* Request IRQ for TXCMPL rings. */
+-	edma_txcmpl_irq_name = kzalloc((sizeof(char *) * txcmpl->num_rings), GFP_KERNEL);
++	edma_txcmpl_irq_name =
++		kcalloc(txcmpl->num_rings, sizeof(char *), GFP_KERNEL);
+ 	if (!edma_txcmpl_irq_name)
+ 		return -ENOMEM;
+ 
+ 	for (i = 0; i < txcmpl->num_rings; i++) {
+-		edma_txcmpl_irq_name[i] = kzalloc((sizeof(char *) * EDMA_IRQ_NAME_SIZE),
+-						  GFP_KERNEL);
++		unsigned int cpu = i % num_possible_cpus();
++
++		edma_txcmpl_irq_name[i] = kzalloc(EDMA_IRQ_NAME_SIZE, GFP_KERNEL);
+ 		if (!edma_txcmpl_irq_name[i]) {
+ 			ret = -ENOMEM;
+-			goto txcmpl_ring_irq_name_alloc_fail;
++			goto irq_register_failed;
+ 		}
+ 
+ 		snprintf(edma_txcmpl_irq_name[i], EDMA_IRQ_NAME_SIZE, "txcmpl_%d",
+@@ -453,8 +532,14 @@
+ 		if (ret) {
+ 			pr_err("TXCMPL ring IRQ:%d request %d failed\n",
+ 			       edma_ctx->intr_info.intr_txcmpl[i], i);
+-			goto txcmpl_ring_intr_req_fail;
++			goto irq_register_failed;
+ 		}
++		edma_ctx->txcmpl_irqs_registered++;
++
++		/* Match the TX completion ring's netdev queue index. */
++		if (cpu < nr_cpu_ids && cpu_online(cpu))
++			irq_set_affinity_and_hint(edma_ctx->intr_info.intr_txcmpl[i],
++						  cpumask_of(cpu));
+ 
+ 		pr_debug("TXCMPL ring: %d IRQ:%d request success: %s\n",
+ 			 txcmpl->ring_start + i,
+@@ -463,22 +548,21 @@
+ 	}
+ 
+ 	/* Request IRQ for RXDESC rings. */
+-	edma_rxdesc_irq_name = kzalloc((sizeof(char *) * rx->num_rings),
+-				       GFP_KERNEL);
++	edma_rxdesc_irq_name =
++		kcalloc(rx->num_rings, sizeof(char *), GFP_KERNEL);
+ 	if (!edma_rxdesc_irq_name) {
+ 		ret = -ENOMEM;
+-		goto rxdesc_irq_name_alloc_fail;
++		goto irq_register_failed;
+ 	}
+ 
+ 	for (i = 0; i < rx->num_rings; i++) {
+-		edma_rxdesc_irq_name[i] = kzalloc((sizeof(char *) * EDMA_IRQ_NAME_SIZE),
+-						  GFP_KERNEL);
++		edma_rxdesc_irq_name[i] = kzalloc(EDMA_IRQ_NAME_SIZE, GFP_KERNEL);
+ 		if (!edma_rxdesc_irq_name[i]) {
+ 			ret = -ENOMEM;
+-			goto rxdesc_ring_irq_name_alloc_fail;
++			goto irq_register_failed;
+ 		}
+ 
+-		snprintf(edma_rxdesc_irq_name[i], 20, "rxdesc_%d",
++		snprintf(edma_rxdesc_irq_name[i], EDMA_IRQ_NAME_SIZE, "rxdesc_%d",
+ 			 rx->ring_start + i);
+ 
+ 		irq_set_status_flags(edma_ctx->intr_info.intr_rx[i], IRQ_DISABLE_UNLAZY);
+@@ -490,8 +574,9 @@
+ 		if (ret) {
+ 			pr_err("RXDESC ring IRQ:%d request failed\n",
+ 			       edma_ctx->intr_info.intr_rx[i]);
+-			goto rx_desc_ring_intr_req_fail;
++			goto irq_register_failed;
+ 		}
++		edma_ctx->rxdesc_irqs_registered++;
+ 
+ 		/* Each Rx desc ring serves the PPE queues of one core (see
+ 		 * edma_cfg_rx_rps_hash_map()), so steer its interrupt to that
+@@ -513,36 +598,14 @@
+ 	if (ret) {
+ 		pr_err("MISC IRQ:%d request failed\n",
+ 		       edma_ctx->intr_info.intr_misc);
+-		goto misc_intr_req_fail;
++		goto irq_register_failed;
+ 	}
++	edma_ctx->misc_irq_registered = true;
+ 
+ 	return 0;
+ 
+-misc_intr_req_fail:
+-	/* Free IRQ for RXDESC rings */
+-	for (i = 0; i < rx->num_rings; i++) {
+-		synchronize_irq(edma_ctx->intr_info.intr_rx[i]);
+-		irq_update_affinity_hint(edma_ctx->intr_info.intr_rx[i], NULL);
+-		free_irq(edma_ctx->intr_info.intr_rx[i],
+-			 (void *)&edma_ctx->rx_rings[i]);
+-	}
+-rx_desc_ring_intr_req_fail:
+-	for (i = 0; i < rx->num_rings; i++)
+-		kfree(edma_rxdesc_irq_name[i]);
+-rxdesc_ring_irq_name_alloc_fail:
+-	kfree(edma_rxdesc_irq_name);
+-rxdesc_irq_name_alloc_fail:
+-	for (i = 0; i < txcmpl->num_rings; i++) {
+-		synchronize_irq(edma_ctx->intr_info.intr_txcmpl[i]);
+-		free_irq(edma_ctx->intr_info.intr_txcmpl[i],
+-			 (void *)&edma_ctx->txcmpl_rings[i]);
+-	}
+-txcmpl_ring_intr_req_fail:
+-	for (i = 0; i < txcmpl->num_rings; i++)
+-		kfree(edma_txcmpl_irq_name[i]);
+-txcmpl_ring_irq_name_alloc_fail:
+-	kfree(edma_txcmpl_irq_name);
+-
++irq_register_failed:
++	edma_irq_unregister();
+ 	return ret;
+ }
+ 
+@@ -554,88 +617,95 @@
+ 	struct edma_ring_info *rx = hw_info->rx;
+ 	char edma_irq_name[EDMA_IRQ_NAME_SIZE];
+ 	struct device *dev = ppe_dev->dev;
+-	struct platform_device *pdev;
+ 	struct device_node *edma_np;
++	int ret;
+ 	u32 i;
+ 
+-	pdev = to_platform_device(dev);
+ 	edma_np = of_get_child_by_name(dev->of_node, EDMA_NODE_NAME);
++	if (!edma_np)
++		return -ENODEV;
++
+ 	edma_ctx->intr_info.intr_txcmpl = kzalloc((sizeof(*edma_ctx->intr_info.intr_txcmpl) *
+ 						  txcmpl->num_rings), GFP_KERNEL);
+ 	if (!edma_ctx->intr_info.intr_txcmpl) {
+-		of_node_put(edma_np);
+-		return -ENOMEM;
++		ret = -ENOMEM;
++		goto irq_configure_failed;
+ 	}
+ 
+ 	/* Get TXCMPL rings IRQ numbers. */
+ 	for (i = 0; i < txcmpl->num_rings; i++) {
+ 		snprintf(edma_irq_name, sizeof(edma_irq_name), "txcmpl_%d",
+ 			 txcmpl->ring_start + i);
+-		edma_ctx->intr_info.intr_txcmpl[i] = of_irq_get_byname(edma_np, edma_irq_name);
+-		if (edma_ctx->intr_info.intr_txcmpl[i] < 0) {
++		ret = of_irq_get_byname(edma_np, edma_irq_name);
++		if (ret < 0) {
+ 			dev_err(dev, "%s: txcmpl_info.intr[%u] irq get failed\n",
+ 				edma_np->name, i);
+-			of_node_put(edma_np);
+-			kfree(edma_ctx->intr_info.intr_txcmpl);
+-			return edma_ctx->intr_info.intr_txcmpl[i];
++			goto irq_configure_failed;
+ 		}
++		edma_ctx->intr_info.intr_txcmpl[i] = ret;
+ 
+-		dev_dbg(dev, "%s: intr_info.intr_txcmpl[%u] = %u\n",
++		dev_dbg(dev, "%s: intr_info.intr_txcmpl[%u] = %d\n",
+ 			edma_np->name, i, edma_ctx->intr_info.intr_txcmpl[i]);
+ 	}
+ 
+ 	edma_ctx->intr_info.intr_rx = kzalloc((sizeof(*edma_ctx->intr_info.intr_rx) *
+ 					      rx->num_rings), GFP_KERNEL);
+ 	if (!edma_ctx->intr_info.intr_rx) {
+-		of_node_put(edma_np);
+-		kfree(edma_ctx->intr_info.intr_txcmpl);
+-		return -ENOMEM;
++		ret = -ENOMEM;
++		goto irq_configure_failed;
+ 	}
+ 
+ 	/* Get RXDESC rings IRQ numbers. */
+ 	for (i = 0; i < rx->num_rings; i++) {
+ 		snprintf(edma_irq_name, sizeof(edma_irq_name), "rxdesc_%d",
+ 			 rx->ring_start + i);
+-		edma_ctx->intr_info.intr_rx[i] = of_irq_get_byname(edma_np, edma_irq_name);
+-		if (edma_ctx->intr_info.intr_rx[i] < 0) {
++		ret = of_irq_get_byname(edma_np, edma_irq_name);
++		if (ret < 0) {
+ 			dev_err(dev, "%s: rx_queue_map_info.intr[%u] irq get failed\n",
+ 				edma_np->name, i);
+-			of_node_put(edma_np);
+-			kfree(edma_ctx->intr_info.intr_rx);
+-			kfree(edma_ctx->intr_info.intr_txcmpl);
+-			return edma_ctx->intr_info.intr_rx[i];
++			goto irq_configure_failed;
+ 		}
++		edma_ctx->intr_info.intr_rx[i] = ret;
+ 
+-		dev_dbg(dev, "%s: intr_info.intr_rx[%u] = %u\n",
++		dev_dbg(dev, "%s: intr_info.intr_rx[%u] = %d\n",
+ 			edma_np->name, i, edma_ctx->intr_info.intr_rx[i]);
+ 	}
+ 
+ 	/* Get misc IRQ number. */
+-	edma_ctx->intr_info.intr_misc = of_irq_get_byname(edma_np, "misc");
+-	if (edma_ctx->intr_info.intr_misc < 0) {
++	ret = of_irq_get_byname(edma_np, "misc");
++	if (ret < 0) {
+ 		dev_err(dev, "%s: misc_intr irq get failed\n", edma_np->name);
+-		of_node_put(edma_np);
+-		kfree(edma_ctx->intr_info.intr_rx);
+-		kfree(edma_ctx->intr_info.intr_txcmpl);
+-		return edma_ctx->intr_info.intr_misc;
++		goto irq_configure_failed;
+ 	}
++	edma_ctx->intr_info.intr_misc = ret;
+ 
+-	of_node_put(edma_np);
+-
+-	dev_dbg(dev, "%s: misc IRQ:%u\n", edma_np->name,
++	dev_dbg(dev, "%s: misc IRQ:%d\n", edma_np->name,
+ 		edma_ctx->intr_info.intr_misc);
++	of_node_put(edma_np);
+ 
+ 	return 0;
++
++irq_configure_failed:
++	of_node_put(edma_np);
++	kfree(edma_ctx->intr_info.intr_rx);
++	edma_ctx->intr_info.intr_rx = NULL;
++	kfree(edma_ctx->intr_info.intr_txcmpl);
++	edma_ctx->intr_info.intr_txcmpl = NULL;
++	return ret;
+ }
+ 
+ static int edma_alloc_rings(void)
+ {
+-	if (edma_cfg_tx_rings_alloc()) {
++	int ret;
++
++	ret = edma_cfg_tx_rings_alloc();
++	if (ret) {
+ 		pr_err("Error in allocating Tx rings\n");
+-		return -ENOMEM;
++		return ret;
+ 	}
+ 
+-	if (edma_cfg_rx_rings_alloc()) {
++	ret = edma_cfg_rx_rings_alloc();
++	if (ret) {
+ 		pr_err("Error in allocating Rx rings\n");
+ 		goto rx_rings_alloc_fail;
+ 	}
+@@ -645,7 +715,7 @@
+ rx_rings_alloc_fail:
+ 	edma_cfg_tx_rings_cleanup();
+ 
+-	return -ENOMEM;
++	return ret;
+ }
+ 
+ static int edma_hw_reset(void)
+@@ -654,19 +724,26 @@
+ 	struct device *dev = ppe_dev->dev;
+ 	struct reset_control *edma_hw_rst;
+ 	struct device_node *edma_np;
++	int ret;
+ 
+ 	edma_np = of_get_child_by_name(dev->of_node, EDMA_NODE_NAME);
++	if (!edma_np)
++		return -ENODEV;
++
+ 	edma_hw_rst = of_reset_control_array_get_exclusive(edma_np);
+ 	if (IS_ERR(edma_hw_rst)) {
+-		of_node_put(edma_np);
+-		return PTR_ERR(edma_hw_rst);
++		ret = PTR_ERR(edma_hw_rst);
++		goto reset_failed;
+ 	}
+ 
+-	/* 100ms delay is required by hardware to reset EDMA. */
+-	reset_control_assert(edma_hw_rst);
++	ret = reset_control_assert(edma_hw_rst);
++	if (ret)
++		goto reset_control_failed;
+ 	fsleep(100);
+ 
+-	reset_control_deassert(edma_hw_rst);
++	ret = reset_control_deassert(edma_hw_rst);
++	if (ret)
++		goto reset_control_failed;
+ 	fsleep(100);
+ 
+ 	reset_control_put(edma_hw_rst);
+@@ -675,6 +752,12 @@
+ 	of_node_put(edma_np);
+ 
+ 	return 0;
++
++reset_control_failed:
++	reset_control_put(edma_hw_rst);
++reset_failed:
++	of_node_put(edma_np);
++	return ret;
+ }
+ 
+ static int edma_hw_configure(void)
+@@ -702,7 +785,7 @@
+ 	}
+ 
+ 	/* Allocate memory for netdevices. */
+-	edma_ctx->netdev_arr = kzalloc((sizeof(**edma_ctx->netdev_arr) *
++	edma_ctx->netdev_arr = kzalloc((sizeof(*edma_ctx->netdev_arr) *
+ 					 hw_info->max_ports),
+ 					 GFP_KERNEL);
+ 	if (!edma_ctx->netdev_arr)
+@@ -761,13 +844,13 @@
+ 	reg = EDMA_BASE_OFFSET + EDMA_REG_DMAR_CTRL_ADDR;
+ 	ret = regmap_write(regmap, reg, data);
+ 	if (ret)
+-		return ret;
++		goto edma_cfg_rx_rings_failed;
+ 
+ 	data = EDMA_TX_TIMEOUT_THRESH_VAL;
+ 	reg = EDMA_BASE_OFFSET + EDMA_REG_TX_TIMEOUT_THRESH_ADDR;
+ 	ret = regmap_write(regmap, reg, data);
+ 	if (ret)
+-		return ret;
++		goto edma_cfg_rx_rings_failed;
+ 
+ 	/* Set Miscellaneous error interrupt mask. */
+ 	data = EDMA_MISC_AXI_RD_ERR_MASK |
+@@ -791,7 +874,7 @@
+ 	reg = EDMA_BASE_OFFSET + EDMA_REG_PORT_CTRL_ADDR;
+ 	ret = regmap_write(regmap, reg, data);
+ 	if (ret)
+-		return ret;
++		goto edma_port_enable_failed;
+ 
+ 	ret = (int)edma_configure_ucast_prio_map_tbl();
+ 	if (ret) {
+@@ -807,24 +890,64 @@
+ 		goto edma_cfg_rx_rps_hash_map_failed;
+ 	}
+ 
++	edma_ctx->hw_configured = true;
+ 	return 0;
+ 
+ edma_cfg_rx_rps_hash_map_failed:
+ configure_ucast_prio_map_tbl_failed:
+-	edma_cfg_rx_napi_disable();
+-	edma_cfg_rx_napi_delete();
++	regmap_write(regmap, EDMA_BASE_OFFSET + EDMA_REG_PORT_CTRL_ADDR, 0);
++edma_port_enable_failed:
+ 	edma_cfg_rx_rings_disable();
++	edma_cfg_rx_napi_delete();
+ edma_cfg_rx_rings_failed:
+ 	edma_cfg_tx_rings_cleanup();
+ 	edma_cfg_rx_rings_cleanup();
+ edma_alloc_rings_failed:
+ 	free_netdev(edma_ctx->dummy_dev);
++	edma_ctx->dummy_dev = NULL;
+ dummy_dev_alloc_failed:
+ 	kfree(edma_ctx->netdev_arr);
++	edma_ctx->netdev_arr = NULL;
+ 
+ 	return ret;
+ }
+ 
++/* Stop shared RX before any port netdev or per-port statistics are freed.
++ * Port teardown still owns TX NAPI, which ndo_stop disables exactly once.
++ */
++void edma_quiesce(void)
++{
++	struct regmap *regmap = edma_ctx->ppe_dev->regmap;
++	u32 i;
++
++	if (!edma_ctx->hw_configured)
++		return;
++
++	regmap_write(regmap, EDMA_BASE_OFFSET + EDMA_REG_PORT_CTRL_ADDR, 0);
++	for (i = 1; i <= edma_ctx->hw_info->max_ports; i++)
++		edma_cfg_tx_disable_interrupts(i);
++	edma_cfg_rx_disable_interrupts();
++	edma_disable_misc_interrupt();
++	edma_cfg_rx_rings_disable();
++	edma_cfg_rx_napi_disable();
++}
++
++static void edma_hw_destroy(void)
++{
++	if (!edma_ctx->hw_configured)
++		return;
++
++	edma_quiesce();
++	edma_cfg_rx_napi_delete();
++	edma_cfg_rx_rings_cleanup();
++	edma_cfg_tx_rings_cleanup();
++	free_netdev(edma_ctx->dummy_dev);
++	edma_ctx->dummy_dev = NULL;
++	kfree(edma_ctx->netdev_arr);
++	edma_ctx->netdev_arr = NULL;
++	edma_ctx->hw_configured = false;
++}
++
+ /**
+  * edma_destroy - EDMA Destroy.
+  * @ppe_dev: PPE device
+@@ -833,57 +956,35 @@
+  */
+ void edma_destroy(struct ppe_device *ppe_dev)
+ {
+-	struct edma_hw_info *hw_info = edma_ctx->hw_info;
+-	struct edma_ring_info *txcmpl = hw_info->txcmpl;
+-	struct edma_ring_info *rx = hw_info->rx;
++	struct edma_hw_info *hw_info;
+ 	u32 i;
+ 
++	if (WARN_ON_ONCE(!edma_ctx || edma_ctx->ppe_dev != ppe_dev))
++		return;
++
++	hw_info = edma_ctx->hw_info;
++
+ 	if (edma_ctx->rx_rps_ctl_table_hdr) {
+ 		unregister_sysctl_table(edma_ctx->rx_rps_ctl_table_hdr);
+ 		edma_ctx->rx_rps_ctl_table_hdr = NULL;
+ 	}
+ 
+-	for (i = 1; i <= hw_info->max_ports; i++)
+-		edma_cfg_tx_disable_interrupts(i);
+-
+-	edma_cfg_rx_disable_interrupts();
+-	edma_disable_misc_interrupt();
+-
+-	/* Free IRQ for Tx cmpl rings. */
+-	for (i = 0; i < txcmpl->num_rings; i++) {
+-		synchronize_irq(edma_ctx->intr_info.intr_txcmpl[i]);
++	if (edma_ctx->hw_configured) {
++		for (i = 1; i <= hw_info->max_ports; i++)
++			edma_cfg_tx_disable_interrupts(i);
+ 
+-		free_irq(edma_ctx->intr_info.intr_txcmpl[i],
+-			 (void *)&edma_ctx->txcmpl_rings[i]);
+-		kfree(edma_txcmpl_irq_name[i]);
++		edma_cfg_rx_disable_interrupts();
++		edma_disable_misc_interrupt();
+ 	}
+-	kfree(edma_txcmpl_irq_name);
+-
+-	/* Free IRQ for Rx DESC rings */
+-	for (i = 0; i < rx->num_rings; i++) {
+-		synchronize_irq(edma_ctx->intr_info.intr_rx[i]);
+-		irq_update_affinity_hint(edma_ctx->intr_info.intr_rx[i], NULL);
+-		free_irq(edma_ctx->intr_info.intr_rx[i],
+-			 (void *)&edma_ctx->rx_rings[i]);
+-		kfree(edma_rxdesc_irq_name[i]);
+-	}
+-	kfree(edma_rxdesc_irq_name);
+-
+-	/* Free Misc IRQ */
+-	synchronize_irq(edma_ctx->intr_info.intr_misc);
+-	free_irq(edma_ctx->intr_info.intr_misc, (void *)(ppe_dev->dev));
+ 
++	edma_irq_unregister();
+ 	kfree(edma_ctx->intr_info.intr_rx);
++	edma_ctx->intr_info.intr_rx = NULL;
+ 	kfree(edma_ctx->intr_info.intr_txcmpl);
+-
+-	edma_cfg_rx_napi_disable();
+-	edma_cfg_rx_napi_delete();
+-	edma_cfg_rx_rings_disable();
+-	edma_cfg_rx_rings_cleanup();
+-	edma_cfg_tx_rings_cleanup();
+-
+-	free_netdev(edma_ctx->dummy_dev);
+-	kfree(edma_ctx->netdev_arr);
++	edma_ctx->intr_info.intr_txcmpl = NULL;
++	edma_hw_destroy();
++	edma_err_stats_free();
++	edma_clock_disable();
+ }
+ 
+ /* EDMA Rx RPS core sysctl table */
+@@ -914,15 +1015,14 @@
+ 	if (!edma_ctx)
+ 		return -ENOMEM;
+ 
+-	if (of_device_is_compatible(dev->of_node, "qcom,ipq5332-ppe"))
+-		edma_ctx->hw_info = &ipq5332_hw_info;
+-	else
+-		edma_ctx->hw_info = &ipq9574_hw_info;
++	edma_ctx->hw_info = ppe_dev->variant->edma;
+ 
+ 	edma_ctx->ppe_dev = ppe_dev;
+ 	edma_ctx->has_vports = ppe_dev->variant->has_vports;
+ 	edma_ctx->vp_q_mask = num_possible_cpus() - 1;
+ 	edma_ctx->rx_buf_size = rx_buff_size;
++	edma_ctx->rx_slab = of_property_read_bool(dev->of_node,
++						"qcom,rx-low-memory");
+ 
+ 	edma_ctx->tx_requeue_stop = false;
+ 	if (tx_requeue_stop != 0)
+@@ -935,30 +1035,34 @@
+ 		return -EINVAL;
+ 	}
+ 
++	ret = edma_err_stats_alloc();
++	if (ret) {
++		dev_err(dev, "Unable to allocate EDMA per-CPU stats\n");
++		goto stats_alloc_failed;
++	}
++
+ 	ret = edma_clock_configure();
+ 	if (ret) {
+ 		dev_err(dev, "Error in configuring the EDMA clocks\n");
+-		return ret;
++		goto clock_configure_failed;
+ 	}
+ 
+ 	ret = edma_hw_configure();
+ 	if (ret) {
+ 		dev_err(dev, "Error in edma configuration\n");
+-		return ret;
++		goto hw_configure_failed;
+ 	}
+ 
+ 	ret = edma_irq_configure();
+ 	if (ret) {
+ 		dev_err(dev, "Error in irq initialization\n");
+-		return ret;
++		goto irq_configure_failed;
+ 	}
+ 
+ 	ret = edma_irq_register();
+ 	if (ret) {
+ 		dev_err(dev, "Error in irq registration\n");
+-		kfree(edma_ctx->intr_info.intr_rx);
+-		kfree(edma_ctx->intr_info.intr_txcmpl);
+-		return ret;
++		goto irq_register_failed;
+ 	}
+ 
+ 	edma_cfg_rx_enable_interrupts();
+@@ -967,4 +1071,20 @@
+ 	dev_info(dev, "EDMA configuration successful\n");
+ 
+ 	return 0;
++
++irq_register_failed:
++irq_configure_failed:
++	kfree(edma_ctx->intr_info.intr_rx);
++	edma_ctx->intr_info.intr_rx = NULL;
++	kfree(edma_ctx->intr_info.intr_txcmpl);
++	edma_ctx->intr_info.intr_txcmpl = NULL;
++	edma_hw_destroy();
++hw_configure_failed:
++	edma_clock_disable();
++clock_configure_failed:
++	edma_err_stats_free();
++stats_alloc_failed:
++	unregister_sysctl_table(edma_ctx->rx_rps_ctl_table_hdr);
++	edma_ctx->rx_rps_ctl_table_hdr = NULL;
++	return ret;
+ }

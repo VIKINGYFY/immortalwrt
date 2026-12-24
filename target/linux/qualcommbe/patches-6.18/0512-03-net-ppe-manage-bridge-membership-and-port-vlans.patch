@@ -1,0 +1,420 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: manage bridge membership and port VLANs
+
+Join and detach physical ports, add and delete VLANs and update
+multicast membership.
+
+Split from:
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+  0503-net-ethernet-qualcomm-ppe-report-learned-fdb-to-bridge.patch - [PATCH] net: ethernet: qualcomm: ppe: report learned FDB entries to the bridge
+  0504-net-ethernet-qualcomm-ppe-offload-bridge-port-flags.patch - [PATCH] net: ethernet: qualcomm: ppe: offload bridge port flags
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+  0505-04-net-ethernet-qualcomm-ppe-offload-tx-flooding.patch - [PATCH] net: ethernet: qualcomm: ppe: offload TX flooding of VLAN-unaware bridges
+  0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
+  0689-net-ppe-preserve-linux-bridge-transmit-destinations.patch - [PATCH] net: ethernet: qualcomm: ppe: preserve bridge transmit destinations
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+
+Merged from:
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+  0503-net-ethernet-qualcomm-ppe-report-learned-fdb-to-bridge.patch - [PATCH] net: ethernet: qualcomm: ppe: report learned FDB entries to the bridge
+  0504-net-ethernet-qualcomm-ppe-offload-bridge-port-flags.patch - [PATCH] net: ethernet: qualcomm: ppe: offload bridge port flags
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+  0505-04-net-ethernet-qualcomm-ppe-offload-tx-flooding.patch - [PATCH] net: ethernet: qualcomm: ppe: offload TX flooding of VLAN-unaware bridges
+  0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
+  0689-net-ppe-preserve-linux-bridge-transmit-destinations.patch - [PATCH] net: ethernet: qualcomm: ppe: preserve bridge transmit destinations
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+
+Previous sources (0500-02-net-ppe-bridge-membership.patch):
+  Previous merged from (0500-02-net-ppe-bridge-membership.patch):
+    0500-02-net-ethernet-qualcomm-ppe-add-l2-bridge-config-helpers.patch
+    0500-03-net-ethernet-qualcomm-ppe-prepare-edma-for-bridge-offload.patch
+    0500-04-net-ethernet-qualcomm-ppe-add-switchdev-bridge-offload.patch
+
+Previous sources (0505-01-net-ppe-bridge-vlan-domains.patch):
+  Merged from:
+    0505-01-net-ethernet-qualcomm-ppe-add-vlan-config-helpers.patch
+    0505-02-net-ethernet-qualcomm-ppe-offload-vlan-aware-bridges.patch
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch):
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0505-04-net-ethernet-qualcomm-ppe-offload-tx-flooding.patch):
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0677-net-ppe-mppe-bridge-vlan-nexthop.patch):
+  Merged from:
+    0677-net-ppe-mppe-bridge-vlan-nexthop.patch - net: ppe: encode MPPE bridge VLAN next hops
+    0690-net-ppe-validate-active-bridge-vlan-mode.patch - net: ethernet: qualcomm: ppe: validate active bridge VLAN mode
+  Previous split from (0677-net-ppe-mppe-bridge-vlan-nexthop.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Previous sources (0691-net-ppe-verify-bridge-vsi-retirement.patch):
+  Merged from:
+    0691-net-ppe-verify-bridge-vsi-retirement.patch - net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+    0693-net-ppe-preserve-mac-tx-across-bridge-detach.patch - net: ethernet: qualcomm: ppe: preserve MAC TX on bridge detach
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_bridge.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_bridge.c
+@@ -969,12 +969,348 @@
+ 	}
+ }
+ 
++static int ppe_bridge_port_join(struct ppe_bridge *pb,
++				struct net_device *dev,
++				struct net_device *br,
++				struct netlink_ext_ack *extack)
++{
++	struct ppe_device *ppe_dev = pb->ppe_dev;
++	bool vlan_aware = br_vlan_enabled(br);
++	int port = ppe_bridge_port_id(dev);
++	int vsi = -1, ret;
++	u16 proto;
++
++	if (pb->ports[port].poisoned) {
++		NL_SET_ERR_MSG_MOD(extack, "PPE bridge port is quarantined");
++		return -EIO;
++	}
++
++	if (vlan_aware) {
++		ret = br_vlan_get_proto(br, &proto);
++		if (ret)
++			return ret;
++		if (proto != ETH_P_8021Q)
++			return 0;
++	} else {
++		/* Failure to back the bridge with a VSI is not an
++		 * error, the bridge stays a software bridge for all
++		 * its ports.
++		 */
++		vsi = ppe_bridge_vsi_get(pb, br, 0);
++		if (vsi == -ENOSPC) {
++			NL_SET_ERR_MSG_MOD(extack,
++					   "No free VSI to offload the bridge");
++			return 0;
++		}
++		if (vsi < 0) {
++			NL_SET_ERR_MSG_MOD(extack, "PPE bridge VSI is quarantined");
++			return vsi;
++		}
++	}
++
++	/* Commit the port state before the switchdev offload below,
++	 * which replays the VLANs of the port into the object handler
++	 * on a VLAN-aware bridge. A newly joined port floods all
++	 * traffic types, matching the default bridge port flags.
++	 */
++	pb->ports[port].bridge = br;
++	pb->ports[port].dev = dev;
++	pb->ports[port].vsi = vsi;
++	pb->ports[port].pvid = 0;
++	pb->ports[port].flags = PPE_BRIDGE_SUPPORTED_FLAGS;
++	pb->ports[port].mrouter = false;
++
++	if (!vlan_aware) {
++		pb->vsis[vsi].members |= BIT(port);
++
++		ret = ppe_bridge_vsi_hw_update(pb, vsi);
++		if (ret)
++			goto err_detach;
++
++		ret = ppe_bridge_vsi_eg_update(pb, vsi);
++		if (ret)
++			goto err_detach;
++
++		ret = ppe_port_vsi_set(ppe_dev, port, vsi);
++		if (ret)
++			goto err_detach;
++	} else {
++		/* The VLANs of the port arrive as objects, everything
++		 * without a translation rule is dropped at ingress.
++		 */
++		ret = ppe_port_vlan_ingress_filter_set(ppe_dev, port, true);
++		if (ret)
++			goto err_detach;
++	}
++
++	if (vsi >= 0)
++		ppe_bridge_fdb_member_set(pb, vsi, port, true);
++	ppe_bridge_port_offload_mark_set(dev, true);
++
++	ret = switchdev_bridge_port_offload(dev, dev, &pb->ports[port],
++					    &pb->switchdev_nb,
++					    &pb->switchdev_blocking_nb,
++					    false, extack);
++	if (ret)
++		goto err_detach;
++
++	queue_delayed_work(pb->fdb_wq, &pb->fdb_sync,
++			   PPE_BRIDGE_FDB_SYNC_INTERVAL);
++
++	return 0;
++
++err_detach:
++	ppe_bridge_port_detach(pb, dev, false);
++	return ret;
++}
++
++static void ppe_bridge_port_leave(struct ppe_bridge *pb, struct net_device *dev)
++{
++	if (pb->ports[ppe_bridge_port_id(dev)].bridge)
++		ppe_bridge_port_detach(pb, dev, true);
++}
++
++static int ppe_bridge_port_vlan_add(struct ppe_bridge *pb,
++				    struct net_device *dev,
++				    const struct switchdev_obj_port_vlan *vlan,
++				    struct netlink_ext_ack *extack)
++{
++	bool untagged = vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED;
++	bool pvid = vlan->flags & BRIDGE_VLAN_INFO_PVID;
++	struct net_device *br;
++	int port = ppe_bridge_port_id(dev);
++	unsigned int old_members, old_untagged, old_pvids;
++	struct ppe_bridge_vsi *v;
++	u16 old_port_pvid;
++	int vsi, old = -1, ret, undo;
++
++	/* Only ports offloaded to a VLAN-aware bridge consume VLAN
++	 * objects.
++	 */
++	br = pb->ports[port].bridge;
++	if (!br || pb->ports[port].vsi >= 0)
++		return -EOPNOTSUPP;
++	if (pb->ports[port].poisoned)
++		return -EIO;
++
++	vsi = ppe_bridge_vsi_get(pb, br, vlan->vid);
++	if (vsi < 0) {
++		if (vsi == -ENOSPC)
++			NL_SET_ERR_MSG_MOD(extack, "No free VSI to back the VLAN");
++		else
++			NL_SET_ERR_MSG_MOD(extack, "PPE bridge VSI is quarantined");
++		return vsi;
++	}
++	v = &pb->vsis[vsi];
++
++	old_members = v->members;
++	old_untagged = v->untagged;
++	old_pvids = v->pvids;
++	old_port_pvid = pb->ports[port].pvid;
++
++	v->members |= BIT(port);
++	if (untagged)
++		v->untagged |= BIT(port);
++	else
++		v->untagged &= ~BIT(port);
++	if (pvid)
++		v->pvids |= BIT(port);
++	else
++		v->pvids &= ~BIT(port);
++
++	/* The translation rule allocation is the one step that can
++	 * legitimately fail, keep it first.
++	 */
++	ret = ppe_bridge_vsi_xlt_update(pb, vsi);
++	if (ret) {
++		if (ret == -ENOSPC)
++			NL_SET_ERR_MSG_MOD(extack,
++					   "No free ingress VLAN translation rule");
++
++		/* The update commits the tagged rule before the pvid rule
++		 * can fail; err_undo resyncs the rules to the restored
++		 * bitmaps instead of leaking the committed one.
++		 */
++		goto err_undo;
++	}
++
++	ret = ppe_bridge_vsi_hw_update(pb, vsi);
++	if (ret)
++		goto err_undo;
++
++	ret = ppe_bridge_vsi_eg_update(pb, vsi);
++	if (ret)
++		goto err_undo;
++
++	if (pvid) {
++		/* Move the PVID membership when the PVID changes. */
++		if (old_port_pvid && old_port_pvid != vlan->vid) {
++			old = ppe_bridge_vsi_find(pb, br, old_port_pvid);
++			if (old >= 0) {
++				pb->vsis[old].pvids &= ~BIT(port);
++				ret = ppe_bridge_vsi_xlt_update(pb, old);
++				if (ret) {
++					pb->vsis[old].pvids |= BIT(port);
++					undo = ppe_bridge_vsi_xlt_update(pb, old);
++					if (undo)
++						ppe_bridge_port_quarantine(pb, port, undo);
++					goto err_undo;
++				}
++			}
++		}
++
++		pb->ports[port].pvid = vlan->vid;
++		ret = ppe_port_default_cvid_set(pb->ppe_dev, port, vlan->vid);
++		if (ret)
++			goto err_pvid;
++	} else if (old_port_pvid == vlan->vid) {
++		pb->ports[port].pvid = 0;
++		ret = ppe_port_default_cvid_set(pb->ppe_dev, port, -1);
+ 		if (ret)
++			goto err_pvid;
++	}
++
++	if (!(old_members & BIT(port)))
++		ppe_bridge_fdb_member_set(pb, vsi, port, true);
++
++	return 0;
++
++err_pvid:
++	pb->ports[port].pvid = old_port_pvid;
++	if (old >= 0) {
++		pb->vsis[old].pvids |= BIT(port);
++		undo = ppe_bridge_vsi_xlt_update(pb, old);
++		if (undo)
++			ppe_bridge_port_quarantine(pb, port, undo);
++	}
++	undo = ppe_port_default_cvid_set(pb->ppe_dev, port, old_port_pvid ?: -1);
++	if (undo)
++		ppe_bridge_port_quarantine(pb, port, undo);
++err_undo:
++	/* Undo the membership and ingress translation rule programmed above so
++	 * the hardware matches the bridge's view of the failed VLAN add.
++	 */
++	v->members = old_members;
++	v->untagged = old_untagged;
++	v->pvids = old_pvids;
++	if (!v->members)
++		undo = ppe_bridge_vsi_release(pb, vsi);
++	else
++		undo = ppe_bridge_vsi_resync(pb, vsi);
++
++	if (undo) {
++		ppe_bridge_vsi_quarantine(pb, vsi, undo);
++		ppe_bridge_port_quarantine(pb, port, undo);
++	}
++
++	return ret;
++}
++
++static int ppe_bridge_port_vlan_del(struct ppe_bridge *pb,
++				    struct net_device *dev,
++				    const struct switchdev_obj_port_vlan *vlan)
++{
++	int port = ppe_bridge_port_id(dev);
++	struct ppe_bridge_port *p = &pb->ports[port];
++	int vsi, ret;
++
++	if (!p->bridge || p->vsi >= 0)
++		return -EOPNOTSUPP;
++
++	vsi = ppe_bridge_vsi_find(pb, p->bridge, vlan->vid);
++	if (vsi < 0 || !(pb->vsis[vsi].members & BIT(port)))
++		return 0;
++
++	if (p->pvid == vlan->vid) {
++		ret = ppe_port_default_cvid_set(pb->ppe_dev, port, -1);
++		if (ret) {
++			ppe_bridge_port_quarantine(pb, port, ret);
+ 			return ret;
++		}
++		p->pvid = 0;
++	}
+ 
+-		set_bit(idx, pb->xlt_used);
+-		*rules[i].index = idx;
++	ret = ppe_bridge_vsi_port_del(pb, vsi, port);
++	if (ret)
++		ppe_bridge_port_quarantine(pb, port, ret);
++
++	return ret;
++}
++
++/* Resolve the VSI a multicast group of a port maps to, negative when
++ * the group has no offloaded VSI and thus no hardware traffic to direct.
++ */
++static int ppe_bridge_mdb_vsi(struct ppe_bridge *pb, int port, u16 vid)
++{
++	if (vid)
++		return ppe_bridge_vsi_find(pb, pb->ports[port].bridge, vid);
++
++	return pb->ports[port].vsi;
++}
++
++static int ppe_bridge_port_mdb_add(struct ppe_bridge *pb,
++				   struct net_device *dev,
++				   const struct switchdev_obj_port_mdb *obj)
++{
++	int port = ppe_bridge_port_id(dev);
++	struct net_device *br = pb->ports[port].bridge;
++	struct ppe_bridge_mdb *mdb;
++	int vsi, ret;
++
++	if (!br)
++		return -EOPNOTSUPP;
++	if (!br_multicast_enabled(br))
++		return 0;
++
++	vsi = ppe_bridge_mdb_vsi(pb, port, obj->vid);
++	if (vsi < 0 || pb->vsis[vsi].poisoned ||
++	    !(pb->vsis[vsi].members & BIT(port)))
++		return 0;
++
++	mdb = ppe_bridge_mdb_find(pb, obj->addr, vsi);
++	if (!mdb) {
++		mdb = kzalloc(sizeof(*mdb), GFP_KERNEL);
++		if (!mdb)
++			return -ENOMEM;
++		ether_addr_copy(mdb->addr, obj->addr);
++		mdb->vsi = vsi;
++		hash_add(pb->mdb_ht, &mdb->node,
++			 ppe_bridge_fdb_key(mdb->addr, mdb->vsi));
++	}
++
++	mdb->ports |= BIT(port);
++	ret = ppe_bridge_mdb_hw_update(pb, mdb);
++	if (ret) {
++		mdb->ports &= ~BIT(port);
++		if (!mdb->ports) {
++			hash_del(&mdb->node);
++			kfree(mdb);
++		}
++		return ret;
+ 	}
+ 
+ 	return 0;
+ }
++
++static int ppe_bridge_port_mdb_del(struct ppe_bridge *pb,
++				   struct net_device *dev,
++				   const struct switchdev_obj_port_mdb *obj)
++{
++	int port = ppe_bridge_port_id(dev);
++	struct ppe_bridge_mdb *mdb;
++	int vsi;
++
++	if (!pb->ports[port].bridge)
++		return -EOPNOTSUPP;
++
++	vsi = ppe_bridge_mdb_vsi(pb, port, obj->vid);
++	if (vsi < 0)
++		return 0;
++	mdb = ppe_bridge_mdb_find(pb, obj->addr, vsi);
++	if (!mdb || !(mdb->ports & BIT(port)))
++		return 0;
++
++	return ppe_bridge_mdb_member_del(pb, mdb, port);
++}
++
++}

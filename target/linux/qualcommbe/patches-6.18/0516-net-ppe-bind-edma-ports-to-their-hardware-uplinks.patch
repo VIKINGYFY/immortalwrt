@@ -1,0 +1,330 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: bind EDMA ports to their hardware uplinks
+
+Resolve upper devices for offload, synchronize port state and stop
+receive processing before unregistering ports.
+
+Split from:
+  0515-net-ethernet-qualcomm-ppe-offload-TBF-with-shaper-precision.patch - [PATCH] net: ethernet: qualcomm: ppe: offload root TBF with precise shaper arithmetic
+  0519-net-ppe-virtual-port-ingress.patch - [PATCH] net: ethernet: qualcomm: route and inject virtual port ingress
+  0641-net-ethernet-qualcomm-ppe-fix-edma-tx-dma-lifecycle.patch - [PATCH] net: ethernet: qualcomm: ppe: fix EDMA TX DMA lifecycle
+  0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch - [PATCH] net: ethernet: qualcomm: ppe: offload TBF queue limit
+  0657-net-ppe-vp-uplink-lifecycle.patch - [PATCH] net: ethernet: qualcomm: manage virtual port uplink ownership
+  0703-net-ppe-recheck-EDMA-room-after-stopping-TX.patch - [PATCH] net: ppe: recheck EDMA ring space after stopping TX
+
+Merged from:
+  0515-net-ethernet-qualcomm-ppe-offload-TBF-with-shaper-precision.patch - [PATCH] net: ethernet: qualcomm: ppe: offload root TBF with precise shaper arithmetic
+  0519-net-ppe-virtual-port-ingress.patch - [PATCH] net: ethernet: qualcomm: route and inject virtual port ingress
+  0641-net-ethernet-qualcomm-ppe-fix-edma-tx-dma-lifecycle.patch - [PATCH] net: ethernet: qualcomm: ppe: fix EDMA TX DMA lifecycle
+  0642-04-net-ppe-edma-netdevice-stop-lifetime.patch - [PATCH] net: ppe: quiesce shared RX before unregistering EDMA ports
+  0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch - [PATCH] net: ethernet: qualcomm: ppe: offload TBF queue limit
+  0657-net-ppe-vp-uplink-lifecycle.patch - [PATCH] net: ethernet: qualcomm: manage virtual port uplink ownership
+  0703-net-ppe-recheck-EDMA-room-after-stopping-TX.patch - [PATCH] net: ppe: recheck EDMA ring space after stopping TX
+
+Previous sources (0515-net-ethernet-qualcomm-ppe-offload-TBF-with-shaper-precision.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+  Source-patch: 0515-net-ethernet-qualcomm-ppe-offload-tbf-to-port-shapers.patch
+  Source-patch: 0614-net-ethernet-qualcomm-ppe-preserve-shaper-precision.patch
+
+Previous sources (0519-net-ppe-virtual-port-ingress.patch):
+  Previous merged from (0519-net-ppe-virtual-port-ingress.patch):
+    0519-01-net-ethernet-qualcomm-ppe-route-virtual-port-ingress.patch
+    0519-02-net-ethernet-qualcomm-ppe-inject-virtual-port-uplink.patch
+
+Previous sources (0641-net-ethernet-qualcomm-ppe-fix-edma-tx-dma-lifecycle.patch):
+  Previous merged from (0641-net-ethernet-qualcomm-ppe-fix-edma-tx-dma-lifecycle.patch):
+    0641-net-ethernet-qualcomm-ppe-fix-edma-tx-dma-lifecycle.patch - net: ethernet: qualcomm: ppe: fix EDMA TX DMA lifecycle
+    0683-net-ppe-order-edma-dma-map-reuse.patch - net: ppe: order EDMA DMA map release and reuse
+    0667-net-ethernet-qualcomm-ppe-pad-short-TX-packets.patch - net: ethernet: qualcomm: ppe: pad short TX packets
+
+Previous sources (0642-04-net-ppe-edma-netdevice-stop-lifetime.patch):
+  Previous split from (0642-04-net-ppe-edma-netdevice-stop-lifetime.patch):
+    0642-net-ethernet-qualcomm-ppe-fix-edma-resource-lifecycle.patch - net: ethernet: qualcomm: ppe: fix EDMA resource lifecycle
+
+Previous sources (0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch):
+  Previous merged from (0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch):
+    0644-01-net-ethernet-qualcomm-ppe-offload-tbf-queue-limit.patch - net: ethernet: qualcomm: ppe: offload TBF queue limit
+    0685-net-ppe-recompute-tbf-queues-after-mtu-changes.patch - net: ppe: recompute TBF queues after MTU changes
+
+Previous sources (0657-net-ppe-vp-uplink-lifecycle.patch):
+  Previous merged from (0657-net-ppe-vp-uplink-lifecycle.patch):
+    0657-net-ethernet-qualcomm-ppe-optimize-vp-uplink-tx.patch
+    0658-net-ethernet-qualcomm-ppe-protect-vp-uplink-handoff.patch
+    0659-net-ethernet-qualcomm-ppe-quiesce-vp-carrier-tx.patch
+    0661-net-ethernet-qualcomm-ppe-initialize-vp-network-header.patch
+
+Previous sources (0703-net-ppe-recheck-EDMA-room-after-stopping-TX.patch):
+  Merged from:
+    46450d4aa80b334391a424b577101e900083816e (qualcommbe: edma: close the Tx queue stop/wake races)
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: Manas Maheshwari <maheshwari.manas@gmail.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_port.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_port.c
+@@ -9,6 +9,8 @@
+ #include <linux/netdevice.h>
+ #include <linux/of_net.h>
+ #include <linux/phylink.h>
++#include <net/netdev_queues.h>
++#include <net/pkt_cls.h>
+ #include <linux/printk.h>
+ 
+ #include "edma.h"
+@@ -102,15 +104,6 @@
+ 	if (!port_priv)
+ 		return -EINVAL;
+ 
+-	/* Inform the Linux Networking stack about the hardware capability of
+-	 * checksum offloading and other features. Each port is
+-	 * responsible to maintain the feature set it supports.
+-	 */
+-	netdev->features |= EDMA_NETDEV_FEATURES;
+-	netdev->hw_features |= EDMA_NETDEV_FEATURES;
+-	netdev->vlan_features |= EDMA_NETDEV_FEATURES;
+-	netdev->wanted_features |= EDMA_NETDEV_FEATURES;
+-
+ 	ppe_port  = port_priv->ppe_port;
+ 	port_id = ppe_port->port_id;
+ 
+@@ -120,7 +113,8 @@
+ 	edma_cfg_tx_napi_enable(port_id);
+ 	edma_cfg_tx_enable_interrupts(port_id);
+ 
+-	netif_start_queue(netdev);
++	WRITE_ONCE(port_priv->vp_tx_enabled, true);
++	netif_tx_start_all_queues(netdev);
+ 
+ 	return 0;
+ }
+@@ -134,9 +128,15 @@
+ 	if (!port_priv)
+ 		return -EINVAL;
+ 
+-	netif_stop_queue(netdev);
++	/* Close the private producer before synchronizing all carrier queues.
++	 * An injector selected before this store rechecks it under its TX lock.
++	 */
++	WRITE_ONCE(port_priv->vp_tx_enabled, false);
++	netif_tx_disable(netdev);
+ 
+-	/* 20ms delay would provide a plenty of margin to take care of in-flight packets. */
++	/* Let already-published descriptors complete with NAPI still enabled.
++	 * The producer synchronization above does not depend on this delay.
++	 */
+ 	msleep(20);
+ 
+ 	ppe_port  = port_priv->ppe_port;
+@@ -171,6 +171,7 @@
+ {
+ 	struct edma_port_priv *port_priv = (struct edma_port_priv *)netdev_priv(netdev);
+ 	struct ppe_port *port;
++	struct ppe_port_tbf tbf;
+ 	int old_mtu, ret;
+ 
+ 	if (!port_priv)
+@@ -190,6 +191,20 @@
+ 		return ret;
+ 	}
+ 
++	/* RTNL serializes MTU and qdisc changes; snapshot under the TBF lock. */
++	mutex_lock(&port->tbf_lock);
++	tbf = port->tbf;
++	mutex_unlock(&port->tbf_lock);
++	if (tbf.active) {
++		ret = ppe_port_tbf_set(port, tbf.handle, tbf.rate, tbf.burst,
++				       tbf.requested_limit, mtu);
++		if (ret) {
++			ppe_port_set_maxframe(port, old_mtu);
++			ppe_l3_if_set(port->ppe_dev, port->port_id,
++					netdev->dev_addr, old_mtu, -1);
++			return ret;
++		}
++	}
+ 	netdev->mtu = mtu;
+ 	return 0;
+ }
+@@ -212,6 +227,7 @@
+ 	struct edma_port_pcpu_stats *pcpu_stats;
+ 	struct edma_txdesc_ring *txdesc_ring;
+ 	struct edma_port_tx_stats *stats;
++	struct netdev_queue *nq;
+ 	enum edma_tx_gso_status result;
+ 	struct sk_buff *segs = NULL;
+ 	u8 cpu_id;
+@@ -237,16 +253,33 @@
+ 	result = edma_tx_gso_segment(skb, dev, &segs);
+ 	if (likely(result == EDMA_TX_GSO_NOT_NEEDED)) {
+ 		/* Transmit the packet. */
+-		ret = edma_tx_ring_xmit(dev, skb, txdesc_ring, stats);
++retry_xmit:
++		ret = edma_tx_ring_xmit(dev, skb, txdesc_ring, stats, EDMA_TX_VP_NONE);
+ 
+ 		if (unlikely(ret == EDMA_TX_FAIL_NO_DESC)) {
+ 			if (likely(!edma_ctx->tx_requeue_stop)) {
++				struct edma_txdesc_stats *ring_stats;
++
++				ring_stats = &txdesc_ring->txdesc_stats;
++				nq = netdev_get_tx_queue(dev, skbq);
++				u64_stats_update_begin(&ring_stats->syncp);
++				++ring_stats->queue_stops;
++				u64_stats_update_end(&ring_stats->syncp);
++				/* Re-read the consumer after publishing the stop bit. */
++				ret = netif_txq_try_stop(nq, edma_tx_avail_desc(txdesc_ring),
++							 EDMA_TX_TSO_SEG_MAX);
++				if (ret < 0) {
++					u64_stats_update_begin(&ring_stats->syncp);
++					++ring_stats->queue_restarts;
++					u64_stats_update_end(&ring_stats->syncp);
++					goto retry_xmit;
++				}
++
+ 				cpu_id = smp_processor_id();
+ 				netdev_dbg(dev, "Stopping tx queue due to lack of tx descriptors\n");
+ 				u64_stats_update_begin(&stats->syncp);
+ 				++stats->tx_queue_stopped[cpu_id];
+ 				u64_stats_update_end(&stats->syncp);
+-				netif_tx_stop_queue(netdev_get_tx_queue(dev, skbq));
+ 				return NETDEV_TX_BUSY;
+ 			}
+ 		}
+@@ -274,19 +307,7 @@
+ 	u64_stats_update_end(&stats->syncp);
+ 
+ 	dev_kfree_skb_any(skb);
+-	while (segs) {
+-		skb = segs;
+-		segs = segs->next;
+-
+-		/* Transmit the packet. */
+-		ret = edma_tx_ring_xmit(dev, skb, txdesc_ring, stats);
+-		if (unlikely(ret != EDMA_TX_OK)) {
+-			dev_kfree_skb_any(skb);
+-			u64_stats_update_begin(&stats->syncp);
+-			++stats->tx_drops;
+-			u64_stats_update_end(&stats->syncp);
+-		}
+-	}
++	edma_tx_xmit_segs(dev, segs, txdesc_ring, stats, EDMA_TX_VP_NONE);
+ 
+ 	return NETDEV_TX_OK;
+ }
+@@ -340,12 +361,73 @@
+ 	return 0;
+ }
+ 
++/* Offload a root TBF qdisc to the egress token bucket shaper of the
++ * port.
++ */
++static int edma_port_setup_tbf(struct net_device *netdev,
++			       struct tc_tbf_qopt_offload *qopt)
++{
++	struct edma_port_priv *port_priv = netdev_priv(netdev);
++	struct ppe_port *port = port_priv->ppe_port;
++	int ret;
++
++	if (qopt->parent != TC_H_ROOT) {
++		ret = -EOPNOTSUPP;
++		goto record;
++	}
++
++	switch (qopt->command) {
++	case TC_TBF_REPLACE:
++		ret = ppe_port_tbf_set(port, qopt->handle,
++				       qopt->replace_params.rate.rate_bytes_ps,
++				       qopt->replace_params.max_size,
++				       qopt->replace_params.limit, netdev->mtu);
++		break;
++	case TC_TBF_DESTROY:
++		ret = ppe_port_tbf_destroy(port, qopt->handle);
++		break;
++	case TC_TBF_STATS:
++		/* There are no per-qdisc hardware counters. Keep the offload
++		 * state while the qdisc core retains its software-visible stats.
++		 */
++		ret = ppe_port_tbf_stats(port, qopt->handle);
++		break;
++	default:
++		ret = -EOPNOTSUPP;
++		break;
++	}
++
++record:
++	mutex_lock(&port->tbf_lock);
++	port->tbf.callback_calls++;
++	switch (qopt->command) {
++	case TC_TBF_REPLACE:
++		port->tbf.replace_calls++;
++		break;
++	case TC_TBF_DESTROY:
++		port->tbf.destroy_calls++;
++		break;
++	case TC_TBF_STATS:
++		port->tbf.stats_calls++;
++		break;
++	default:
++		break;
++	}
++	port->tbf.last_command = qopt->command;
++	port->tbf.last_result = ret;
++	mutex_unlock(&port->tbf_lock);
++
++	return ret;
++}
++
+ static int edma_port_setup_tc(struct net_device *netdev,
+ 			      enum tc_setup_type type, void *type_data)
+ {
+ 	switch (type) {
+ 	case TC_SETUP_FT:
+ 		return ppe_flowtable_setup_tc(netdev, type_data);
++	case TC_SETUP_QDISC_TBF:
++		return edma_port_setup_tbf(netdev, type_data);
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
+@@ -407,9 +489,12 @@
+ 	struct net_device *netdev = edma_ctx->netdev_arr[port_id - 1];
+ 	int ret;
+ 
++	/* Shared RX has been quiesced by the MAC teardown caller. */
++	unregister_netdev(netdev);
+ 	edma_port_deconfigure(netdev);
++	edma_ctx->netdev_arr[port_id - 1] = NULL;
++	synchronize_net();
+ 	edma_port_stats_free(netdev);
+-	unregister_netdev(netdev);
+ 	ret = ppe_port_l3_if_set(port->ppe_dev, port_id, -1);
+ 	if (ret)
+ 		netdev_warn(netdev, "failed to unbind L3 interface: %d\n", ret);
+@@ -421,7 +506,6 @@
+ 		netdev_warn(netdev, "failed to clear L3 interface: %d\n", ret);
+ 	free_netdev(netdev);
+ 	ppe_port_phylink_destroy(port);
+-	edma_ctx->netdev_arr[port_id - 1] = NULL;
+ }
+ 
+ /**
+@@ -476,6 +560,12 @@
+ 	netdev->watchdog_timeo = 5 * HZ;
+ 	netdev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
+ 	netdev->netdev_ops = &edma_port_netdev_ops;
++	/* DSA and VLAN devices inherit these at registration, before open.
++	 * Leave later feature changes, including user requests, intact.
++	 */
++	netdev->features |= EDMA_NETDEV_FEATURES | NETIF_F_HW_TC;
++	netdev->hw_features |= EDMA_NETDEV_FEATURES | NETIF_F_HW_TC;
++	netdev->vlan_features |= EDMA_NETDEV_FEATURES;
+ 	netdev->gso_max_segs = GSO_MAX_SEGS;
+ 	edma_set_ethtool_ops(netdev);
+ 
+@@ -545,6 +635,7 @@
+ register_netdev_fail:
+ 	ppe_port_phylink_destroy(port);
+ port_phylink_setup_fail:
++	edma_quiesce();
+ 	edma_port_deconfigure(netdev);
+ 	edma_ctx->netdev_arr[port_id - 1] = NULL;
+ 	edma_port_stats_free(netdev);

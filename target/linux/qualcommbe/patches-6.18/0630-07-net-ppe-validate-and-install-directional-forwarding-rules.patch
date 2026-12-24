@@ -1,0 +1,1108 @@
+From: Akshay Kakatkar <me@kakatkarakshay.dev>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: validate and install directional forwarding rules
+
+Validate rule actions and transport paths before committing hardware
+entries. Preserve existing owners and unwind failed transactions.
+
+Split from:
+  0530-net-ethernet-qualcomm-ppe-keep-dsa-tag-on-punted-frames.patch - [PATCH] net: ethernet: qualcomm: ppe: keep the DSA tag on punted frames
+  0612-net-ethernet-qualcomm-ppe-share-identical-next-hops.patch - [PATCH] net: ethernet: qualcomm: ppe: share identical next hops
+  0617-net-ethernet-qualcomm-ppe-report-ipv4-ipv6-flow-counts.patch - [PATCH] net: ethernet: qualcomm: ppe: report IPv4 and IPv6 flow counts
+  0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+  0633-net-ethernet-qualcomm-ppe-model-and-compose-service-and-customer-vlan-tags.patch - [PATCH] net: qualcomm: ppe: compose service and customer VLAN tags
+  0635-net-ethernet-qualcomm-ppe-offload-qca4b-user-vlan-ingress.patch - [PATCH] net: ethernet: qualcomm: ppe offload QCA4B user VLAN ingress
+  0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+  0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+  0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+  0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - [PATCH] net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+  0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+  0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+  0675-net-ppe-offload-pppoe-over-qca4b-vlans.patch - [PATCH] net: ppe: offload PPPoE over QCA4B customer VLANs
+  0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+  0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - [PATCH] net: ppe: offload cross-tree RTL837x bridge forwarding
+  0684-net-ppe-retain-unknown-mutation-ownership.patch - [PATCH] net: ppe: retain ownership after ambiguous table mutations
+  0694-net-ppe-account-bridge-stats-before-flow-removal.patch - [PATCH] net: ethernet: qualcomm: ppe: account upper stats before flow removal
+  0704-net-ppe-handle-routed-QCA4B-and-RTL837x-bridge-PVIDs.patch - [PATCH] net: ppe: handle routed QCA4B and RTL837x bridge PVIDs
+  0705-net-ppe-trap-tcp-control-packets-on-flow-hits.patch - [PATCH] net: ppe: trap TCP control packets on flow hits
+
+Merged from:
+  0530-net-ethernet-qualcomm-ppe-keep-dsa-tag-on-punted-frames.patch - [PATCH] net: ethernet: qualcomm: ppe: keep the DSA tag on punted frames
+  0612-net-ethernet-qualcomm-ppe-share-identical-next-hops.patch - [PATCH] net: ethernet: qualcomm: ppe: share identical next hops
+  0617-net-ethernet-qualcomm-ppe-report-ipv4-ipv6-flow-counts.patch - [PATCH] net: ethernet: qualcomm: ppe: report IPv4 and IPv6 flow counts
+  0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+  0633-net-ethernet-qualcomm-ppe-model-and-compose-service-and-customer-vlan-tags.patch - [PATCH] net: qualcomm: ppe: compose service and customer VLAN tags
+  0635-net-ethernet-qualcomm-ppe-offload-qca4b-user-vlan-ingress.patch - [PATCH] net: ethernet: qualcomm: ppe offload QCA4B user VLAN ingress
+  0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+  0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+  0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+  0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - [PATCH] net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+  0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+  0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+  0675-net-ppe-offload-pppoe-over-qca4b-vlans.patch - [PATCH] net: ppe: offload PPPoE over QCA4B customer VLANs
+  0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+  0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - [PATCH] net: ppe: offload cross-tree RTL837x bridge forwarding
+  0684-net-ppe-retain-unknown-mutation-ownership.patch - [PATCH] net: ppe: retain ownership after ambiguous table mutations
+  0694-net-ppe-account-bridge-stats-before-flow-removal.patch - [PATCH] net: ethernet: qualcomm: ppe: account upper stats before flow removal
+  0704-net-ppe-handle-routed-QCA4B-and-RTL837x-bridge-PVIDs.patch - [PATCH] net: ppe: handle routed QCA4B and RTL837x bridge PVIDs
+  0705-net-ppe-trap-tcp-control-packets-on-flow-hits.patch - [PATCH] net: ppe: trap TCP control packets on flow hits
+
+Previous sources (0648-net-ppe-flow-ownership-readback.patch):
+  Previous merged from (0648-net-ppe-flow-ownership-readback.patch):
+    0648-net-ethernet-qualcomm-ppe-add-indexed-flow-readback.patch
+    0649-net-ethernet-qualcomm-ppe-enforce-flow-index-ownership.patch
+
+Previous sources (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+  Merged from:
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - net: ppe: own flow identity and retirement lifecycle
+    0682-net-ppe-read-flow-byte-counters-consistently.patch - net: ppe: read flow byte counters consistently
+  Previous split from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+  Previous merged from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    0683-net-ppe-drain-flow-blocks-outside-rcu-walks.patch - net: ppe: drain flow blocks outside RCU hash walks
+  Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+    0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+    0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+
+Previous sources (0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch):
+  Merged from:
+    0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+    0674-net-ppe-drop-quarantined-egress-reference.patch - net: ppe: release quarantined flow egress references
+
+Previous sources (0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch):
+  Link: https://github.com/everything411/qsdk/tree/21a8d13393aa8c7d2abf806e62a8dac2ba7af52f
+
+Previous sources (0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch):
+  Previous split from (0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Previous sources (0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch):
+  Merged from:
+    0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - net: ppe: offload cross-tree RTL837x bridge forwarding
+    0681-net-ppe-retire-bridge-flows-on-fdb-changes.patch - net: ppe: retire bridge flows after learned FDB changes
+  Previous split from (0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+  Previous split from (0681-net-ppe-retire-bridge-flows-on-fdb-changes.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Signed-off-by: Akshay Kakatkar <me@kakatkarakshay.dev>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -3181,25 +3181,30 @@
+ 	struct ip6_tnl_flow_offload_info tnl_info;
+ 	struct ppe_flow_nexthop nh = {};
+ 	struct ppe_ft_data data = {};
+-	struct ppe_ft_flow *flow;
++	struct ppe_flow_op_result operation;
++	struct ppe_ft_flow *flow, *old;
+ 	enum ppe_ft_reject_reason reject_reason = PPE_FT_REJECT_PARSE;
+ 	int vlan_pops = 0;
+ 	struct in6_addr lwt_local = {}, lwt_remote = {};
+ 	u8 lwt_hop_limit = 0;
++	bool ingress_vp_vlan = false;
++	bool bridge_rtnl = false;
++	bool routed_ip;
+ 	bool tunnel_flow, tunnel_encap = false, lwt_tunnel = false;
+-	int i, nexthop, ret, redirects = 0, vlan_pushes = 0;
++	u64 topology_seq;
++	int i, nexthop, ret, cleanup_ret, redirects = 0, vlan_pushes = 0;
+ 	int pppoe_pushes = 0, csums = 0;
+-	int iport = -1, imtu = 0;
++	int iport = -1, imtu = 0, egress_core_port = -1;
+ 
+-	/* nf_flow_offload_refresh() re-sends FLOW_CLS_REPLACE for as long
+-	 * as the flow's packets traverse the software path, and the core
+-	 * runs at most one offload work per flow. An entry for this cookie
+-	 * therefore means the rule is already installed: report success
+-	 * instead of programming a duplicate row and leaking a second set
+-	 * of resources.
+-	 */
+-	if (rhashtable_lookup_fast(&ft->flows, &f->cookie, ppe_ft_params))
+-		return 0;
++	if (READ_ONCE(ft->ppe_dev->flow_pending))
++		return -EBUSY;
++	mutex_lock(&ft->lock);
++	topology_seq = ft->topology_seq;
++	mutex_unlock(&ft->lock);
++
++	/* Padding is included in the normalized request comparison below. */
++	memset(&data, 0, sizeof(data));
++	memset(&nh, 0, sizeof(nh));
+ 
+ 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC) ||
+ 	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
+@@ -3214,10 +3219,7 @@
+ 
+ 	/* Match keys outside the supported set must reject the rule,
+ 	 * not be skipped: offloading a partially matched rule as a
+-	 * plain routed flow would misforward the packets. The TCP
+-	 * flags key is a knowing exception: the hardware forwards
+-	 * FIN/RST packets instead of punting them, which only delays
+-	 * the flow teardown until the flow idles out.
++	 * plain routed flow would misforward the packets.
+ 	 */
+ 	if (rule->match.dissector->used_keys &
+ 	    ~(BIT_ULL(FLOW_DISSECTOR_KEY_META) |
+@@ -3228,6 +3230,8 @@
+ 	      BIT_ULL(FLOW_DISSECTOR_KEY_TCP) |
+ 	      BIT_ULL(FLOW_DISSECTOR_KEY_PORTS) |
+ 	      BIT_ULL(FLOW_DISSECTOR_KEY_VLAN) |
++	      BIT_ULL(FLOW_DISSECTOR_KEY_CVLAN) |
++	      BIT_ULL(FLOW_DISSECTOR_KEY_PPPOE) |
+ 	      PPE_FT_TUNNEL_KEYS))
+ 		return -EOPNOTSUPP;
+ 
+@@ -3237,17 +3241,28 @@
+ 
+ 	flow->cookie = f->cookie;
+ 	flow->block = block;
++	INIT_LIST_HEAD(&flow->active_node);
++	INIT_LIST_HEAD(&flow->zombie_node);
++	flow->index = -1;
++	flow->nexthop = -1;
+ 	flow->ingress_my_mac = -1;
+ 	flow->my_mac = -1;
+ 	flow->pub_ip = -1;
+ 	flow->pppoe = -1;
++	flow->ingress_pppoe = -1;
+ 	flow->vlan = -1;
++	flow->bridge_peer = -1;
++	flow->core_egress_port = -1;
+ 	flow->tunnel = -1;
+ 	flow->vp = -1;
+ 	flow->ivp = -1;
+-	nh.vid = -1;
++	nh.svid = -1;
++	nh.cvid = -1;
+ 	data.pppoe_sid = -1;
+-	data.ingress_vid = -1;
++	data.ingress_pppoe_sid = -1;
++	data.ingress_svid = -1;
++	data.ingress_cvid = -1;
++	data.ingress_dsa = false;
+ 
+ 	{
+ 		struct flow_match_basic match;
+@@ -3331,23 +3346,35 @@
+ 		flow->entry.dport = match.key->dst;
+ 	}
+ 
+-	/* A VLAN key means the flow ingresses tagged: the ingress port
+-	 * needs a VLAN uplink slot, resolved from the META key below.
++	/* Match the wire order S/C exactly. A second C-tag cannot be encoded
++	 * by putting its VID in the S-tag slot: that changes its TPID.
+ 	 */
+-	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
++	for (i = 0; i < 2; i++) {
+ 		struct flow_match_vlan match;
++		enum flow_dissector_key_id key = i ? FLOW_DISSECTOR_KEY_CVLAN :
++						   FLOW_DISSECTOR_KEY_VLAN;
+ 
+-		flow_rule_match_vlan(rule, &match);
+-		if (match.key->vlan_tpid != htons(ETH_P_8021Q) ||
+-		    match.mask->vlan_id != VLAN_VID_MASK ||
++		if (!flow_rule_match_key(rule, key))
++			continue;
++		if (i)
++			flow_rule_match_cvlan(rule, &match);
++		else
++			flow_rule_match_vlan(rule, &match);
++		if (match.mask->vlan_id != VLAN_VID_MASK ||
+ 		    match.mask->vlan_tpid != htons(0xffff) ||
+ 		    match.mask->vlan_priority || match.mask->vlan_dei ||
+-		    match.mask->vlan_eth_type) {
++		    match.mask->vlan_eth_type ||
++		    (i && (data.ingress_svid < 0 ||
++			   match.key->vlan_tpid != htons(ETH_P_8021Q)))) {
+ 			ret = -EOPNOTSUPP;
+ 			goto err_free;
+ 		}
+ 
+-		data.ingress_vid = match.key->vlan_id;
++		ret = ppe_ft_vlan_add(match.key->vlan_tpid, match.key->vlan_id,
++				      &data.ingress_svid, &data.ingress_cvid);
++		if (ret)
++			goto err_free;
++		data.ingress_tags++;
+ 
+ 		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
+ 			ret = -EOPNOTSUPP;
+@@ -3355,6 +3382,22 @@
+ 		}
+ 	}
+ 
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PPPOE)) {
++		struct flow_match_pppoe match;
++
++		flow_rule_match_pppoe(rule, &match);
++		if (match.mask->session_id != htons(0xffff) ||
++		    match.mask->type != htons(0xffff) ||
++		    match.mask->ppp_proto != htons(0xffff) ||
++		    match.key->type != htons(ETH_P_PPP_SES) ||
++		    match.key->ppp_proto != htons(flow->entry.is_ipv6 ?
++						 PPP_IPV6 : PPP_IP)) {
++			ret = -EOPNOTSUPP;
++			goto err_free;
++		}
++		data.ingress_pppoe_sid = ntohs(match.key->session_id);
++	}
++
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
+ 		struct flow_match_meta match;
+ 
+@@ -3388,7 +3431,9 @@
+ 							 TCP_FLAG_FIN) >> 16);
+ 
+ 		flow_rule_match_tcp(rule, &match);
+-		if (match.key->flags || match.mask->flags != flags) {
++		/* The global flow-hit exceptions implement this exclusion. */
++		if (flow->entry.proto != PPE_FLOW_PROTOCOL_TCP ||
++		    match.key->flags || match.mask->flags != flags) {
+ 			ret = -EOPNOTSUPP;
+ 			goto err_free;
+ 		}
+@@ -3440,16 +3485,25 @@
+ 				goto err_free;
+ 			break;
+ 		case FLOW_ACTION_VLAN_PUSH:
+-			if (vlan_pushes++ ||
+-			    act->vlan.proto != htons(ETH_P_8021Q) ||
+-			    nh.vid >= 0) {
++			if (++vlan_pushes > 2 || act->vlan.prio ||
++			    (vlan_pushes == 2 && (nh.svid < 0 ||
++						 act->vlan.proto != htons(ETH_P_8021Q)))) {
+ 				ret = -EOPNOTSUPP;
+ 				goto err_free;
+ 			}
+-			nh.vid = act->vlan.vid;
++			{
++				int svid = nh.svid, cvid = nh.cvid;
++
++				ret = ppe_ft_vlan_add(act->vlan.proto, act->vlan.vid,
++						      &svid, &cvid);
++				if (ret)
++					goto err_free;
++				nh.svid = svid;
++				nh.cvid = cvid;
++			}
+ 			break;
+ 		case FLOW_ACTION_VLAN_POP:
+-			if (vlan_pops++) {
++			if (++vlan_pops > 2) {
+ 				ret = -EOPNOTSUPP;
+ 				goto err_free;
+ 			}
+@@ -3493,6 +3547,14 @@
+ 			}
+ 			lwt_tunnel = true;
+ 			break;
++		case FLOW_ACTION_PRIORITY:
++			if (act->priority >= PPE_QUEUE_INTER_PRI_NUM) {
++				ret = -EOPNOTSUPP;
++				goto err_free;
++			}
++			flow->entry.priority = act->priority;
++			flow->entry.priority_valid = true;
++			break;
+ 		default:
+ 			ret = -EOPNOTSUPP;
+ 			goto err_free;
+@@ -3505,8 +3567,9 @@
+ 			ret = -EOPNOTSUPP;
+ 			goto err_free;
+ 		}
+-		if (flow->entry.is_ipv6 || data.pppoe_sid >= 0 || nh.vid >= 0 ||
+-		    data.ingress_vid >= 0) {
++		if (flow->entry.is_ipv6 || data.pppoe_sid >= 0 ||
++		    nh.svid >= 0 || nh.cvid >= 0 ||
++		    data.ingress_svid >= 0 || data.ingress_cvid >= 0) {
+ 			ret = -EOPNOTSUPP;
+ 			goto err_free;
+ 		}
+@@ -3533,20 +3596,22 @@
+ 	}
+ 
+ 	if (!odev || redirects != 1 ||
+-	    (vlan_pops && data.ingress_vid < 0) ||
++	    vlan_pops != data.ingress_tags ||
+ 	    is_zero_ether_addr(data.eth.dst)) {
+ 		ret = -EOPNOTSUPP;
+ 		goto err_tdev;
+ 	}
+ 	reject_reason = PPE_FT_REJECT_OUTPUT_DEVICE;
+ 	if (!tunnel_encap && !edma_port_dev_check(odev) &&
+-	    ppe_ft_dsa_port(odev, NULL) < 0 &&
++	    ppe_ft_dsa_resolve(odev, NULL) < 0 &&
+ 	    (!ft->ppe_dev->variant->has_vports ||
+ 	     odev->type != ARPHRD_ETHER || !odev->ieee80211_ptr)) {
+ 		ret = -EOPNOTSUPP;
+ 		goto err_tdev;
+ 	}
+ 
++	flow->path_dev[1] = odev;
++	dev_hold(odev);
+ 	flow->entry.pmtu = odev->mtu;
+ 
+ 	/* The PPPoE L3 interface carries the session ID, so it needs
+@@ -3557,6 +3622,43 @@
+ 		goto err_tdev;
+ 	}
+ 
++	if (is_valid_ether_addr(data.eth.src)) {
++		bool local;
++
++		rcu_read_lock();
++		local = dev_getbyhwaddr_rcu(dev_net(odev), ARPHRD_ETHER,
++					    data.eth.src);
++		rcu_read_unlock();
++		data.bridge = !local;
++	}
++	/* STP queries require RTNL. Acquire it before the flow lock to match
++	 * topology-notifier ordering, and hold it through publication.
++	 */
++	if (data.bridge) {
++		/* NETDEV_DOWN flushes this workqueue while holding RTNL. */
++		if (!rtnl_trylock()) {
++			ret = -EAGAIN;
++			goto err_tdev;
++		}
++		bridge_rtnl = true;
++	}
++	if (data.bridge &&
++	    (tunnel_flow || data.pppoe_sid >= 0 ||
++	     data.ingress_pppoe_sid >= 0 || csums ||
++	     !is_valid_ether_addr(data.eth.dst) ||
++	     data.sport != flow->entry.sport ||
++	     data.dport != flow->entry.dport ||
++	     (!flow->entry.is_ipv6 &&
++	      (data.sip != flow->entry.sip.ip4 ||
++	       data.dip != flow->entry.dip.ip4)) ||
++	     !ppe_ft_bridge_path(ft, odev, &data, &nh))) {
++		ret = -EOPNOTSUPP;
++		goto err_tdev;
++	}
++
++	routed_ip = !data.bridge && !tunnel_flow && data.pppoe_sid < 0 &&
++		    data.ingress_pppoe_sid < 0;
++
+ 	reject_reason = PPE_FT_REJECT_INGRESS_DEVICE;
+ 	/* Resolve the ingress identity. Tagged physical ingress needs a VLAN
+ 	 * uplink. Wireless ingress takes its own VP reference so the mapping
+@@ -3565,7 +3667,6 @@
+ 	 */
+ 	if (data.ingress_ifindex) {
+ 		struct net_device *idev;
+-		struct dsa_port *dp;
+ 		struct net_device *master;
+ 		int vp_ret = 0;
+ 
+@@ -3584,35 +3685,73 @@
+ 		ether_addr_copy(data.eth.ingress,
+ 				master ? master->dev_addr : idev->dev_addr);
+ 		rcu_read_unlock();
++		flow->path_dev[0] = idev;
++		dev_hold(idev);
+ 		imtu = idev->mtu;
++		if (!tunnel_flow)
++			ppe_flow_account_bind(&flow->rx_account, idev,
++					      data.ingress_svid, data.ingress_cvid);
+ 
+ 		if (edma_port_dev_check(idev)) {
+ 			struct edma_port_priv *ipriv = netdev_priv(idev);
+ 
+ 			iport = ipriv->ppe_port->port_id;
+ 		} else if (dsa_user_dev_check(idev)) {
++			struct ppe_ft_dsa_path dsa;
+ 			struct net_device *conduit;
+ 			struct edma_port_priv *ipriv;
+-			int dsa_ivid;
++			int dsa_mode;
+ 
+-			dsa_ivid = ppe_ft_dsa_port(idev, &dp);
+-			if (dsa_ivid < 0) {
+-				vp_ret = dsa_ivid;
++			dsa_mode = ppe_ft_dsa_resolve(idev, &dsa);
++			if (dsa_mode < 0) {
++				vp_ret = dsa_mode;
+ 				goto put_idev;
+ 			}
+-			conduit = dsa_port_to_conduit(dp);
+-
+-			/* The parser exposes one VLAN layer. A user VLAN inside
+-			 * the tag_8021q tag cannot use this path.
++			/* RTL already consumes S; QCA VP ingress currently models
++			 * one customer tag. Neither path can carry another S-tag.
+ 			 */
+-			if (data.ingress_vid >= 0) {
++			if (data.ingress_svid >= 0) {
+ 				vp_ret = -EOPNOTSUPP;
+ 				goto put_idev;
+ 			}
+ 
+-			ipriv = netdev_priv(conduit);
+-			iport = ipriv->ppe_port->port_id;
+-			data.ingress_vid = dsa_ivid;
++			/* RTL837x inserts the PVID below its service tag
++			 * on the CPU link. Recover it only for ingress.
++			 * QCA4B identifies the port through the VP instead.
++			 */
++			if (dsa.qca4b_pvid ||
++			    (dsa.rx_proto == htons(ETH_P_8021AD) &&
++			     dsa_port_is_vlan_filtering(dsa.dp) && routed_ip &&
++			     data.ingress_cvid < 0)) {
++				vp_ret = -EOPNOTSUPP;
++				if (!routed_ip || data.ingress_cvid >= 0)
++					goto put_idev;
++				vp_ret = ppe_ft_routed_pvid(dsa.dp, &bridge_rtnl);
++				if (vp_ret < 0)
++					goto put_idev;
++				if (!dsa.qca4b_pvid)
++					data.ingress_cvid = vp_ret;
++			}
++
++			if (dsa_mode == PPE_FT_DSA_QCA4B) {
++				ingress_vp_vlan = data.ingress_cvid >= 0;
++				reject_reason = PPE_FT_REJECT_INGRESS_VP;
++				vp_ret = ppe_vp_get_qca4b(ft->ppe_dev, idev,
++							  f->common.prio,
++							ingress_vp_vlan);
++				if (vp_ret >= 0)
++					flow->ivp = vp_ret;
++			} else {
++				vp_ret = ppe_ft_vlan_add(dsa.rx_proto, dsa.vid,
++							 &data.ingress_svid,
++							 &data.ingress_cvid);
++				if (vp_ret)
++					goto put_idev;
++				conduit = dsa_port_to_conduit(dsa.dp);
++				ipriv = netdev_priv(conduit);
++				iport = ipriv->ppe_port->port_id;
++				data.ingress_dsa = true;
++			}
+ 		} else if (ft->ppe_dev->variant->has_vports &&
+ 			   idev->type == ARPHRD_ETHER && idev->ieee80211_ptr) {
+ 			reject_reason = PPE_FT_REJECT_INGRESS_VP;
+@@ -3629,41 +3768,70 @@
+ 			goto err_prelock_ivp;
+ 		}
+ 
+-		if (data.ingress_vid >= 0 && iport < 0) {
++		if ((data.ingress_svid >= 0 || data.ingress_cvid >= 0) &&
++		    iport < 0 &&
++		    !ingress_vp_vlan) {
+ 			ret = -EOPNOTSUPP;
+ 			goto err_prelock_ivp;
+ 		}
+ 	}
+ 
+ 	reject_reason = PPE_FT_REJECT_EGRESS_VP;
++	if (!tunnel_flow)
++		ppe_flow_account_bind(&flow->tx_account, odev, nh.svid, nh.cvid);
+ 	if (!tunnel_encap) {
+ 		if (edma_port_dev_check(odev)) {
+ 			port_priv = netdev_priv(odev);
+ 			nh.port = port_priv->ppe_port->port_id;
+ 			nh.l3_if = nh.port;
++			if (nh.svid >= 0)
++				egress_core_port = nh.port;
+ 		} else if (dsa_user_dev_check(odev)) {
+-			struct dsa_port *dp;
+-			int dsa_ovid;
++			struct ppe_ft_dsa_path dsa;
++			int dsa_mode;
+ 
+-			/* The next hop pushes one tag; a switch port
+-			 * with tagged bridge-vlan egress would need
+-			 * its 802.1Q tag inside the tag_8021q one.
++			/* QCA4B carries the switch identity in the VP ATH tag,
++			 * while QCA 802.1Q uses the S-tag slot. Both can keep
++			 * an ordinary user VLAN in the C-tag slot.
+ 			 */
+-			if (nh.vid >= 0) {
+-				ret = -EOPNOTSUPP;
++			dsa_mode = ppe_ft_dsa_resolve(odev, &dsa);
++			if (dsa_mode < 0) {
++				ret = dsa_mode;
+ 				goto err_prelock_ivp;
+ 			}
+-			dsa_ovid = ppe_ft_dsa_port(odev, &dp);
+-			if (dsa_ovid < 0) {
+-				ret = dsa_ovid;
++			if (nh.svid >= 0) {
++				ret = -EOPNOTSUPP;
+ 				goto err_prelock_ivp;
+ 			}
+-			port_priv = netdev_priv(dsa_port_to_conduit(dp));
+-			nh.port = port_priv->ppe_port->port_id;
+-			nh.l3_if = nh.port;
+-			nh.vid = dsa_ovid;
++			if (dsa_mode == PPE_FT_DSA_QCA4B) {
++				if (dsa.qca4b_pvid) {
++					ret = -EOPNOTSUPP;
++					if (!routed_ip || nh.cvid >= 0)
++						goto err_prelock_ivp;
++					ret = ppe_ft_routed_pvid(dsa.dp, &bridge_rtnl);
++					if (ret < 0)
++						goto err_prelock_ivp;
++				}
++				ret = ppe_vp_get_qca4b(ft->ppe_dev, odev,
++						       f->common.prio, false);
++				if (ret < 0)
++					goto err_prelock_ivp;
++				flow->vp = ret;
++				nh.port = ret;
++				nh.l3_if = ppe_ft_vp_l3_if(ft, ret);
++			} else {
++				ret = ppe_ft_vlan_add(dsa.tx_proto, dsa.vid,
++						      &nh.svid, &nh.cvid);
++				if (ret)
++					goto err_prelock_ivp;
++				port_priv = netdev_priv(dsa_port_to_conduit(dsa.dp));
++				nh.port = port_priv->ppe_port->port_id;
++				nh.l3_if = nh.port;
++			}
++			if (dsa.rx_proto == htons(ETH_P_8021AD))
++				egress_core_port = nh.port;
+ 			flow->egress_dev = odev;
+-			flow->egress_vid = dsa_ovid;
++			flow->egress_vid = dsa.vid;
+ 			dev_hold(flow->egress_dev);
+ 		} else {
+ 			ret = ppe_vp_get(ft->ppe_dev, odev,
+@@ -3679,6 +3847,11 @@
+ 	}
+ 
+ 	if (flow->ivp >= 0) {
++		flow->vp_flow.bridge = data.bridge;
++		if (data.bridge) {
++			ether_addr_copy(flow->vp_flow.smac, data.eth.src);
++			ether_addr_copy(flow->vp_flow.dmac, data.eth.dst);
++		}
+ 		flow->vp_flow.key.is_ipv6 = flow->entry.is_ipv6;
+ 		flow->vp_flow.key.protocol =
+ 			flow->entry.proto == PPE_FLOW_PROTOCOL_TCP ?
+@@ -3692,6 +3865,10 @@
+ 			flow->vp_flow.key.sip.ip4 = flow->entry.sip.ip4;
+ 			flow->vp_flow.key.dip.ip4 = flow->entry.dip.ip4;
+ 		}
++		if (ingress_vp_vlan) {
++			flow->vp_flow.key.vlan_proto = htons(ETH_P_8021Q);
++			flow->vp_flow.key.vlan_id = data.ingress_cvid;
++		}
+ 	}
+ 
+ 	if (tunnel_flow && !lwt_tunnel) {
+@@ -3722,7 +3899,93 @@
+ 	 * destination of DNAT from the next hop, and the translated L4
+ 	 * port from the flow entry itself.
+ 	 */
++	flow->rule.entry = flow->entry;
++	flow->rule.nh = nh;
++	flow->rule.data = data;
++	flow->rule.output_ifindex = odev->ifindex;
++	flow->rule.priority = f->common.prio;
++
+ 	mutex_lock(&ft->lock);
++	/* Reject paths sampled across a notifier, including an unregister that
++	 * ran before this flow became visible. A future request can resample.
++	 */
++	if (topology_seq != ft->topology_seq ||
++	    READ_ONCE(odev->reg_state) != NETREG_REGISTERED ||
++	    (flow->path_dev[0] && READ_ONCE(flow->path_dev[0]->reg_state) !=
++	     NETREG_REGISTERED)) {
++		ret = -EAGAIN;
++		goto err_vp;
++	}
++	ppe_flow_account_prune(&flow->rx_account, NULL);
++	ppe_flow_account_prune(&flow->tx_account, NULL);
++	ret = ppe_ft_flow_refresh(ft, flow, tunnel_flow);
++	if (ret) {
++		if (ret > 0)
++			ret = 0;
++		goto err_vp;
++	}
++	if (data.bridge) {
++		/* Recheck while RTNL and the transaction lock still cover the
++		 * topology. Never publish peer MACs in a router MY_MAC slot.
++		 */
++		struct ppe_flow_nexthop bridge_nh = { .vlan_only = true };
++		int source = flow->ivp >= 0 ? flow->ivp : iport;
++
++		struct ppe_ft_data check_data = data;
++		struct ppe_flow_nexthop check_nh = nh;
++
++		if (data.ingress_dsa) {
++			check_data.ingress_svid = -1;
++			check_nh.svid = -1;
++		}
++		if (source < 0 ||
++		    !ppe_ft_bridge_path(ft, odev, &check_data, &check_nh)) {
++			ret = -EOPNOTSUPP;
++			goto err_vp;
++		}
++		flow->iport = iport;
++		flow->entry.fwd_type = PPE_FLOW_FWD_TYPE_BRIDGE;
++		flow->entry.bridge_port = nh.port;
++		if (data.ingress_dsa) {
++			if (egress_core_port >= 0) {
++				ret = ppe_ft_core_port_get(ft, egress_core_port, false);
++				if (ret)
++					goto err_vp;
++				flow->core_egress_port = egress_core_port;
++			}
++			flow->vlan = ppe_ft_vlan_get(ft, iport, data.ingress_svid,
++						     data.ingress_cvid, imtu, true,
++						     data.ingress_cvid >= 0);
++			if (flow->vlan < 0) {
++				ret = flow->vlan;
++				goto err_core_egress;
++			}
++			ret = ppe_ft_vlan_bridge_peer_get(ft, flow->vlan, nh.port);
++			if (ret)
++				goto err_vlan;
++			flow->bridge_peer = nh.port;
++			source = ppe_ft_vlan_source_vp(ft, flow->vlan,
++						    flow->path_dev[0]);
++			if (source < 0) {
++				ret = source;
++				goto err_vlan;
++			}
++			/* QSDK bridge NH carries only output VLAN format/VIDs. */
++			bridge_nh.svid = nh.svid;
++			bridge_nh.cvid = nh.cvid;
++			flow->nexthop = ppe_ft_nexthop_get(ft, &bridge_nh);
++			if (flow->nexthop < 0) {
++				ret = flow->nexthop;
++				goto err_vlan;
++			}
++			flow->entry.nexthop = flow->nexthop;
++			flow->entry.bridge_nexthop_valid = true;
++		}
++		flow->entry.src_l3_if = source;
++		flow->entry.src_l3_if_valid = true;
++		goto add_host;
++	}
++
+ 	if (tunnel_flow) {
+ 		struct in6_addr local, remote;
+ 		int link, mtu;
+@@ -3801,6 +4064,14 @@
+ 	}
+ 
+ 	reject_reason = PPE_FT_REJECT_RESOURCE;
++	if (egress_core_port >= 0) {
++		ret = ppe_ft_core_port_get(ft, egress_core_port, false);
++		ret = ppe_ft_resource_result(ft, PPE_FT_RES_CORE, ret);
++		if (ret)
++			goto err_pub_ip;
++		flow->core_egress_port = egress_core_port;
++	}
++
+ 	/* An ingress virtual port is an independent L3 endpoint.  A flow
+ 	 * may be accepted without its reverse direction, so it cannot rely
+ 	 * on the reverse rule to publish the bridge MAC or configure the VP
+@@ -3814,34 +4085,131 @@
+ 			ppe_ft_my_mac_get(ft, data.eth.ingress);
+ 		if (flow->ingress_my_mac < 0) {
+ 			ret = flow->ingress_my_mac;
+-			goto err_pub_ip;
++			goto err_core_egress;
+ 		}
+ 
+ 		ret = ppe_l3_if_set(ft->ppe_dev, ingress_l3_if,
+ 				    data.eth.ingress, imtu, -1);
++		ret = ppe_ft_resource_result(ft, PPE_FT_RES_L3_SETUP, ret);
+ 		if (ret)
+ 			goto err_ingress_my_mac;
+ 
+-		ret = ppe_port_l3_if_set(ft->ppe_dev, flow->ivp,
+-					 ingress_l3_if);
++		ret = ppe_ft_port_l3_if_set(ft, flow->ivp, ingress_l3_if);
++		ret = ppe_ft_resource_result(ft, PPE_FT_RES_L3_SETUP, ret);
+ 		if (ret)
+ 			goto err_ingress_my_mac;
+ 
+ 		ret = ppe_l3_if_my_mac_set(ft->ppe_dev, ingress_l3_if,
+ 					   flow->ingress_my_mac, true);
++		ret = ppe_ft_resource_result(ft, PPE_FT_RES_L3_SETUP, ret);
+ 		if (ret)
+ 			goto err_ingress_my_mac;
+ 	}
+ 
+-	if (data.ingress_vid >= 0) {
+-		flow->vlan = ppe_ft_vlan_get(ft, iport, data.ingress_vid,
+-					     imtu);
++	if ((data.ingress_svid >= 0 || data.ingress_cvid >= 0) &&
++	    (!ingress_vp_vlan || data.ingress_pppoe_sid >= 0)) {
++		int port = flow->ivp >= 0 ? flow->ivp : iport;
++
++		flow->vlan = ppe_ft_vlan_get(ft, port, data.ingress_svid,
++					     data.ingress_cvid, imtu,
++					     data.ingress_svid >= 0,
++					     (data.ingress_pppoe_sid >= 0 ||
++					      data.ingress_dsa ||
++					      data.ingress_svid >= 0) &&
++					     data.ingress_cvid >= 0);
+ 		if (flow->vlan < 0) {
+ 			ret = flow->vlan;
+ 			goto err_ingress_my_mac;
+ 		}
+ 	}
+ 
++	/* Pin the input independently of the output rule. An active tagged
++	 * session binds its VLAN VSI to the same L3 used by PPPoE lookup.
++	 */
++	reject_reason = PPE_FT_REJECT_INGRESS_L3;
++	flow->iport = iport;
++	if (!tunnel_flow || tunnel_encap) {
++		int src_l3_if = flow->ivp >= 0 ?
++			ppe_ft_vp_l3_if(ft, flow->ivp) : iport;
++
++		if (flow->vlan >= 0)
++			src_l3_if = ppe_ft_vlan_l3_if(ft, flow->vlan);
++		if (flow->vlan >= 0 && ft->vlans[flow->vlan].pppoe >= 0 &&
++		    data.ingress_pppoe_sid < 0) {
++			ret = -EOPNOTSUPP;
++			goto err_vlan;
++		}
++		if (data.ingress_pppoe_sid >= 0) {
++			int physical = flow->ivp >= 0 ?
++				ppe_vp_physical_port(ft->ppe_dev, flow->ivp) : iport;
++			int session_index = -1;
++
++			for (i = 0; i < PPE_FT_PPPOE_SESSIONS; i++) {
++				struct ppe_ft_pppoe *session = &ft->pppoe[i];
++
++				if (!session->connected || session->poisoned ||
++				    session->sid != data.ingress_pppoe_sid ||
++				    session->port != physical ||
++				    session->svid != data.ingress_svid ||
++				    session->cvid != data.ingress_cvid)
++					continue;
++				if (session_index >= 0) {
++					ret = -EOPNOTSUPP;
++					goto err_vlan;
++				}
++				session_index = i;
++			}
++			if (session_index < 0) {
++				ret = -ENOTCONN;
++				goto err_vlan;
++			}
++			ret = ppe_ft_pppoe_activate(ft, session_index, flow->ivp);
++			if (ret)
++				goto err_vlan;
++			if (flow->vlan != ft->pppoe[session_index].vlan) {
++				ret = -EEXIST;
++				goto err_vlan;
++			}
++			ft->pppoe[session_index].ref.refcnt++;
++			flow->ingress_pppoe = session_index;
++			src_l3_if = ppe_ft_pppoe_hw_l3_if(ft, session_index);
++		}
++		if (src_l3_if < 0 || src_l3_if >= PPE_IN_L3_IF_TBL_ENTRIES) {
++			ret = -EOPNOTSUPP;
++			goto err_vlan;
++		}
++		flow->entry.src_l3_if = src_l3_if;
++		flow->entry.src_l3_if_valid = true;
++
++		/* Bind the MAC to the selected interface even when an ingress VP
++		 * already holds it. PPPoE can override that VP's L3 interface.
++		 */
++		if (is_valid_ether_addr(data.eth.ingress)) {
++			if (flow->ingress_my_mac < 0) {
++				flow->ingress_my_mac =
++					ppe_ft_my_mac_get(ft, data.eth.ingress);
++				if (flow->ingress_my_mac < 0) {
++					ret = flow->ingress_my_mac;
++					goto err_vlan;
++				}
++			}
++			ret = ppe_l3_if_my_mac_set(ft->ppe_dev, src_l3_if,
++						   flow->ingress_my_mac, true);
++			if (ret)
++				goto err_vlan;
++			/* Retain the underlay MAC for ordinary VLAN routing after
++			 * this session withdraws and restores its VSI selector.
++			 */
++			if (flow->vlan >= 0 && flow->ingress_pppoe >= 0) {
++				ret = ppe_l3_if_my_mac_set(ft->ppe_dev,
++							   ppe_ft_vlan_l3_if(ft, flow->vlan),
++							   flow->ingress_my_mac, true);
++				if (ret)
++					goto err_vlan;
++			}
++		}
++	}
++
+ 	/* A PPPoE push routes the flow through the L3 interface of its
+ 	 * session, which encapsulates on egress; the session table
+ 	 * entry of the slot terminates the reverse direction, whose
+@@ -3849,23 +4217,34 @@
+ 	 */
+ 	reject_reason = PPE_FT_REJECT_PPPOE;
+ 	if (data.pppoe_sid >= 0) {
++		int pppoe_port = nh.port;
++
+ 		/* A PPPoE session is matched by an ingress physical-port
+ 		 * bitmap that cannot represent a virtual port, so a PPPoE
+ 		 * flow egressing a VAP is not offloadable.
+ 		 */
+-		if (flow->vp >= 0) {
++		if (flow->vp >= 0 &&
++		    !ppe_vp_is_qca4b(ft->ppe_dev, flow->vp)) {
+ 			ret = -EOPNOTSUPP;
+ 			goto err_vlan;
+ 		}
++		if (flow->vp >= 0) {
++			pppoe_port = ppe_vp_physical_port(ft->ppe_dev, flow->vp);
++			if (pppoe_port < 0) {
++				ret = pppoe_port;
++				goto err_vlan;
++			}
++		}
+ 
+-		flow->pppoe = ppe_ft_pppoe_get(ft, data.pppoe_sid,
++		flow->pppoe = ppe_ft_pppoe_get(ft, NULL, data.pppoe_sid,
+ 					       data.eth.dst, data.eth.src,
+-					       nh.port, nh.vid);
++					       pppoe_port, nh.svid, nh.cvid,
++					       flow->vp);
+ 		if (flow->pppoe < 0) {
+ 			ret = flow->pppoe;
+ 			goto err_vlan;
+ 		}
+-		nh.l3_if = ppe_ft_pppoe_l3_if(ft, flow->pppoe);
++		nh.l3_if = ppe_ft_pppoe_hw_l3_if(ft, flow->pppoe);
+ 	}
+ 	reject_reason = PPE_FT_REJECT_RESOURCE;
+ 
+@@ -3887,6 +4266,7 @@
+ 		if (data.pppoe_sid < 0) {
+ 			ret = ppe_l3_if_set(ft->ppe_dev, nh.l3_if,
+ 					    data.eth.src, odev->mtu, -1);
++			ret = ppe_ft_resource_result(ft, PPE_FT_RES_L3_SETUP, ret);
+ 			if (ret)
+ 				goto err_my_mac;
+ 		}
+@@ -3899,90 +4279,166 @@
+ 		 * session table instead.
+ 		 */
+ 		if (data.pppoe_sid < 0) {
+-			ret = ppe_port_l3_if_set(ft->ppe_dev, nh.port,
+-						 nh.l3_if);
++			ret = ppe_ft_port_l3_if_set(ft, nh.port, nh.l3_if);
++			ret = ppe_ft_resource_result(ft, PPE_FT_RES_L3_SETUP, ret);
+ 			if (ret)
+ 				goto err_my_mac;
+ 		}
+ 
+ 		ret = ppe_l3_if_my_mac_set(ft->ppe_dev, nh.l3_if,
+ 					   flow->my_mac, true);
++		ret = ppe_ft_resource_result(ft, PPE_FT_RES_L3_SETUP, ret);
+ 		if (ret)
+ 			goto err_my_mac;
+ 	}
+ 
+-	nexthop = find_first_zero_bit(ft->nexthop_used,
+-				      ft->ppe_dev->variant->num_nexthop_entries);
+-	if (nexthop >= ft->ppe_dev->variant->num_nexthop_entries) {
+-		ret = -ENOSPC;
++	nexthop = ppe_ft_resource_result(ft, PPE_FT_RES_NEXTHOP,
++					 ppe_ft_nexthop_get(ft, &nh));
++	if (nexthop < 0) {
++		ret = nexthop;
+ 		goto err_my_mac;
+ 	}
+ 
+-	ret = ppe_nexthop_set(ft->ppe_dev, nexthop, &nh);
+-	if (ret)
+-		goto err_my_mac;
+-
+ 	flow->nexthop = nexthop;
+ 	flow->entry.nexthop = nexthop;
+ 
+-	ret = ppe_ft_host_get(ft, &flow->entry);
+-	if (ret)
+-		goto err_my_mac;
+-
+-	ret = ppe_flow_entry_add(ft->ppe_dev, &flow->entry);
+-	if (ret < 0)
++add_host:
++	memset(&operation, 0, sizeof(operation));
++	operation.index = -1;
++	ret = ppe_ft_resource_result(ft, PPE_FT_RES_HOST,
++				    ppe_ft_host_get(ft, &flow->entry, &operation));
++	if (ret) {
++		if (operation.pending)
++			goto pending_add;
++		goto err_nexthop;
++	}
++
++	ret = ppe_ft_resource_result(ft, PPE_FT_RES_FLOW_ADD,
++				    ppe_flow_entry_add(ft->ppe_dev, &flow->entry,
++							   &operation));
++	if (ret < 0) {
++		if (operation.pending)
++			goto pending_add;
++		if (operation.index >= 0) {
++			flow->index = operation.index;
++			goto err_added_flow;
++		}
+ 		goto err_host;
++	}
+ 	flow->index = ret;
+ 
++	/* A recycled table index can retain counters from its previous owner.
++	 * Seed before enabling so neither upper stats nor conntrack inherit it.
++	 */
++	ret = ppe_flow_stats_get(ft->ppe_dev, flow->index,
++				 &flow->packets, &flow->bytes);
++	ret = ppe_ft_resource_result(ft, PPE_FT_RES_FLOW_READBACK, ret);
++	if (ret)
++		goto err_added_flow;
++
+ 	ret = ppe_flow_entry_enable(ft->ppe_dev, flow->index, true);
++	ret = ppe_ft_resource_result(ft, PPE_FT_RES_FLOW_ENABLE, ret);
+ 	if (ret)
+-		goto err_hw_flow;
++		goto err_added_flow;
++
++	ret = ppe_flow_entry_matches(ft->ppe_dev, flow->index, &flow->entry);
++	ret = ppe_ft_resource_result(ft, PPE_FT_RES_FLOW_READBACK, ret);
++	if (ret) {
++		atomic_long_inc(&ft->flow_readback_failures);
++		/* An unknown read failure cannot prove whether the previous or new
++		 * row is active. Retain the new dependencies even when this index
++		 * already has a software owner; releasing either set could leave a
++		 * hardware row pointing at a reused side-table entry.
++		 */
++		if (ret != -ENOENT && ret != -ESTALE) {
++			if (!ft->flow_owners[flow->index])
++				ft->flow_owners[flow->index] = flow;
++			ppe_ft_flow_quarantine(ft, flow);
++			flow = NULL;
++			goto err_unlock;
++		}
++		goto err_host;
++	}
++
++	old = ft->flow_owners[flow->index];
++	if (old && old != flow) {
++		atomic_long_inc(&ft->flow_index_conflicts);
++		ppe_ft_flow_forget(ft, old);
++	}
++	ft->flow_owners[flow->index] = flow;
+ 
+ 	ret = rhashtable_lookup_insert_fast(&ft->flows, &flow->node,
+ 					    ppe_ft_params);
++	ret = ppe_ft_resource_result(ft, PPE_FT_RES_FLOW_PUBLISH, ret);
+ 	if (ret)
+ 		goto err_hw_flow;
++	ppe_ft_flow_count_inc(ft, flow);
+ 
+ 	if (flow->ivp >= 0) {
+ 		ret = ppe_vp_flow_add(ft->ppe_dev, flow->ivp,
+ 				      &flow->vp_flow);
++		ret = ppe_ft_resource_result(ft, PPE_FT_RES_VP_PUBLISH, ret);
+ 		if (ret) {
+ 			rhashtable_remove_fast(&ft->flows, &flow->node,
+ 					       ppe_ft_params);
++			ppe_ft_flow_count_dec(ft, flow);
+ 			goto err_hw_flow;
+ 		}
+ 	}
+ 
+-	set_bit(nexthop, ft->nexthop_used);
+ 	mutex_unlock(&ft->lock);
++	if (bridge_rtnl)
++		rtnl_unlock();
+ 	if (tdev)
+ 		dev_put(tdev);
+ 
+ 	return 0;
+ 
++pending_add:
++	ppe_ft_flow_pending(ft, flow);
++	flow = NULL;
++	goto err_unlock;
++err_added_flow:
++	/* The row is not a published owner until enable and readback both
++	 * succeed. Remove the add result directly. If that fails, preserve the
++	 * new dependencies whether or not the index has a previous owner.
++	 */
++	cleanup_ret = ppe_flow_entry_del(ft->ppe_dev, flow->index);
++	if (cleanup_ret && cleanup_ret != -ENOENT) {
++		if (!ft->flow_owners[flow->index])
++			ft->flow_owners[flow->index] = flow;
++		ppe_ft_flow_quarantine(ft, flow);
++		flow = NULL;
++		goto err_unlock;
++	}
++	goto err_host;
+ err_hw_flow:
+-	if (!ppe_ft_flow_hw_del(ft, flow)) {
+-		/* The hardware flow could not be removed and keeps forwarding
+-		 * through its next hop; reserve that next-hop index so it is not
+-		 * reused underneath the leaked flow.
++	if (!ppe_ft_flow_hw_del(ft, flow, false)) {
++		/* The quarantined flow retains its next-hop reference so the
++		 * shared row cannot be released or reused underneath it.
+ 		 */
+-		set_bit(flow->nexthop, ft->nexthop_used);
+ 		ppe_ft_flow_quarantine(ft, flow);
+ 		flow = NULL;
+ 		goto err_unlock;
+ 	}
+ 	ppe_ft_host_put(ft, &flow->entry);
+-	goto err_my_mac;
++	goto err_nexthop;
+ err_host:
+ 	ppe_ft_host_put(ft, &flow->entry);
++err_nexthop:
++	ppe_ft_nexthop_put(ft, flow->nexthop);
+ err_my_mac:
+ 	ppe_ft_my_mac_put(ft, flow->my_mac);
+ err_pppoe:
+ 	ppe_ft_pppoe_put(ft, flow->pppoe);
+ err_vlan:
++	ppe_ft_pppoe_put(ft, flow->ingress_pppoe);
++	ppe_ft_vlan_bridge_peer_put(ft, flow->vlan, flow->bridge_peer);
+ 	ppe_ft_vlan_put(ft, flow->vlan);
+ err_ingress_my_mac:
+ 	ppe_ft_my_mac_put(ft, flow->ingress_my_mac);
++err_core_egress:
++	ppe_ft_core_port_put(ft, flow->core_egress_port, false);
+ err_pub_ip:
+ 	ppe_ft_pub_ip_put(ft, flow->pub_ip);
+ err_vp:
+@@ -3998,6 +4454,8 @@
+ 		dev_put(tdev);
+ 	goto err_free;
+ err_prelock_ivp:
++	if (flow->vp >= 0)
++		ppe_vp_put(ft->ppe_dev, flow->vp);
+ 	if (flow->ivp >= 0)
+ 		ppe_vp_put(ft->ppe_dev, flow->ivp);
+ 	if (tdev)
+@@ -4005,9 +4463,16 @@
+ err_free:
+ 	if (ret)
+ 		atomic_long_inc(&ft->rejects[reject_reason]);
++	if (flow) {
++		ppe_ft_path_put(flow);
++		ppe_flow_account_put(&flow->rx_account);
++		ppe_flow_account_put(&flow->tx_account);
++	}
+ 	if (flow && flow->egress_dev)
+ 		dev_put(flow->egress_dev);
+ 	kfree_rcu(flow, rcu);
++	if (bridge_rtnl)
++		rtnl_unlock();
+ 
+ 	return ret;
+ }

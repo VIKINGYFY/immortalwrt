@@ -1,0 +1,1928 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: manage virtual ports and tagged paths
+
+Track virtual port ownership, tag mode and forwarding identity through
+creation, uplink changes and teardown.
+
+Split from:
+  0517-net-ppe-virtual-port-lifecycle.patch - [PATCH] net: ethernet: qualcomm: manage virtual port and netdevice lifetime
+  0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+  0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+  0635-net-ethernet-qualcomm-ppe-offload-qca4b-user-vlan-ingress.patch - [PATCH] net: ethernet: qualcomm: ppe offload QCA4B user VLAN ingress
+  0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch - [PATCH] net: ethernet: qualcomm: ppe: harden QCA4B lifecycle
+  0657-net-ppe-vp-uplink-lifecycle.patch - [PATCH] net: ethernet: qualcomm: manage virtual port uplink ownership
+  0663-net-ppe-direct-switch-transport.patch - [PATCH] net: ethernet: qualcomm: implement Direct Switch ring transport
+  0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+  0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+  0678-net-ppe-rtl837x-ingress-source-vp.patch - [PATCH] net: ppe: select exact RTL837x ingress source virtual ports
+
+Merged from:
+  0517-net-ppe-virtual-port-lifecycle.patch - [PATCH] net: ethernet: qualcomm: manage virtual port and netdevice lifetime
+  0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+  0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+  0635-net-ethernet-qualcomm-ppe-offload-qca4b-user-vlan-ingress.patch - [PATCH] net: ethernet: qualcomm: ppe offload QCA4B user VLAN ingress
+  0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch - [PATCH] net: ethernet: qualcomm: ppe: harden QCA4B lifecycle
+  0651-02-net-ppe-vp-transport-identity.patch - [PATCH] net: ppe: retain virtual-port transport identity
+  0657-net-ppe-vp-uplink-lifecycle.patch - [PATCH] net: ethernet: qualcomm: manage virtual port uplink ownership
+  0663-net-ppe-direct-switch-transport.patch - [PATCH] net: ethernet: qualcomm: implement Direct Switch ring transport
+  0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+  0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+  0678-net-ppe-rtl837x-ingress-source-vp.patch - [PATCH] net: ppe: select exact RTL837x ingress source virtual ports
+
+Previous sources (0517-net-ppe-virtual-port-lifecycle.patch):
+  Merged from:
+    0517-01-net-ethernet-qualcomm-ppe-add-virtual-ports.patch
+    0517-02-net-ethernet-qualcomm-ppe-track-virtual-port-device-events.patch
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0520-net-ppe-virtual-port-redirect-ownership.patch):
+  Previous merged from (0520-net-ppe-virtual-port-redirect-ownership.patch):
+    0520-01-net-ethernet-qualcomm-ppe-intercept-virtual-port-uplink.patch
+    0520-02-net-ethernet-qualcomm-ppe-harden-virtual-port-rx-and-teardown.patch
+
+Previous sources (0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch):
+  Quarantine a QCA4B VP when ATH or hardware rollback cannot restore the
+  previous state. Invalidate flows referencing a QCA4B VP when its MAC, MTU,
+  or bridge topology changes so stale hardware rows cannot survive
+  reconfigure.
+
+Previous sources (0651-02-net-ppe-vp-transport-identity.patch):
+  Split from:
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+  Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+    0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+    0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+
+Previous sources (0657-net-ppe-vp-uplink-lifecycle.patch):
+  Previous merged from (0657-net-ppe-vp-uplink-lifecycle.patch):
+    0657-net-ethernet-qualcomm-ppe-optimize-vp-uplink-tx.patch
+    0658-net-ethernet-qualcomm-ppe-protect-vp-uplink-handoff.patch
+    0659-net-ethernet-qualcomm-ppe-quiesce-vp-carrier-tx.patch
+    0661-net-ethernet-qualcomm-ppe-initialize-vp-network-header.patch
+
+Previous sources (0663-net-ppe-direct-switch-transport.patch):
+  Original-author: JiaY-shi <shi05275@163.com>
+  Merged from:
+    0663-net-ethernet-qualcomm-ppe-add-direct-switch-ring-transport.patch
+    0664-net-ethernet-qualcomm-ppe-coalesce-DS-index-retries.patch
+    0665-net-ethernet-qualcomm-ppe-wake-stalled-DS-refill.patch
+    0666-net-ethernet-qualcomm-ppe-expose-DS-availability.patch
+  Based on work by:
+    JiaY-shi <shi05275@163.com>
+  Link: https://git.codelinaro.org/clo/qsdk/oss/lklm/nss-dp/-/tree/23928147cfb6f55638cc0a27f700831623ed679c
+  Link: https://git.codelinaro.org/clo/qsdk/oss/lklm/nss-ppe/-/tree/d53eff24bf257a8bb1b2f68beb3aa06332bfd567
+
+Previous sources (0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch):
+  Link: https://github.com/everything411/qsdk/tree/21a8d13393aa8c7d2abf806e62a8dac2ba7af52f
+
+Previous sources (0678-net-ppe-rtl837x-ingress-source-vp.patch):
+  Merged from:
+    0678-net-ppe-rtl837x-ingress-source-vp.patch - net: ppe: select exact RTL837x ingress source virtual ports
+    0686-net-ppe-defer-vp-slot-reuse-until-rcu-grace.patch - net: ppe: defer virtual port slot reuse until readers retire
+  Previous split from (0678-net-ppe-rtl837x-ingress-source-vp.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
+@@ -0,0 +1,1745 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (c) 2026 Kenneth Kasilag <kenneth@kasilag.me> */
++
++/* Virtual port offload for non-PPE net devices (wireless VAPs).
++ *
++ * A virtual port (VP) is a PPE port number past the physical ones,
++ * bound to a net device the PPE cannot reach directly. The L3 flow
++ * engine forwards a matched flow to the VP; the VP's L2_VP_PORT_TBL
++ * entry points its physical port at the CPU and its unicast queue at
++ * the CPU port's queue, so the packet lands on an EDMA ring already
++ * NAT'd and rewritten, and the EDMA receive path transmits it out the
++ * bound device (edma_rx.c). The reverse direction is offloaded by the
++ * source-tagged ingress injection described below.
++ *
++ * The address of a wireless station is owned by the software bridge,
++ * so a VP does no learning of its own - the same assisted-learning
++ * split the rest of the series uses for foreign ports.
++ *
++ * The reverse (wireless->wired) direction is offloaded too: a netfilter
++ * ingress hook on the bound device injects a received frame into the PPE
++ * tagged with the virtual port as its source (edma_tx_vp_inject), so the
++ * hardware routes and NATs the uplink. The ingress hook is used rather
++ * than a netdev_rx_handler because the bound VAP is a bridge port and the
++ * bridge already owns its rx_handler; the ingress hook runs before the
++ * bridge and coexists with it. If netfilter ingress hooks are unavailable,
++ * registration fails open and the independently useful downlink VP remains.
++ */
++
++#include <linux/atomic.h>
++#include <linux/cleanup.h>
++#include <linux/bitfield.h>
++#include <linux/etherdevice.h>
++#include <linux/if_ether.h>
++#include <linux/if_vlan.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/limits.h>
++#include <linux/kernel.h>
++#include <linux/mutex.h>
++#include <linux/netdevice.h>
++#include <linux/netfilter.h>
++#include <linux/rcupdate.h>
++#include <linux/rhashtable.h>
++#include <linux/rtnetlink.h>
++#include <linux/regmap.h>
++#include <linux/seq_file.h>
++#include <linux/skbuff.h>
++#include <linux/tcp.h>
++#include <linux/udp.h>
++#include <linux/workqueue.h>
++
++#include <net/dsa.h>
++#include <net/dst_metadata.h>
++#include <net/ip.h>
++
++#include "edma.h"
++#include "edma_port.h"
++#include "edma_tx.h"
++#include "ppe.h"
++#include "ppe_config.h"
++#include "ppe_flowtable.h"
++#include "ppe_regs.h"
++#include "ppe_vp.h"
++
++/* The PPE CPU port, whose queue the EDMA rings drain. */
++#define PPE_VP_CPU_PORT		0
++
++enum ppe_vp_slot_type {
++	PPE_VP_SLOT_NONE,
++	PPE_VP_SLOT_WIRELESS,
++	PPE_VP_SLOT_QCA4B,
++	PPE_VP_SLOT_RTL837X_SOURCE,
++};
++
++struct ppe_vp_slot {
++	struct net_device __rcu *dev;
++	struct rhashtable flows;
++	atomic_t nflows;
++	struct nf_hook_ops nf_ops;
++	struct rcu_work retire_work;
++	struct ppe_vp *owner;
++	bool retiring;
++	u64 host_mac;		/* router (bridge) MAC; zero = inject all unicast */
++	int vp;			/* PPE port id, read by the ingress hook */
++	int refcnt;
++	enum ppe_vp_slot_type type;
++	u8 switch_port;
++	u8 physical_port;
++	s16 source_cvid;
++	struct metadata_dst *dsa_meta;
++	u32 athtag_orig_prx;
++	u32 athtag_orig_eg_vp[3];
++	bool hook_registered;
++	bool poisoned;
++	bool miss_disabled;
++	bool athtag_active;
++	bool carrier_up;
++};
++
++struct ppe_vp {
++	struct ppe_device *ppe_dev;
++	struct mutex lock;		/* serialises slot allocation */
++	struct notifier_block notifier;
++	bool inject_disabled;
++	u64 retire_queued, retire_completed;
++	u32 athtag_orig_eg_gen;
++	u32 athtag_orig_rx[PPE_PORT_ID_COUNT];
++	u8 athtag_rx_users[PPE_PORT_ID_COUNT];
++	u8 athtag_users;
++	struct ppe_vp_slot slots[PPE_VP_SLOTS];
++};
++
++static DEFINE_MUTEX(ppe_vp_lifetime_lock);
++
++static const struct rhashtable_params ppe_vp_flow_params = {
++	.head_offset = offsetof(struct ppe_vp_flow, node),
++	.key_offset = offsetof(struct ppe_vp_flow, key),
++	.key_len = sizeof(struct ppe_vp_flow_key),
++	.automatic_shrinking = true,
++};
++
++/* Program or tear down the L2_VP_PORT_TBL entry and unicast queue map
++ * of a virtual port. The field set mirrors the vendor driver's
++ * ppe_drv_port_alloc() for a wireless virtual port.
++ */
++static int ppe_vp_hw_set(struct ppe_device *ppe_dev, int vp,
++			 int physical_port, int mtu, bool active)
++{
++	struct ppe_queue_ucast_dest queue_dst = {};
++	int ret, res_start, res_end;
++	u32 mtu_tbl[3] = {};
++	u32 tbl[4] = {};
++	u32 mtu_reg, reg;
++
++	if (active) {
++		/* A wireless virtual port is routed, not bridged, so it has
++		 * no VSI and must forward on an invalid one; it accepts any
++		 * address, is backed by the CPU port, and is marked an
++		 * active VP. Learning stays off (the zeroed learn fields) -
++		 * the software bridge owns station addresses.
++		 */
++		tbl[0] = PPE_L2_VP_PORT_W0_INVALID_VSI_FWD_EN |
++			 PPE_L2_VP_PORT_W0_PROMISC_EN |
++			 FIELD_PREP(PPE_L2_VP_PORT_W0_PHYSICAL_PORT,
++				    physical_port);
++		tbl[1] = PPE_L2_VP_PORT_W1_VP_TYPE |
++			 PPE_L2_VP_PORT_W1_CONTEXT_ACTIVE;
++		PPE_MRU_MTU_CTRL_SET_MRU(mtu_tbl, mtu + ETH_HLEN);
++		PPE_MRU_MTU_CTRL_SET_MTU(mtu_tbl, mtu + ETH_HLEN);
++		PPE_MRU_MTU_CTRL_SET_MRU_CMD(mtu_tbl,
++					     PPE_ACTION_REDIRECT_TO_CPU);
++		PPE_MRU_MTU_CTRL_SET_MTU_CMD(mtu_tbl, PPE_ACTION_DROP);
++		PPE_MRU_MTU_CTRL_SET_RX_CNT_EN(mtu_tbl, true);
++		PPE_MRU_MTU_CTRL_SET_TX_CNT_EN(mtu_tbl, true);
++	}
++
++	/* Resolve and program the queue before exposing an active VP. */
++	ret = ppe_port_resource_get(ppe_dev, physical_port, PPE_RES_UCAST,
++				    &res_start, &res_end);
++	if (ret)
++		return ret;
++
++	queue_dst.dest_port = vp;
++	reg = PPE_L2_VP_PORT_TBL_ADDR + PPE_L2_VP_PORT_TBL_INC * vp;
++	mtu_reg = PPE_MRU_MTU_CTRL_TBL_ADDR +
++		  PPE_MRU_MTU_CTRL_TBL_INC * vp;
++
++	if (active) {
++		ret = ppe_queue_ucast_base_set(ppe_dev, queue_dst, res_start,
++					       physical_port);
++		if (ret)
++			return ret;
++
++		ret = regmap_bulk_write(ppe_dev->regmap, mtu_reg, mtu_tbl,
++					ARRAY_SIZE(mtu_tbl));
++		if (ret)
++			goto clear_queue;
++		ret = regmap_bulk_write(ppe_dev->regmap, reg, tbl,
++					ARRAY_SIZE(tbl));
++		if (ret) {
++			memset(mtu_tbl, 0, sizeof(mtu_tbl));
++			regmap_bulk_write(ppe_dev->regmap, mtu_reg, mtu_tbl,
++					  ARRAY_SIZE(mtu_tbl));
++			goto clear_queue;
++		}
++		return ret;
++
++clear_queue:
++		ppe_queue_ucast_base_set(ppe_dev, queue_dst, 0,
++					 physical_port);
++		return ret;
++	}
++
++	ret = regmap_bulk_write(ppe_dev->regmap, reg, tbl, ARRAY_SIZE(tbl));
++	if (ret)
++		return ret;
++	ret = regmap_bulk_write(ppe_dev->regmap, mtu_reg, mtu_tbl,
++				ARRAY_SIZE(mtu_tbl));
++	if (ret)
++		return ret;
++
++	return ppe_queue_ucast_base_set(ppe_dev, queue_dst, 0,
++					physical_port);
++}
++
++static int ppe_vp_mtu_update(struct ppe_device *ppe_dev, int vp, int mtu)
++{
++	u32 old[3], new[3];
++	u32 reg;
++	int ret;
++
++	reg = PPE_MRU_MTU_CTRL_TBL_ADDR + PPE_MRU_MTU_CTRL_TBL_INC * vp;
++	ret = regmap_bulk_read(ppe_dev->regmap, reg, old, ARRAY_SIZE(old));
++	if (ret)
++		return ret;
++
++	memcpy(new, old, sizeof(new));
++	PPE_MRU_MTU_CTRL_SET_MRU(new, mtu + ETH_HLEN);
++	PPE_MRU_MTU_CTRL_SET_MTU(new, mtu + ETH_HLEN);
++	ret = regmap_bulk_write(ppe_dev->regmap, reg, new, ARRAY_SIZE(new));
++	if (ret)
++		regmap_bulk_write(ppe_dev->regmap, reg, old, ARRAY_SIZE(old));
++
++	return ret;
++}
++
++static int ppe_vp_qca4b_info(struct ppe_device *ppe_dev,
++			     struct net_device *dev, struct dsa_port **dpp,
++			     int *physical_port)
++{
++	struct edma_port_priv *port_priv;
++	struct net_device *conduit;
++	struct dsa_port *dp;
++
++	if (!dsa_user_dev_check(dev))
++		return -EOPNOTSUPP;
++
++	dp = dsa_port_from_netdev(dev);
++	if (IS_ERR(dp))
++		return PTR_ERR(dp);
++	if (!dp->cpu_dp || !dp->cpu_dp->tag_ops ||
++	    dp->cpu_dp->tag_ops->proto != DSA_TAG_PROTO_QCA_4B)
++		return -EOPNOTSUPP;
++
++	conduit = dsa_port_to_conduit(dp);
++	if (!conduit || !edma_port_dev_check(conduit))
++		return -EOPNOTSUPP;
++
++	port_priv = netdev_priv(conduit);
++	if (!port_priv->ppe_port || port_priv->ppe_port->ppe_dev != ppe_dev)
++		return -ENODEV;
++	if (dp->index >= 128 || port_priv->ppe_port->port_id < 0 ||
++	    port_priv->ppe_port->port_id >= PPE_PORT_ID_COUNT)
++		return -ERANGE;
++
++	if (dpp)
++		*dpp = dp;
++	if (physical_port)
++		*physical_port = port_priv->ppe_port->port_id;
++
++	return 0;
++}
++
++static int ppe_vp_athtag_add(struct ppe_vp *vp, struct ppe_vp_slot *slot)
++{
++	struct ppe_device *ppe_dev = vp->ppe_dev;
++	u32 eg_gen_old, eg_gen_new, eg_vp_new[3];
++	u32 physical_old, physical_new;
++	u32 switch_old = 0, switch_new;
++	u32 value, verify[3];
++	u32 eg_vp_reg, physical_reg, switch_reg;
++	bool first_eg, first_rx;
++	int ret, rollback_ret, err;
++
++	first_eg = !vp->athtag_users;
++	first_rx = !vp->athtag_rx_users[slot->physical_port];
++	eg_vp_reg = PPE_ATHTAG_EG_VP_TBL_ADDR +
++		    PPE_ATHTAG_EG_VP_TBL_INC * slot->vp;
++	physical_reg = PPE_ATHTAG_PRX_PORT_TO_VP_ADDR +
++		       PPE_ATHTAG_PRX_PORT_TO_VP_INC * slot->physical_port;
++	switch_reg = PPE_ATHTAG_PRX_PORT_TO_VP_ADDR +
++		     PPE_ATHTAG_PRX_PORT_TO_VP_INC * slot->switch_port;
++
++	ret = regmap_read(ppe_dev->regmap, PPE_ATHTAG_EG_GEN_CTRL_ADDR,
++			  &eg_gen_old);
++	if (ret)
++		return ret;
++	ret = regmap_read(ppe_dev->regmap, physical_reg, &physical_old);
++	if (ret)
++		return ret;
++	if (switch_reg != physical_reg) {
++		ret = regmap_read(ppe_dev->regmap, switch_reg, &switch_old);
++		if (ret)
++			return ret;
++	} else {
++		switch_old = physical_old;
++	}
++	ret = regmap_bulk_read(ppe_dev->regmap, eg_vp_reg,
++			       slot->athtag_orig_eg_vp,
++			       ARRAY_SIZE(slot->athtag_orig_eg_vp));
++	if (ret)
++		return ret;
++
++	if (first_eg)
++		vp->athtag_orig_eg_gen = eg_gen_old;
++	if (first_rx)
++		vp->athtag_orig_rx[slot->physical_port] = physical_old;
++	slot->athtag_orig_prx = switch_old;
++
++	eg_gen_new = (eg_gen_old & ~PPE_ATHTAG_EG_GEN_CTRL_TYPE) |
++		     FIELD_PREP(PPE_ATHTAG_EG_GEN_CTRL_TYPE,
++				PPE_ATHTAG_TYPE);
++	physical_new = (physical_old &
++			~(PPE_ATHTAG_PRX_PORT_TO_VP_TYPE |
++			  PPE_ATHTAG_PRX_PORT_TO_VP_ENABLE)) |
++		       FIELD_PREP(PPE_ATHTAG_PRX_PORT_TO_VP_TYPE,
++				  PPE_ATHTAG_TYPE) |
++		       PPE_ATHTAG_PRX_PORT_TO_VP_ENABLE;
++	switch_new = (switch_old & ~PPE_ATHTAG_PRX_PORT_TO_VP_PORT) |
++		     FIELD_PREP(PPE_ATHTAG_PRX_PORT_TO_VP_PORT, slot->vp);
++	if (switch_reg == physical_reg)
++		physical_new = (physical_new &
++				~PPE_ATHTAG_PRX_PORT_TO_VP_PORT) |
++			       FIELD_PREP(PPE_ATHTAG_PRX_PORT_TO_VP_PORT,
++					  slot->vp);
++
++	memcpy(eg_vp_new, slot->athtag_orig_eg_vp, sizeof(eg_vp_new));
++	eg_vp_new[1] &= ~(PPE_ATHTAG_EG_VP_ATH_VERSION |
++			    PPE_ATHTAG_EG_VP_ATH_DEFAULT |
++			    PPE_ATHTAG_EG_VP_ATH_BITMAP);
++	eg_vp_new[1] |= PPE_ATHTAG_EG_VP_ATH_INSERT |
++			 FIELD_PREP(PPE_ATHTAG_EG_VP_ATH_VERSION, 3) |
++			 FIELD_PREP(PPE_ATHTAG_EG_VP_ATH_DEFAULT, 0) |
++			 FIELD_PREP(PPE_ATHTAG_EG_VP_ATH_BITMAP,
++				    slot->switch_port & 0x3f);
++	eg_vp_new[2] &= ~(PPE_ATHTAG_EG_VP_ATH_BITMAP_HI |
++			    PPE_ATHTAG_EG_VP_ATH_DISABLE_BIT);
++	if (slot->switch_port & BIT(6))
++		eg_vp_new[2] |= PPE_ATHTAG_EG_VP_ATH_BITMAP_HI;
++	eg_vp_new[2] |= PPE_ATHTAG_EG_VP_ATH_FROM_CPU;
++
++	ret = regmap_write(ppe_dev->regmap, PPE_ATHTAG_EG_GEN_CTRL_ADDR,
++			   eg_gen_new);
++	if (ret)
++		goto rollback;
++	ret = regmap_write(ppe_dev->regmap, physical_reg, physical_new);
++	if (ret)
++		goto rollback;
++	if (switch_reg != physical_reg) {
++		ret = regmap_write(ppe_dev->regmap, switch_reg, switch_new);
++		if (ret)
++			goto rollback;
++	}
++	ret = regmap_bulk_write(ppe_dev->regmap, eg_vp_reg, eg_vp_new,
++				ARRAY_SIZE(eg_vp_new));
++	if (ret)
++		goto rollback;
++
++	ret = regmap_read(ppe_dev->regmap, PPE_ATHTAG_EG_GEN_CTRL_ADDR,
++			  &value);
++	if (ret || FIELD_GET(PPE_ATHTAG_EG_GEN_CTRL_TYPE, value) !=
++		   PPE_ATHTAG_TYPE) {
++		if (!ret)
++			ret = -EIO;
++		goto rollback;
++	}
++	ret = regmap_read(ppe_dev->regmap, physical_reg, &value);
++	if (ret || (value & (PPE_ATHTAG_PRX_PORT_TO_VP_TYPE |
++			     PPE_ATHTAG_PRX_PORT_TO_VP_ENABLE)) !=
++		  (physical_new & (PPE_ATHTAG_PRX_PORT_TO_VP_TYPE |
++				   PPE_ATHTAG_PRX_PORT_TO_VP_ENABLE))) {
++		if (!ret)
++			ret = -EIO;
++		goto rollback;
++	}
++	ret = regmap_read(ppe_dev->regmap, switch_reg, &value);
++	if (ret || FIELD_GET(PPE_ATHTAG_PRX_PORT_TO_VP_PORT, value) !=
++		   slot->vp) {
++		if (!ret)
++			ret = -EIO;
++		goto rollback;
++	}
++	ret = regmap_bulk_read(ppe_dev->regmap, eg_vp_reg, verify,
++			       ARRAY_SIZE(verify));
++	if (ret || memcmp(verify, eg_vp_new, sizeof(verify))) {
++		if (!ret)
++			ret = -EIO;
++		goto rollback;
++	}
++
++	vp->athtag_users++;
++	vp->athtag_rx_users[slot->physical_port]++;
++	slot->athtag_active = true;
++	return 0;
++
++rollback:
++	rollback_ret = regmap_bulk_write(ppe_dev->regmap, eg_vp_reg,
++					 slot->athtag_orig_eg_vp,
++					 ARRAY_SIZE(slot->athtag_orig_eg_vp));
++	if (switch_reg != physical_reg) {
++		err = regmap_write(ppe_dev->regmap, switch_reg, switch_old);
++		if (!rollback_ret)
++			rollback_ret = err;
++	}
++	err = regmap_write(ppe_dev->regmap, physical_reg, physical_old);
++	if (!rollback_ret)
++		rollback_ret = err;
++	err = regmap_write(ppe_dev->regmap, PPE_ATHTAG_EG_GEN_CTRL_ADDR,
++			   eg_gen_old);
++	if (!rollback_ret)
++		rollback_ret = err;
++	if (rollback_ret) {
++		slot->poisoned = true;
++		dev_err(ppe_dev->dev,
++			"failed to roll back QCA4B ATH mapping for VP %d, quarantining slot: %d\n",
++			slot->vp, rollback_ret);
++		if (!ret)
++			ret = rollback_ret;
++	}
++	return ret;
++}
++
++static int ppe_vp_athtag_del(struct ppe_vp *vp, struct ppe_vp_slot *slot)
++{
++	struct ppe_device *ppe_dev = vp->ppe_dev;
++	u32 physical_restore, physical_reg, switch_reg, eg_vp_reg;
++	int ret = 0, err;
++
++	if (!slot->athtag_active)
++		return 0;
++
++	eg_vp_reg = PPE_ATHTAG_EG_VP_TBL_ADDR +
++		    PPE_ATHTAG_EG_VP_TBL_INC * slot->vp;
++	physical_reg = PPE_ATHTAG_PRX_PORT_TO_VP_ADDR +
++		       PPE_ATHTAG_PRX_PORT_TO_VP_INC * slot->physical_port;
++	switch_reg = PPE_ATHTAG_PRX_PORT_TO_VP_ADDR +
++		     PPE_ATHTAG_PRX_PORT_TO_VP_INC * slot->switch_port;
++
++	err = regmap_bulk_write(ppe_dev->regmap, eg_vp_reg,
++				slot->athtag_orig_eg_vp,
++				ARRAY_SIZE(slot->athtag_orig_eg_vp));
++	if (!ret)
++		ret = err;
++
++	if (switch_reg != physical_reg) {
++		err = regmap_write(ppe_dev->regmap, switch_reg,
++				   slot->athtag_orig_prx);
++		if (!ret)
++			ret = err;
++	}
++
++	if (WARN_ON_ONCE(!vp->athtag_rx_users[slot->physical_port]))
++		goto restore_global;
++	vp->athtag_rx_users[slot->physical_port]--;
++	if (!vp->athtag_rx_users[slot->physical_port]) {
++		physical_restore = vp->athtag_orig_rx[slot->physical_port];
++	} else if (switch_reg == physical_reg) {
++		physical_restore =
++			(slot->athtag_orig_prx &
++			 ~(PPE_ATHTAG_PRX_PORT_TO_VP_TYPE |
++			   PPE_ATHTAG_PRX_PORT_TO_VP_ENABLE)) |
++			 FIELD_PREP(PPE_ATHTAG_PRX_PORT_TO_VP_TYPE,
++				    PPE_ATHTAG_TYPE) |
++			 PPE_ATHTAG_PRX_PORT_TO_VP_ENABLE;
++	} else {
++		physical_restore = 0;
++	}
++	if (!vp->athtag_rx_users[slot->physical_port] ||
++	    switch_reg == physical_reg) {
++		err = regmap_write(ppe_dev->regmap, physical_reg,
++				   physical_restore);
++		if (!ret)
++			ret = err;
++	}
++
++restore_global:
++	if (WARN_ON_ONCE(!vp->athtag_users))
++		goto out;
++	vp->athtag_users--;
++	if (!vp->athtag_users) {
++		err = regmap_write(ppe_dev->regmap,
++				   PPE_ATHTAG_EG_GEN_CTRL_ADDR,
++				   vp->athtag_orig_eg_gen);
++		if (!ret)
++			ret = err;
++	}
++out:
++	slot->athtag_active = false;
++	return ret;
++}
++
++static bool ppe_vp_ingress_key(const struct sk_buff *skb,
++			       struct ppe_vp_flow_key *key, u8 *hop_limit)
++{
++	struct tcphdr tcp_buf;
++	struct udphdr udp_buf;
++	unsigned int offset, len;
++
++	if (skb->protocol == htons(ETH_P_IP)) {
++		struct iphdr ip_buf;
++		const struct iphdr *iph;
++
++		iph = skb_header_pointer(skb, 0, sizeof(ip_buf), &ip_buf);
++		if (!iph || iph->version != 4 || iph->ihl < 5 ||
++		    ip_is_fragment(iph))
++			return false;
++		*hop_limit = iph->ttl;
++		offset = iph->ihl * 4;
++		len = iph_totlen(skb, iph);
++		key->sip.ip4 = iph->saddr;
++		key->dip.ip4 = iph->daddr;
++		key->protocol = iph->protocol;
++	} else {
++		struct ipv6hdr ip6_buf;
++		const struct ipv6hdr *ip6h;
++
++		ip6h = skb_header_pointer(skb, 0, sizeof(ip6_buf), &ip6_buf);
++		if (!ip6h || ip6h->version != 6)
++			return false;
++		*hop_limit = ip6h->hop_limit;
++		offset = sizeof(*ip6h);
++		len = offset + ntohs(ip6h->payload_len);
++		key->sip.ip6 = ip6h->saddr;
++		key->dip.ip6 = ip6h->daddr;
++		key->protocol = ip6h->nexthdr;
++		key->is_ipv6 = true;
++	}
++
++	/* Allow Ethernet padding and GRO/GSO aggregates without copying or
++	 * pulling packet data. Unsupported IPv6 extension headers stay in software.
++	 */
++	if (len > skb->len || len < offset)
++		return false;
++	if (key->protocol == IPPROTO_TCP) {
++		const struct tcphdr *th;
++
++		if (len - offset < sizeof(tcp_buf))
++			return false;
++		th = skb_header_pointer(skb, offset, sizeof(tcp_buf), &tcp_buf);
++		if (!th || th->doff < 5 || th->doff * 4 > len - offset ||
++		    th->syn || th->fin || th->rst)
++			return false;
++		key->sport = th->source;
++		key->dport = th->dest;
++	} else if (key->protocol == IPPROTO_UDP) {
++		const struct udphdr *uh;
++
++		if (len - offset < sizeof(udp_buf))
++			return false;
++		uh = skb_header_pointer(skb, offset, sizeof(udp_buf), &udp_buf);
++		if (!uh)
++			return false;
++		key->sport = uh->source;
++		key->dport = uh->dest;
++	} else {
++		return false;
++	}
++
++	return true;
++}
++
++/* Netfilter ingress hook on a virtual port's bound device: offload the
++ * wireless->wired uplink. It runs on the receive path before the bridge,
++ * so it sees the frame with its L2 header already pulled and, for a routed
++ * frame crossing a bridged VAP, pkt_type still PACKET_OTHERHOST (the bridge
++ * reclassifies later) - so the decision keys on the L2/L3 headers, not
++ * pkt_type.
++ *
++ * Only a unicast IPv4/IPv6 packet whose exact original tuple is present in
++ * the slot's installed-flow table is injected. New connections, local
++ * traffic and any rule which failed hardware installation therefore stay on
++ * the software path. An unexpected miss trips a persistent per-VP fail-open
++ * circuit before its packet is returned to this device's receive stack.
++ */
++static unsigned int ppe_vp_ingress(void *priv, struct sk_buff *skb,
++				   const struct nf_hook_state *state)
++{
++	struct ppe_vp_slot *slot = priv;
++	struct ppe_vp_flow_key key = {};
++	struct ppe_vp_flow *flow;
++	const struct ethhdr *eth;
++	u16 vlan_tci = 0;
++	u8 hop_limit;
++	bool tagged = false;
++	int mac_len, ret;
++
++	/* Old hook entries may still invoke us after unregistration. Never let
++	 * that invocation use a binding installed for another ingress device.
++	 */
++	if (rcu_access_pointer(slot->dev) != state->in ||
++	    READ_ONCE(slot->retiring))
++		return NF_ACCEPT;
++
++	/* A hardware miss trips this VP's persistent fail-open circuit
++	 * breaker before its packet is returned to this receive path.
++	 */
++	if (smp_load_acquire(&slot->miss_disabled))
++		return NF_ACCEPT;
++
++	/* Nothing is offloaded on this virtual port: skip the header
++	 * parse, key build and hash of a guaranteed lookup miss.
++	 */
++	if (!atomic_read(&slot->nflows))
++		return NF_ACCEPT;
++	/* The hook restores L2 and may strip VLAN metadata. A shared skb
++	 * cannot be changed, even when its packet data is already linear.
++	 */
++	if (skb_shared(skb) || !skb_mac_header_was_set(skb))
++		return NF_ACCEPT;
++	mac_len = skb->data - skb_mac_header(skb);
++	if (mac_len < ETH_HLEN || (unsigned int)mac_len > skb_headroom(skb))
++		return NF_ACCEPT;
++	/* QCA4B hook entries are always VLAN-qualified. An untagged frame
++	 * cannot match any installed key, so leave it on the native path
++	 * without parsing its network and transport headers.
++	 */
++	if (READ_ONCE(slot->type) == PPE_VP_SLOT_QCA4B &&
++	    !skb_vlan_tag_present(skb)) {
++		return NF_ACCEPT;
++	}
++
++	/* The receive core has moved an inline VLAN header into skb metadata
++	 * before the netdev ingress hook. Keep it in the exact-match key; QCA4B
++	 * may then strip the tag only for an installed flow of this VID.
++	 */
++	if (skb_vlan_tag_present(skb)) {
++		if (skb->vlan_proto != htons(ETH_P_8021Q))
++			return NF_ACCEPT;
++		vlan_tci = skb_vlan_tag_get(skb);
++		tagged = true;
++	}
++
++	if (skb->protocol != htons(ETH_P_IP) &&
++	    skb->protocol != htons(ETH_P_IPV6))
++		return NF_ACCEPT;
++
++	eth = eth_hdr(skb);
++	if (is_multicast_ether_addr(eth->h_dest))
++		return NF_ACCEPT;
++
++	if (!ppe_vp_ingress_key(skb, &key, &hop_limit))
++		return NF_ACCEPT;
++	if (tagged) {
++		key.vlan_proto = skb->vlan_proto;
++		key.vlan_id = vlan_tci & VLAN_VID_MASK;
++	}
++
++	rcu_read_lock();
++	flow = rhashtable_lookup_fast(&slot->flows, &key,
++				      ppe_vp_flow_params);
++	if (!flow) {
++		rcu_read_unlock();
++		return NF_ACCEPT;
++	}
++	/* A bridge keeps both peer MACs and does not consume an L3 hop.
++	 * Only an installed bridge rule may bypass the router-MAC guard.
++	 */
++	if (flow->bridge ?
++	    (!ether_addr_equal(eth->h_source, flow->smac) ||
++	     !ether_addr_equal(eth->h_dest, flow->dmac)) :
++	    (hop_limit <= 1 ||
++	     (READ_ONCE(slot->host_mac) &&
++	      ether_addr_to_u64(eth->h_dest) != READ_ONCE(slot->host_mac)))) {
++		rcu_read_unlock();
++		return NF_ACCEPT;
++	}
++	/* Keep the selected flow alive and share its submission lease with
++	 * other readers. Withdrawal waits for this software hand-off only;
++	 * the PPE hardware pipeline has its own lifetime.
++	 */
++	read_lock_bh(&flow->inject_lock);
++	/* Pair with miss notification before its punt re-enters RX. */
++	if (!flow->inserted || smp_load_acquire(&slot->miss_disabled)) {
++		read_unlock_bh(&flow->inject_lock);
++		rcu_read_unlock();
++		return NF_ACCEPT;
++	}
++
++	/* The PPE parses the ethernet header to route, so restore the L2
++	 * header the receive path pulled before handing the frame over.
++	 */
++	skb_push(skb, mac_len);
++	if (tagged)
++		__vlan_hwaccel_clear_tag(skb);
++
++	/* On success the transmit path owns the frame (freed at Tx
++	 * completion) and it must not continue up the stack. On any failure
++	 * restore the L2 header and let it fall back to the software path.
++	 */
++	ret = edma_tx_vp_inject(slot->vp, skb);
++	read_unlock_bh(&flow->inject_lock);
++	rcu_read_unlock();
++	if (!ret)
++		return NF_STOLEN;
++
++	if (tagged)
++		__vlan_hwaccel_put_tag(skb, key.vlan_proto, vlan_tci);
++
++	skb_pull(skb, mac_len);
++
++	return NF_ACCEPT;
++}
++
++/* Register or remove the ingress hook that drives a virtual port's uplink.
++ * nf_register_net_hook() serialises on its own mutex (no rtnl needed), so
++ * this is safe from the slot-allocation path; the hook is lockless and
++ * never takes the slot mutex, so registering it under that mutex cannot
++ * deadlock against a packet arriving the moment it goes live.
++ */
++static u64 ppe_vp_host_mac(struct net_device *dev)
++{
++	struct net_device *master;
++	u64 mac = 0;
++
++	rcu_read_lock();
++	master = netdev_master_upper_dev_get_rcu(dev);
++	if (master)
++		mac = ether_addr_to_u64(master->dev_addr);
++	rcu_read_unlock();
++
++	return mac;
++}
++
++static bool ppe_vp_master_is(struct net_device *dev,
++			     struct net_device *master)
++{
++	bool match;
++
++	rcu_read_lock();
++	match = netdev_master_upper_dev_get_rcu(dev) == master;
++	rcu_read_unlock();
++
++	return match;
++}
++
++/* Run immediately before the admitting software flowtable, including
++ * when that table is recreated after a surviving VP hook.
++ */
++static int ppe_vp_ingress_priority(int priority)
++{
++	return priority == INT_MIN ? priority : priority - 1;
++}
++
++static int ppe_vp_hook_register(struct ppe_vp_slot *slot,
++				struct net_device *dev, int vp, int priority)
++{
++	int ret;
++
++	if (!IS_ENABLED(CONFIG_NETFILTER_INGRESS))
++		return -EOPNOTSUPP;
++
++	slot->vp = vp;
++	WRITE_ONCE(slot->host_mac, ppe_vp_host_mac(dev));
++	slot->nf_ops.hook = ppe_vp_ingress;
++	slot->nf_ops.pf = NFPROTO_NETDEV;
++	slot->nf_ops.hooknum = NF_NETDEV_INGRESS;
++	slot->nf_ops.priority = ppe_vp_ingress_priority(priority);
++	slot->nf_ops.dev = dev;
++	slot->nf_ops.priv = slot;
++
++	ret = nf_register_net_hook(dev_net(dev), &slot->nf_ops);
++	if (!ret)
++		slot->hook_registered = true;
++	return ret;
++}
++
++static void ppe_vp_hook_unregister(struct ppe_vp_slot *slot,
++				   struct net_device *dev)
++{
++	if (!slot->hook_registered)
++		return;
++
++	nf_unregister_net_hook(dev_net(dev), &slot->nf_ops);
++	slot->hook_registered = false;
++}
++
++/* Release virtual port slot @i: remove its ingress hook, turn the
++ * hardware port off and clear the bound device pointer. The caller holds
++ * vp->lock and has confirmed the slot still has a device.
++ */
++static void ppe_vp_slot_release(struct ppe_device *ppe_dev,
++				struct ppe_vp *vp, int i)
++{
++	struct ppe_vp_slot *slot = &vp->slots[i];
++	struct net_device *dev = rcu_access_pointer(slot->dev);
++	int ret;
++
++	/* Stop old readers before withdrawing the hook and device binding. */
++	smp_store_release(&slot->miss_disabled, true);
++	ppe_vp_hook_unregister(slot, dev);
++	if (slot->type == PPE_VP_SLOT_QCA4B) {
++		dev_info(ppe_dev->dev,
++			 "QCA4B VP leave: slot=%d vp=%d dev=%s switch_port=%u physical_port=%u refs=%d\n",
++			 i, slot->vp, dev ? dev->name : "<unregistered>",
++			 slot->switch_port, slot->physical_port, slot->refcnt);
++		ret = ppe_vp_athtag_del(vp, slot);
++		if (ret) {
++			slot->poisoned = true;
++			dev_err(ppe_dev->dev,
++				"failed to restore QCA4B ATH mapping for VP %d: %d\n",
++				slot->vp, ret);
++		}
++	}
++	ret = ppe_vp_hw_set(ppe_dev, PPE_VP_PORT_BASE + i,
++			    slot->physical_port, 0, false);
++	if (ret) {
++		slot->poisoned = true;
++		dev_err(ppe_dev->dev,
++			"failed to disable VP %d, quarantining slot: %d\n",
++			PPE_VP_PORT_BASE + i, ret);
++	}
++	rcu_assign_pointer(slot->dev, NULL);
++}
++
++static void ppe_vp_slot_reset(struct ppe_vp_slot *slot)
++{
++	if (slot->dsa_meta)
++		metadata_dst_free(slot->dsa_meta);
++	slot->dsa_meta = NULL;
++	slot->type = PPE_VP_SLOT_NONE;
++	slot->switch_port = 0;
++	slot->physical_port = 0;
++	slot->vp = 0;
++	slot->miss_disabled = false;
++	slot->athtag_active = false;
++	slot->carrier_up = false;
++}
++
++/* Hook removal is asynchronous. Keep the slot and its metadata reserved
++ * until readers of both the hook and the published device have left RCU.
++ * Defer the mutex-taking reset to work context; flow deletion may hold the
++ * flowtable lock, so it must not wait synchronously for packet callbacks.
++ */
++static void ppe_vp_retire_work(struct work_struct *work)
++{
++	struct ppe_vp_slot *slot = container_of(to_rcu_work(work),
++					    struct ppe_vp_slot, retire_work);
++	struct ppe_vp *vp = slot->owner;
++
++	mutex_lock(&vp->lock);
++	ppe_vp_slot_reset(slot);
++	vp->retire_completed++;
++	WRITE_ONCE(slot->retiring, false);
++	mutex_unlock(&vp->lock);
++}
++
++static void ppe_vp_slot_retire(struct ppe_vp_slot *slot)
++{
++	lockdep_assert_held(&slot->owner->lock);
++	if (slot->retiring)
++		return;
++	WRITE_ONCE(slot->retiring, true);
++	slot->owner->retire_queued++;
++	queue_rcu_work(system_unbound_wq, &slot->retire_work);
++}
++
++static int ppe_vp_qca4b_create_locked(struct ppe_vp *vp,
++				      struct net_device *dev)
++{
++	struct ppe_device *ppe_dev = vp->ppe_dev;
++	struct ppe_vp_slot *slot;
++	struct metadata_dst *metadata;
++	struct dsa_port *dp;
++	int physical_port;
++	int free = -1;
++	int i, ret, rollback_ret;
++
++	ret = ppe_vp_qca4b_info(ppe_dev, dev, &dp, &physical_port);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < PPE_VP_SLOTS; i++) {
++		if (rcu_access_pointer(vp->slots[i].dev) == dev)
++			return vp->slots[i].type == PPE_VP_SLOT_QCA4B ? 0 :
++				-EEXIST;
++		if (free < 0 && !vp->slots[i].poisoned &&
++		    !vp->slots[i].retiring &&
++		    !rcu_access_pointer(vp->slots[i].dev) &&
++		    !vp->slots[i].refcnt)
++			free = i;
++	}
++	if (free < 0)
++		return -ENOSPC;
++
++	metadata = metadata_dst_alloc(0, METADATA_HW_PORT_MUX, GFP_KERNEL);
++	if (!metadata)
++		return -ENOMEM;
++	metadata->u.port_info.port_id = dp->index;
++
++	slot = &vp->slots[free];
++	slot->type = PPE_VP_SLOT_QCA4B;
++	slot->vp = PPE_VP_PORT_BASE + free;
++	slot->switch_port = dp->index;
++	slot->physical_port = physical_port;
++	slot->dsa_meta = metadata;
++	slot->refcnt = 1;
++	WRITE_ONCE(slot->miss_disabled, false);
++
++	ret = ppe_vp_hw_set(ppe_dev, slot->vp, physical_port, dev->mtu,
++			    true);
++	if (ret)
++		goto err_reset;
++	ret = ppe_vp_athtag_add(vp, slot);
++	if (ret)
++		goto err_hw;
++
++	slot->carrier_up = netif_carrier_ok(dev);
++	rcu_assign_pointer(slot->dev, dev);
++	ppe_flowtable_port_carrier(ppe_dev, slot->vp,
++				   netif_carrier_ok(dev));
++	dev_info(ppe_dev->dev,
++		 "QCA4B VP join: slot=%d vp=%d dev=%s switch_port=%u physical_port=%u carrier=%u refs=%d\n",
++		 free, slot->vp, dev->name, slot->switch_port,
++		 slot->physical_port, netif_carrier_ok(dev), slot->refcnt);
++	return 0;
++
++err_hw:
++	rollback_ret = ppe_vp_hw_set(ppe_dev, slot->vp, physical_port, 0,
++				     false);
++	if (rollback_ret) {
++		slot->poisoned = true;
++		dev_err(ppe_dev->dev,
++			"failed to disable QCA4B VP %d after ATH setup error, quarantining slot: %d\n",
++			slot->vp, rollback_ret);
++		if (!ret)
++			ret = rollback_ret;
++	}
++err_reset:
++	dev_warn(ppe_dev->dev,
++		 "QCA4B VP join failed: slot=%d vp=%d dev=%s ret=%d\n",
++		 free, slot->vp, dev->name, ret);
++	slot->refcnt = 0;
++	ppe_vp_slot_reset(slot);
++	return ret;
++}
++
++/* A source-only RTL VP is selected by the exact ingress VLAN rule.
++ * It has no injection hook and never becomes an egress destination. CPU
++ * misses retain the restored RTL service tag and return via the conduit.
++ */
++int ppe_vp_get_rtl837x_source(struct ppe_device *ppe_dev,
++			     struct net_device *dev, int cvid)
++{
++	struct ppe_vp *vp = ppe_dev->vp;
++	struct edma_port_priv *priv;
++	struct net_device *conduit;
++	struct ppe_vp_slot *slot;
++	struct dsa_port *dp;
++	int i, free = -1, physical, ret;
++
++	if (!vp || !dsa_user_dev_check(dev) || cvid < -1 ||
++	    cvid >= VLAN_VID_MASK)
++		return -EOPNOTSUPP;
++	dp = dsa_port_from_netdev(dev);
++	if (IS_ERR(dp) || !dp->cpu_dp || !dp->cpu_dp->tag_ops ||
++	    dp->cpu_dp->tag_ops->proto != DSA_TAG_PROTO_RTL837X_8021AD)
++		return -EOPNOTSUPP;
++	conduit = dsa_port_to_conduit(dp);
++	if (!edma_port_dev_check(conduit))
++		return -EOPNOTSUPP;
++	priv = netdev_priv(conduit);
++	if (priv->ppe_port->ppe_dev != ppe_dev)
++		return -EOPNOTSUPP;
++	physical = priv->ppe_port->port_id;
++
++	mutex_lock(&vp->lock);
++	for (i = 0; i < PPE_VP_SLOTS; i++) {
++		slot = &vp->slots[i];
++		if (!slot->poisoned && rcu_access_pointer(slot->dev) == dev &&
++		    slot->type == PPE_VP_SLOT_RTL837X_SOURCE &&
++		    slot->source_cvid == cvid) {
++			slot->refcnt++;
++			ret = slot->vp;
++			goto unlock;
++		}
++		if (free < 0 && !slot->poisoned && !slot->retiring &&
++		    !rcu_access_pointer(slot->dev) && !slot->refcnt)
++			free = i;
++	}
++	if (free < 0) {
++		ret = -ENOSPC;
++		goto unlock;
++	}
++	slot = &vp->slots[free];
++	slot->type = PPE_VP_SLOT_RTL837X_SOURCE;
++	slot->source_cvid = cvid;
++	slot->switch_port = dp->index;
++	slot->physical_port = physical;
++	slot->vp = PPE_VP_PORT_BASE + free;
++	ret = ppe_vp_hw_set(ppe_dev, slot->vp, physical, dev->mtu, true);
++	if (ret) {
++		if (ppe_vp_hw_set(ppe_dev, slot->vp, physical, 0, false))
++			slot->poisoned = true;
++		ppe_vp_slot_reset(slot);
++		goto unlock;
++	}
++	slot->refcnt = 1;
++	slot->carrier_up = netif_carrier_ok(dev);
++	rcu_assign_pointer(slot->dev, dev);
++	ret = slot->vp;
++	dev_info(ppe_dev->dev,
++		 "RTL source VP: dev=%s vp=%d physical=%d cvid=%d\n",
++		 dev->name, ret, physical, cvid);
++unlock:
++	mutex_unlock(&vp->lock);
++	return ret;
++}
++
++/**
++ * ppe_vp_get - Get a virtual port for a net device
++ * @ppe_dev: PPE device
++ * @dev: net device to bind
++ * @priority: netfilter priority of the flowtable installing the flow
++ *
++ * Return the PPE port id of a virtual port bound to @dev, allocating
++ * and programming one on first use and refcounting shared use. Must be
++ * paired with ppe_vp_put().
++ *
++ * Return: PPE port id (>= PPE_VP_PORT_BASE) on success, negative error
++ * code on failure.
++ */
++int ppe_vp_get(struct ppe_device *ppe_dev, struct net_device *dev,
++	       int priority)
++{
++	struct ppe_vp *vp = ppe_dev->vp;
++	int free = -1, i, ret;
++
++	if (!vp)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&vp->lock);
++	if (vp->inject_disabled) {
++		mutex_unlock(&vp->lock);
++		return -ESHUTDOWN;
++	}
++
++	for (i = 0; i < PPE_VP_SLOTS; i++) {
++		if (rcu_access_pointer(vp->slots[i].dev) == dev) {
++			/* One hook cannot represent two differently ordered
++			 * flowtables. Keep the later rule in software.
++			 */
++			if (vp->slots[i].hook_registered &&
++			    vp->slots[i].nf_ops.priority !=
++			    ppe_vp_ingress_priority(priority)) {
++				mutex_unlock(&vp->lock);
++				return -EOPNOTSUPP;
++			}
++			vp->slots[i].refcnt++;
++			mutex_unlock(&vp->lock);
++			return PPE_VP_PORT_BASE + i;
++		}
++		if (free < 0 && !vp->slots[i].poisoned &&
++		    !vp->slots[i].retiring &&
++		    !rcu_access_pointer(vp->slots[i].dev) &&
++		    !vp->slots[i].refcnt)
++			free = i;
++	}
++
++	if (free < 0) {
++		mutex_unlock(&vp->lock);
++		return -ENOSPC;
++	}
++
++	ret = ppe_vp_hw_set(ppe_dev, PPE_VP_PORT_BASE + free,
++			    PPE_VP_CPU_PORT, dev->mtu, true);
++	if (ret) {
++		mutex_unlock(&vp->lock);
++		return ret;
++	}
++
++	/* Publish the mapping before its optional ingress hook goes live. */
++	vp->slots[free].refcnt = 1;
++	vp->slots[free].type = PPE_VP_SLOT_WIRELESS;
++	vp->slots[free].physical_port = PPE_VP_CPU_PORT;
++	WRITE_ONCE(vp->slots[free].miss_disabled, false);
++	rcu_assign_pointer(vp->slots[free].dev, dev);
++
++	ret = ppe_vp_hook_register(&vp->slots[free], dev,
++				   PPE_VP_PORT_BASE + free, priority);
++	if (ret) {
++		/* Uplink interception is optional. Keep the independently useful
++		 * destination VP alive when the software hook is unavailable.
++		 */
++		netdev_warn(dev, "VP uplink interception unavailable: %d\n", ret);
++	}
++	mutex_unlock(&vp->lock);
++
++	/* Seed the carrier state so a flow to a down VAP is not reported
++	 * as active by the flowtable's stuck-flow guard.
++	 */
++	ppe_flowtable_port_carrier(ppe_dev, PPE_VP_PORT_BASE + free,
++				   netif_carrier_ok(dev));
++
++	return PPE_VP_PORT_BASE + free;
++}
++
++int ppe_vp_get_qca4b(struct ppe_device *ppe_dev, struct net_device *dev,
++		     int priority, bool need_hook)
++{
++	struct ppe_vp *vp = ppe_dev->vp;
++	int i, ret;
++
++	if (!vp)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&vp->lock);
++	if (vp->inject_disabled) {
++		ret = -ESHUTDOWN;
++		goto out;
++	}
++	for (i = 0; i < PPE_VP_SLOTS; i++) {
++		if (rcu_access_pointer(vp->slots[i].dev) != dev)
++			continue;
++		if (vp->slots[i].type != PPE_VP_SLOT_QCA4B) {
++			ret = -EOPNOTSUPP;
++			goto out;
++		}
++		if (need_hook) {
++			if (vp->slots[i].hook_registered &&
++			    vp->slots[i].nf_ops.priority !=
++			    ppe_vp_ingress_priority(priority)) {
++				ret = -EOPNOTSUPP;
++				goto out;
++			}
++			if (!vp->slots[i].hook_registered) {
++				ret = ppe_vp_hook_register(&vp->slots[i], dev,
++							   vp->slots[i].vp,
++							   priority);
++				if (ret)
++					goto out;
++			}
++		}
++		vp->slots[i].refcnt++;
++		ret = vp->slots[i].vp;
++		goto out;
++	}
++
++	ret = ppe_vp_qca4b_create_locked(vp, dev);
++	if (ret)
++		goto out;
++	for (i = 0; i < PPE_VP_SLOTS; i++) {
++		if (rcu_access_pointer(vp->slots[i].dev) == dev) {
++			if (need_hook) {
++				ret = ppe_vp_hook_register(&vp->slots[i], dev,
++							   vp->slots[i].vp,
++							   priority);
++				if (ret)
++					goto out;
++			}
++			vp->slots[i].refcnt++;
++			ret = vp->slots[i].vp;
++			goto out;
++		}
++	}
++	ret = -ENOENT;
++out:
++	mutex_unlock(&vp->lock);
++	return ret;
++}
++
++/* Retain an existing QCA mapping without creating a mapping or an RX hook. */
++int ppe_vp_ref_qca4b(struct ppe_device *ppe_dev, int vp, int physical_port)
++{
++	struct ppe_vp *vpt = ppe_dev->vp;
++	struct ppe_vp_slot *slot;
++	int i = vp - PPE_VP_PORT_BASE;
++	int ret = -ENODEV;
++
++	if (!vpt || i < 0 || i >= PPE_VP_SLOTS)
++		return -EINVAL;
++
++	mutex_lock(&vpt->lock);
++	slot = &vpt->slots[i];
++	if (!vpt->inject_disabled && slot->refcnt &&
++	    rcu_access_pointer(slot->dev) &&
++	    slot->type == PPE_VP_SLOT_QCA4B && !slot->poisoned &&
++	    slot->physical_port == physical_port) {
++		slot->refcnt++;
++		ret = 0;
++	}
++	mutex_unlock(&vpt->lock);
++
++	return ret;
++}
++
++/**
++ * ppe_vp_put - Release a virtual port
++ * @ppe_dev: PPE device
++ * @vp: PPE port id returned by ppe_vp_get()
++ *
++ * Drop a reference to a virtual port, tearing down its hardware entry
++ * on the last release.
++ */
++void ppe_vp_put(struct ppe_device *ppe_dev, int vp)
++{
++	struct ppe_vp *vpt = ppe_dev->vp;
++	int i = vp - PPE_VP_PORT_BASE;
++
++	if (!vpt || i < 0 || i >= PPE_VP_SLOTS)
++		return;
++
++	mutex_lock(&vpt->lock);
++
++	/* Drop a reference. The device may already have unregistered (dev NULL,
++	 * hardware already off and hook removed); the slot stays reserved until
++	 * its last flow releases it, so its id is never reused underneath a flow
++	 * that still points at it.
++	 */
++	if (!vpt->slots[i].refcnt || --vpt->slots[i].refcnt) {
++		mutex_unlock(&vpt->lock);
++		return;
++	}
++
++	if (rcu_access_pointer(vpt->slots[i].dev))
++		ppe_vp_slot_release(ppe_dev, vpt, i);
++	ppe_vp_slot_retire(&vpt->slots[i]);
++	mutex_unlock(&vpt->lock);
++}
++
++/* Change only the destination queue; the port remains valid for installed
++ * routed flows while a Direct Switch client switches to/from CPU delivery.
++ */
++int ppe_vp_queue_set(struct ppe_device *ppe_dev, int port, int queue, int profile)
++{
++	struct ppe_queue_ucast_dest dest = { .dest_port = port };
++	struct ppe_vp *vp = ppe_dev->vp;
++	int i = port - PPE_VP_PORT_BASE, ret;
++
++	if (!vp || i < 0 || i >= PPE_VP_SLOTS)
++		return -EINVAL;
++	mutex_lock(&vp->lock);
++	if (vp->slots[i].poisoned) {
++		ret = -ENODEV;
++		goto unlock;
++	}
++	/* NETDEV_UNREGISTER already disabled an unpoisoned empty port. */
++	if (!rcu_access_pointer(vp->slots[i].dev)) {
++		ret = queue < 0 ? 0 : -ENODEV;
++		goto unlock;
++	}
++	if (queue < 0) {
++		int end;
++
++		ret = ppe_port_resource_get(ppe_dev, PPE_VP_CPU_PORT,
++					    PPE_RES_UCAST, &queue, &end);
++		if (ret)
++			goto unlock;
++		profile = EDMA_CPU_PORT_PROFILE_ID;
++	}
++	ret = ppe_queue_ucast_base_set(ppe_dev, dest, queue, profile);
++unlock:
++	mutex_unlock(&vp->lock);
++	return ret;
++}
++
++/**
++ * ppe_vp_rx_fallback - Fail a VP uplink open after a hardware flow miss
++ * @ppe_dev: PPE device
++ * @vp: source virtual port of the punt
++ * @skb: complete punted frame, Ethernet header first
++ * @ip_summed: checksum state decoded from the EDMA descriptor
++ *
++ * Tuple gating makes a miss anomalous: software installed the flow but the
++ * hardware did not match it. Disable further injection for the whole VP
++ * before returning this packet to the VAP. The persistent slot state, unlike
++ * skb control-buffer metadata, survives every receive layer and makes this
++ * packet and subsequent traffic take the software path without a loop.
++ *
++ * Return: true if the software receive path consumed the frame.
++ */
++bool ppe_vp_rx_fallback(struct ppe_device *ppe_dev, int vp,
++			struct sk_buff *skb, u8 ip_summed)
++{
++	struct ppe_vp *vpt = ppe_dev->vp;
++	struct ppe_vp_slot *slot;
++	struct net_device *dev;
++	int i = vp - PPE_VP_PORT_BASE;
++
++	if (!vpt || i < 0 || i >= PPE_VP_SLOTS)
++		return false;
++
++	slot = &vpt->slots[i];
++	rcu_read_lock();
++	dev = rcu_dereference(slot->dev);
++	if (unlikely(!dev)) {
++		rcu_read_unlock();
++		return false;
++	}
++	if (slot->type == PPE_VP_SLOT_RTL837X_SOURCE) {
++		struct dsa_port *dp = dsa_port_from_netdev(dev);
++		struct net_device *conduit;
++
++		if (IS_ERR(dp)) {
++			rcu_read_unlock();
++			return false;
++		}
++		conduit = dsa_port_to_conduit(dp);
++		if (!conduit) {
++			rcu_read_unlock();
++			return false;
++		}
++		skb->dev = conduit;
++		skb->skb_iif = conduit->ifindex;
++		skb->protocol = eth_type_trans(skb, conduit);
++		if (likely(conduit->features & NETIF_F_RXCSUM))
++			skb->ip_summed = ip_summed;
++		netif_receive_skb(skb);
++		rcu_read_unlock();
++		return true;
++	}
++	if (slot->type == PPE_VP_SLOT_QCA4B) {
++		struct dsa_port *dp = dsa_port_from_netdev(dev);
++		struct net_device *conduit;
++
++		if (IS_ERR(dp) || !slot->dsa_meta) {
++			rcu_read_unlock();
++			return false;
++		}
++		conduit = dsa_port_to_conduit(dp);
++		if (!conduit) {
++			rcu_read_unlock();
++			return false;
++		}
++
++		skb_dst_set_noref(skb, &slot->dsa_meta->dst);
++		skb->dev = conduit;
++		skb->skb_iif = conduit->ifindex;
++		skb->protocol = eth_type_trans(skb, conduit);
++		if (likely(conduit->features & NETIF_F_RXCSUM))
++			skb->ip_summed = ip_summed;
++		netif_receive_skb(skb);
++		rcu_read_unlock();
++		return true;
++	}
++
++	/* Publish the circuit breaker before netif_receive_skb() can run the
++	 * ingress hook again, including after an RPS hand-off.
++	 */
++	ppe_vp_miss_disable(ppe_dev, vp);
++	skb->protocol = eth_type_trans(skb, dev);
++	if (likely(dev->features & NETIF_F_RXCSUM))
++		skb->ip_summed = ip_summed;
++	netif_receive_skb(skb);
++	rcu_read_unlock();
++
++	return true;
++}
++
++void ppe_vp_miss_disable(struct ppe_device *ppe_dev, int vp)
++{
++	struct ppe_vp *vpt = ppe_dev->vp;
++	int i = vp - PPE_VP_PORT_BASE;
++
++	if (!vpt || i < 0 || i >= PPE_VP_SLOTS)
++		return;
++
++	/* Pairs with the hook's acquire load: publish fail-open state before
++	 * any punt is submitted back to the receive path.
++	 */
++	smp_store_release(&vpt->slots[i].miss_disabled, true);
++}
++
++int ppe_vp_flow_add(struct ppe_device *ppe_dev, int vp,
++		    struct ppe_vp_flow *flow)
++{
++	struct ppe_vp *vpt = ppe_dev->vp;
++	int i = vp - PPE_VP_PORT_BASE;
++	int ret;
++
++	if (!vpt || i < 0 || i >= PPE_VP_SLOTS)
++		return -EINVAL;
++	if (READ_ONCE(vpt->slots[i].type) == PPE_VP_SLOT_QCA4B) {
++		if (!flow->key.vlan_proto)
++			return 0;
++		if (!READ_ONCE(vpt->slots[i].hook_registered))
++			return -EOPNOTSUPP;
++	}
++
++	rwlock_init(&flow->inject_lock);
++	write_lock_bh(&flow->inject_lock);
++	ret = rhashtable_insert_fast(&vpt->slots[i].flows, &flow->node,
++				     ppe_vp_flow_params);
++	if (!ret) {
++		flow->inserted = true;
++		atomic_inc(&vpt->slots[i].nflows);
++	}
++	write_unlock_bh(&flow->inject_lock);
++	return ret;
++}
++
++void ppe_vp_flow_del(struct ppe_device *ppe_dev, int vp,
++		     struct ppe_vp_flow *flow)
++{
++	struct ppe_vp *vpt = ppe_dev->vp;
++	int i = vp - PPE_VP_PORT_BASE;
++
++	if (!flow->inserted || !vpt || i < 0 || i >= PPE_VP_SLOTS)
++		return;
++
++	/* Readers which already selected this key finish submitting before
++	 * hardware retirement. Late readers observe inserted=false under the
++	 * same lock and leave their original skb on the software path.
++	 */
++	write_lock_bh(&flow->inject_lock);
++	rhashtable_remove_fast(&vpt->slots[i].flows, &flow->node,
++			       ppe_vp_flow_params);
++	flow->inserted = false;
++	atomic_dec(&vpt->slots[i].nflows);
++	write_unlock_bh(&flow->inject_lock);
++}
++
++/**
++ * ppe_vp_dev - Resolve a virtual port to its net device
++ * @ppe_dev: PPE device
++ * @vp: PPE port id of a virtual port
++ *
++ * Return: the bound net device, or NULL. Callers must be in an RCU
++ * read-side critical section and must not keep the pointer past it.
++ */
++struct net_device *ppe_vp_dev(struct ppe_device *ppe_dev, int vp)
++{
++	struct ppe_vp *vpt = ppe_dev->vp;
++	int i = vp - PPE_VP_PORT_BASE;
++
++	if (!vpt || i < 0 || i >= PPE_VP_SLOTS)
++		return NULL;
++
++	return rcu_dereference(vpt->slots[i].dev);
++}
++
++bool ppe_vp_is_qca4b(struct ppe_device *ppe_dev, int vp)
++{
++	struct ppe_vp *vpt = ppe_dev->vp;
++	int i = vp - PPE_VP_PORT_BASE;
++
++	return vpt && i >= 0 && i < PPE_VP_SLOTS &&
++	       READ_ONCE(vpt->slots[i].type) == PPE_VP_SLOT_QCA4B;
++}
++
++int ppe_vp_physical_port(struct ppe_device *ppe_dev, int vp)
++{
++	struct ppe_vp *vpt = ppe_dev->vp;
++	int i = vp - PPE_VP_PORT_BASE;
++
++	if (!vpt || i < 0 || i >= PPE_VP_SLOTS ||
++	    READ_ONCE(vpt->slots[i].type) == PPE_VP_SLOT_NONE)
++		return -EINVAL;
++
++	return READ_ONCE(vpt->slots[i].physical_port);
++}
++
++void ppe_vp_qca4b_debug_show(struct ppe_device *ppe_dev,
++			     struct seq_file *seq)
++{
++	struct ppe_vp *vp = ppe_dev->vp;
++	int i;
++
++	if (!vp) {
++		seq_puts(seq, "qca4b_vp_manager=unavailable\n");
++		return;
++	}
++
++	mutex_lock(&vp->lock);
++	seq_printf(seq, "qca4b_users=%u\n", vp->athtag_users);
++	for (i = 0; i < PPE_PORT_ID_COUNT; i++) {
++		if (vp->athtag_rx_users[i])
++			seq_printf(seq, "qca4b_rx_port[%d]_users=%u\n", i,
++				   vp->athtag_rx_users[i]);
++	}
++	for (i = 0; i < PPE_VP_SLOTS; i++) {
++		struct ppe_vp_slot *slot = &vp->slots[i];
++		struct net_device *dev;
++		u32 eg_vp[3] = {}, prx = 0;
++		int eg_ret, prx_ret;
++
++		if (slot->type != PPE_VP_SLOT_QCA4B)
++			continue;
++		dev = rcu_dereference_protected(slot->dev,
++						lockdep_is_held(&vp->lock));
++		prx_ret = regmap_read(ppe_dev->regmap,
++				      PPE_ATHTAG_PRX_PORT_TO_VP_ADDR +
++				      PPE_ATHTAG_PRX_PORT_TO_VP_INC * slot->switch_port,
++				      &prx);
++		eg_ret = regmap_bulk_read(ppe_dev->regmap,
++					  PPE_ATHTAG_EG_VP_TBL_ADDR +
++					  PPE_ATHTAG_EG_VP_TBL_INC * slot->vp,
++					  eg_vp, ARRAY_SIZE(eg_vp));
++		seq_printf(seq,
++			   "qca4b_slot=%d dev=%s vp=%d switch_port=%u physical_port=%u refs=%d carrier=%u mapping=%u poisoned=%u prx_ret=%d prx=%08x eg_ret=%d eg=%08x:%08x:%08x\n",
++			   i, dev ? dev->name : "<unregistered>", slot->vp,
++			   slot->switch_port, slot->physical_port, slot->refcnt,
++			   dev ? netif_carrier_ok(dev) : 0, slot->athtag_active,
++			   slot->poisoned, prx_ret, prx, eg_ret,
++			   eg_vp[2], eg_vp[1], eg_vp[0]);
++		seq_printf(seq,
++			   "  hook=%u priority=%d nflows=%d\n",
++			   slot->hook_registered,
++			   slot->hook_registered ? slot->nf_ops.priority : 0,
++			   atomic_read(&slot->nflows));
++	}
++	mutex_unlock(&vp->lock);
++}
++
++static int ppe_vp_netdev_event(struct notifier_block *nb, unsigned long event,
++			       void *ptr)
++{
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++	struct ppe_vp *vp = container_of(nb, struct ppe_vp, notifier);
++	bool cleared = false, carrier_up = false;
++	unsigned long invalidate_mask = 0;
++	int carrier = -1, i;
++
++	switch (event) {
++	case NETDEV_REGISTER:
++	case NETDEV_UNREGISTER:
++	case NETDEV_CHANGE:
++	case NETDEV_CHANGEADDR:
++	case NETDEV_CHANGEMTU:
++	case NETDEV_CHANGEUPPER:
++	case NETDEV_UP:
++	case NETDEV_DOWN:
++		break;
++	default:
++		return NOTIFY_DONE;
++	}
++
++	if (event == NETDEV_REGISTER) {
++		int ret;
++
++		mutex_lock(&vp->lock);
++		ret = ppe_vp_qca4b_create_locked(vp, dev);
++		mutex_unlock(&vp->lock);
++		if (ret && ret != -EOPNOTSUPP)
++			netdev_warn(dev, "QCA4B persistent VP setup failed: %d\n",
++				    ret);
++		return NOTIFY_DONE;
++	}
++
++	mutex_lock(&vp->lock);
++	for (i = 0; i < PPE_VP_SLOTS; i++) {
++		struct net_device *bound;
++
++		bound = rcu_access_pointer(vp->slots[i].dev);
++		if (!bound)
++			continue;
++
++		/* A bridge MAC change affects every VAP below that master. */
++		if (bound != dev) {
++			if (event == NETDEV_CHANGEADDR &&
++			    ppe_vp_master_is(bound, dev)) {
++				WRITE_ONCE(vp->slots[i].host_mac,
++					   ppe_vp_host_mac(bound));
++				invalidate_mask |= BIT(i);
++			}
++			continue;
++		}
++
++		if (event == NETDEV_UNREGISTER) {
++			bool qca4b = vp->slots[i].type == PPE_VP_SLOT_QCA4B;
++
++			ppe_vp_slot_release(vp->ppe_dev, vp, i);
++			if (qca4b && vp->slots[i].refcnt)
++				vp->slots[i].refcnt--;
++			cleared = true;
++			carrier = PPE_VP_PORT_BASE + i;
++		} else {
++			if (event == NETDEV_CHANGEUPPER)
++				WRITE_ONCE(vp->slots[i].host_mac,
++					   ppe_vp_host_mac(bound));
++			if ((event == NETDEV_CHANGEADDR ||
++			     event == NETDEV_CHANGEMTU ||
++			     event == NETDEV_CHANGEUPPER))
++				invalidate_mask |= BIT(i);
++			if (event == NETDEV_CHANGEMTU) {
++				int ret;
++
++				ret = ppe_vp_mtu_update(vp->ppe_dev,
++							PPE_VP_PORT_BASE + i,
++							dev->mtu);
++				if (ret)
++					netdev_warn(dev,
++						    "failed to update VP MTU: %d\n",
++						    ret);
++			}
++			carrier = PPE_VP_PORT_BASE + i;
++			carrier_up = netif_carrier_ok(dev);
++			if (vp->slots[i].type == PPE_VP_SLOT_QCA4B &&
++			    vp->slots[i].carrier_up != carrier_up)
++				dev_info(vp->ppe_dev->dev,
++					 "QCA4B VP carrier: slot=%d vp=%d dev=%s carrier=%u event=%lu\n",
++					 i, vp->slots[i].vp, dev->name, carrier_up, event);
++			vp->slots[i].carrier_up = carrier_up;
++		}
++		if (vp->slots[i].type != PPE_VP_SLOT_RTL837X_SOURCE)
++			break;
++	}
++	mutex_unlock(&vp->lock);
++
++	/* MAC/MTU/topology changes cannot leave stale PPE rows behind. The
++	 * invalidation walks the flow table outside vp->lock to preserve lock
++	 * ordering with the flowtable transaction.
++	 */
++	for (i = 0; i < PPE_VP_SLOTS; i++)
++		if (invalidate_mask & BIT(i))
++			ppe_flowtable_vp_invalidate(vp->ppe_dev,
++						    PPE_VP_PORT_BASE + i);
++
++	if (carrier >= 0)
++		ppe_flowtable_port_carrier(vp->ppe_dev, carrier, carrier_up);
++	if (cleared)
++		synchronize_rcu();
++	if (cleared) {
++		mutex_lock(&vp->lock);
++		for (i = 0; i < PPE_VP_SLOTS; i++) {
++			if (!vp->slots[i].refcnt &&
++			    !rcu_access_pointer(vp->slots[i].dev) &&
++			    vp->slots[i].type != PPE_VP_SLOT_NONE)
++				ppe_vp_slot_retire(&vp->slots[i]);
++		}
++		mutex_unlock(&vp->lock);
++	}
++
++	return NOTIFY_DONE;
++}
++
++void ppe_vp_lifetime_show(struct ppe_device *ppe_dev, struct seq_file *seq)
++{
++	struct ppe_vp *vp;
++	u32 active = 0, retiring = 0;
++	int i;
++
++	guard(mutex)(&ppe_vp_lifetime_lock);
++	vp = ppe_dev->vp;
++	if (!vp)
++		return;
++	mutex_lock(&vp->lock);
++	for (i = 0; i < PPE_VP_SLOTS; i++) {
++		if (rcu_access_pointer(vp->slots[i].dev))
++			active |= BIT(i);
++		if (vp->slots[i].retiring)
++			retiring |= BIT(i);
++	}
++	seq_printf(seq, "active:%#x retiring:%#x retire_queued:%llu retire_completed:%llu\n",
++		   active, retiring, vp->retire_queued, vp->retire_completed);
++	mutex_unlock(&vp->lock);
++}
++
++int ppe_vp_setup(struct ppe_device *ppe_dev)
++{
++	struct ppe_vp *vp;
++	int i, ret;
++
++	/* Virtual ports are an APPE feature; nothing to do without them. */
++	if (!ppe_dev->variant->has_vports)
++		return 0;
++
++	vp = devm_kzalloc(ppe_dev->dev, sizeof(*vp), GFP_KERNEL);
++	if (!vp)
++		return -ENOMEM;
++
++	vp->ppe_dev = ppe_dev;
++	mutex_init(&vp->lock);
++	vp->notifier.notifier_call = ppe_vp_netdev_event;
++	for (i = 0; i < PPE_VP_SLOTS; i++) {
++		vp->slots[i].owner = vp;
++		INIT_RCU_WORK(&vp->slots[i].retire_work, ppe_vp_retire_work);
++		ret = rhashtable_init(&vp->slots[i].flows,
++				      &ppe_vp_flow_params);
++		if (ret)
++			goto err_flows;
++	}
++
++	ppe_dev->vp = vp;
++	ret = register_netdevice_notifier(&vp->notifier);
++	if (ret)
++		goto err_publish;
++
++	return 0;
++
++err_publish:
++	ppe_dev->vp = NULL;
++err_flows:
++	while (i--) {
++		flush_rcu_work(&vp->slots[i].retire_work);
++		rhashtable_destroy(&vp->slots[i].flows);
++	}
++	mutex_destroy(&vp->lock);
++	return ret;
++}
++
++void ppe_vp_inject_disable(struct ppe_device *ppe_dev)
++{
++	struct ppe_vp *vp = ppe_dev->vp;
++	int i;
++
++	if (!vp)
++		return;
++
++	mutex_lock(&vp->lock);
++	vp->inject_disabled = true;
++	for (i = 0; i < PPE_VP_SLOTS; i++) {
++		struct net_device *dev = rcu_access_pointer(vp->slots[i].dev);
++
++		if (dev)
++			ppe_vp_hook_unregister(&vp->slots[i], dev);
++	}
++	mutex_unlock(&vp->lock);
++}
++
++void ppe_vp_teardown(struct ppe_device *ppe_dev)
++{
++	struct ppe_vp *vp = ppe_dev->vp;
++	int i;
++
++	if (!vp)
++		return;
++
++	mutex_lock(&ppe_vp_lifetime_lock);
++	ppe_dev->vp = NULL;
++	mutex_unlock(&ppe_vp_lifetime_lock);
++	unregister_netdevice_notifier(&vp->notifier);
++
++	/* The PPE port net devices are already unregistered, which flushed
++	 * the offloaded flows and unbound the flow blocks; no ppe_vp_get()
++	 * or ppe_vp_put() can be in flight here, and the notifier above is
++	 * quiesced by its unregistration. Hold the lock anyway so the slot
++	 * walk is unconditionally safe.
++	 */
++	mutex_lock(&vp->lock);
++	for (i = 0; i < PPE_VP_SLOTS; i++) {
++		struct net_device *dev = rcu_access_pointer(vp->slots[i].dev);
++
++		if (dev)
++			ppe_vp_slot_release(ppe_dev, vp, i);
++	}
++	mutex_unlock(&vp->lock);
++
++	synchronize_rcu();
++	for (i = 0; i < PPE_VP_SLOTS; i++) {
++		flush_rcu_work(&vp->slots[i].retire_work);
++		ppe_vp_slot_reset(&vp->slots[i]);
++		rhashtable_destroy(&vp->slots[i].flows);
++	}
++	mutex_destroy(&vp->lock);
++}
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vp.h
+@@ -0,0 +1,87 @@
++/* SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Copyright (c) 2026 Kenneth Kasilag <kenneth@kasilag.me>
++ */
++
++#ifndef __PPE_VP_H__
++#define __PPE_VP_H__
++
++#include <linux/in6.h>
++#include <linux/if_ether.h>
++#include <linux/rhashtable.h>
++#include <linux/spinlock.h>
++
++struct ppe_device;
++struct net_device;
++struct sk_buff;
++struct seq_file;
++
++/* An installed VP-uplink flow is the authority for source-tagged
++ * injection. The flowtable embeds this object in its flow lifetime; the
++ * receive hook performs an RCU lookup of the original, pre-NAT tuple and
++ * optional VLAN identity.
++ */
++struct ppe_vp_flow_key {
++	union {
++		__be32 ip4;
++		struct in6_addr ip6;
++	} sip, dip;
++	__be16 sport;
++	__be16 dport;
++	__be16 vlan_proto;
++	u16 vlan_id;
++	u8 protocol;
++	bool is_ipv6;
++};
++
++struct ppe_vp_flow {
++	struct rhash_head node;
++	struct ppe_vp_flow_key key;
++	rwlock_t inject_lock;	/* lookup-to-submit versus software withdrawal */
++	bool inserted;
++	bool bridge;
++	u8 smac[ETH_ALEN];
++	u8 dmac[ETH_ALEN];
++};
++
++/* Virtual ports bind a non-PPE net device (a wireless VAP) to a PPE
++ * port number, so the L3 flow engine can forward to it and the packet
++ * is delivered to the host on an EDMA ring for transmit out the bound
++ * device. See ppe_vp.c and the PPE offload document under
++ * Documentation/networking/.
++ *
++ * The slots map one-to-one onto a contiguous range of PPE port ids
++ * starting at PPE_VP_PORT_BASE, and onto the egress L3 interfaces the
++ * flowtable reserves past the physical, PPPoE and VLAN-uplink ones.
++ */
++#define PPE_VP_PORT_BASE	64
++#define PPE_VP_SLOTS		8
++
++void ppe_vp_lifetime_show(struct ppe_device *ppe_dev, struct seq_file *seq);
++int ppe_vp_setup(struct ppe_device *ppe_dev);
++void ppe_vp_inject_disable(struct ppe_device *ppe_dev);
++void ppe_vp_teardown(struct ppe_device *ppe_dev);
++
++int ppe_vp_get(struct ppe_device *ppe_dev, struct net_device *dev,
++	       int priority);
++int ppe_vp_get_qca4b(struct ppe_device *ppe_dev, struct net_device *dev,
++		     int priority, bool need_hook);
++int ppe_vp_ref_qca4b(struct ppe_device *ppe_dev, int vp, int physical_port);
++int ppe_vp_get_rtl837x_source(struct ppe_device *ppe_dev,
++			     struct net_device *dev, int cvid);
++void ppe_vp_put(struct ppe_device *ppe_dev, int vp);
++int ppe_vp_queue_set(struct ppe_device *ppe_dev, int vp, int queue, int profile);
++struct net_device *ppe_vp_dev(struct ppe_device *ppe_dev, int vp);
++bool ppe_vp_is_qca4b(struct ppe_device *ppe_dev, int vp);
++int ppe_vp_physical_port(struct ppe_device *ppe_dev, int vp);
++bool ppe_vp_rx_fallback(struct ppe_device *ppe_dev, int vp,
++			struct sk_buff *skb, u8 ip_summed);
++void ppe_vp_miss_disable(struct ppe_device *ppe_dev, int vp);
++int ppe_vp_flow_add(struct ppe_device *ppe_dev, int vp,
++		    struct ppe_vp_flow *flow);
++void ppe_vp_flow_del(struct ppe_device *ppe_dev, int vp,
++		     struct ppe_vp_flow *flow);
++void ppe_vp_qca4b_debug_show(struct ppe_device *ppe_dev,
++			     struct seq_file *seq);
++
++#endif

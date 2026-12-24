@@ -1,0 +1,673 @@
+From: Luo Jie <quic_luoj@quicinc.com>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: program VSI membership and VLAN translation
+
+Maintain ingress and egress VLAN translations, default VIDs, bridge
+membership and learning controls.
+
+Split from:
+  0326-02-net-ppe-scheduler-configuration.patch - [PATCH] net: ppe: provide scheduler configuration
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0504-net-ethernet-qualcomm-ppe-offload-bridge-port-flags.patch - [PATCH] net: ethernet: qualcomm: ppe: offload bridge port flags
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0515-net-ethernet-qualcomm-ppe-offload-TBF-with-shaper-precision.patch - [PATCH] net: ethernet: qualcomm: ppe: offload root TBF with precise shaper arithmetic
+  0650-net-ethernet-qualcomm-ppe-program-dual-vlan-transactions.patch - [PATCH] net: ethernet: qualcomm: ppe: program dual-VLAN transactions
+  0675-net-ppe-offload-pppoe-over-qca4b-vlans.patch - [PATCH] net: ppe: offload PPPoE over QCA4B customer VLANs
+  0678-net-ppe-rtl837x-ingress-source-vp.patch - [PATCH] net: ppe: select exact RTL837x ingress source virtual ports
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+  0692-net-ppe-assign-native-bridge-pvid-on-ingress.patch - [PATCH] net: qualcomm: ppe: assign the bridge PVID in ingress translation
+
+Merged from:
+  0326-02-net-ppe-scheduler-configuration.patch - [PATCH] net: ppe: provide scheduler configuration
+  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+  0504-net-ethernet-qualcomm-ppe-offload-bridge-port-flags.patch - [PATCH] net: ethernet: qualcomm: ppe: offload bridge port flags
+  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+  0515-net-ethernet-qualcomm-ppe-offload-TBF-with-shaper-precision.patch - [PATCH] net: ethernet: qualcomm: ppe: offload root TBF with precise shaper arithmetic
+  0650-net-ethernet-qualcomm-ppe-program-dual-vlan-transactions.patch - [PATCH] net: ethernet: qualcomm: ppe: program dual-VLAN transactions
+  0675-net-ppe-offload-pppoe-over-qca4b-vlans.patch - [PATCH] net: ppe: offload PPPoE over QCA4B customer VLANs
+  0678-net-ppe-rtl837x-ingress-source-vp.patch - [PATCH] net: ppe: select exact RTL837x ingress source virtual ports
+  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+  0692-net-ppe-assign-native-bridge-pvid-on-ingress.patch - [PATCH] net: qualcomm: ppe: assign the bridge PVID in ingress translation
+
+Previous sources (0326-02-net-ppe-scheduler-configuration.patch):
+  Split from:
+    0342-net-qualcomm-Update-IPQ9574-PPE-driver.patch - net: qualcomm: Update IPQ9574 PPE driver
+  Merged from:
+    0326-net-ethernet-qualcomm-Add-PPE-scheduler-config.patch - net: ethernet: qualcomm: Add PPE scheduler config
+    0342-net-qualcomm-Update-IPQ9574-PPE-driver.patch - net: qualcomm: Update IPQ9574 PPE driver
+
+Previous sources (0500-02-net-ppe-bridge-membership.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+  Previous merged from (0500-02-net-ppe-bridge-membership.patch):
+    0500-02-net-ethernet-qualcomm-ppe-add-l2-bridge-config-helpers.patch
+    0500-03-net-ethernet-qualcomm-ppe-prepare-edma-for-bridge-offload.patch
+    0500-04-net-ethernet-qualcomm-ppe-add-switchdev-bridge-offload.patch
+
+Previous sources (0504-net-ethernet-qualcomm-ppe-offload-bridge-port-flags.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0505-01-net-ppe-bridge-vlan-domains.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+  Merged from:
+    0505-01-net-ethernet-qualcomm-ppe-add-vlan-config-helpers.patch
+    0505-02-net-ethernet-qualcomm-ppe-offload-vlan-aware-bridges.patch
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0515-net-ethernet-qualcomm-ppe-offload-TBF-with-shaper-precision.patch):
+  Original-author: Kenneth Kasilag <kenneth@kasilag.me>
+  Original-author: ViKing <viking.yfy@qq.com>
+  Source-patch: 0515-net-ethernet-qualcomm-ppe-offload-tbf-to-port-shapers.patch
+  Source-patch: 0614-net-ethernet-qualcomm-ppe-preserve-shaper-precision.patch
+
+Previous sources (0678-net-ppe-rtl837x-ingress-source-vp.patch):
+  Merged from:
+    0678-net-ppe-rtl837x-ingress-source-vp.patch - net: ppe: select exact RTL837x ingress source virtual ports
+    0686-net-ppe-defer-vp-slot-reuse-until-rcu-grace.patch - net: ppe: defer virtual port slot reuse until readers retire
+  Previous split from (0678-net-ppe-rtl837x-ingress-source-vp.patch):
+    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Previous sources (0691-net-ppe-verify-bridge-vsi-retirement.patch):
+  Merged from:
+    0691-net-ppe-verify-bridge-vsi-retirement.patch - net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+    0693-net-ppe-preserve-mac-tx-across-bridge-detach.patch - net: ethernet: qualcomm: ppe: preserve MAC TX on bridge detach
+
+Signed-off-by: Luo Jie <quic_luoj@quicinc.com>
+Signed-off-by: Alexandru Gagniuc <mr.nuke.me@gmail.com>
+Signed-off-by: Balsam CHIHI <balsam.chihi@moment.tech>
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_config.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_config.c
+@@ -1676,6 +1676,590 @@
+ 				 ARRAY_SIZE(queue_bitmap_val));
+ }
+ 
++/**
++ * ppe_vsi_members_set - Set the member ports of the PPE VSI
++ * @ppe_dev: PPE device
++ * @vsi: VSI ID to configure
++ * @member_bitmap: Bitmap of the PPE ports joined to the VSI
++ * @uuc_bitmap: Bitmap of the ports receiving unknown unicast floods
++ * @umc_bitmap: Bitmap of the ports receiving unknown multicast floods
++ * @bc_bitmap: Bitmap of the ports receiving broadcast floods
++ *
++ * Set the port members of the VSI (virtual switch instance) and the
++ * per-traffic-type flood bitmaps, with hardware FDB learning enabled
++ * on the VSI. The flood bitmaps must be subsets of the members.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_vsi_members_set(struct ppe_device *ppe_dev, int vsi,
++			unsigned int member_bitmap,
++			unsigned int uuc_bitmap,
++			unsigned int umc_bitmap,
++			unsigned int bc_bitmap)
++{
++	u32 mask = PPE_VSI_W1_NEW_ADDR_LRN_EN | PPE_VSI_W1_NEW_ADDR_FWD_CMD |
++		   PPE_VSI_W1_STATION_MOVE_LRN_EN | PPE_VSI_W1_STATION_MOVE_FWD_CMD;
++	bool learn = member_bitmap & ~BIT(0);
++	u32 reg, vsi_cfg[2], readback[2];
++	int ret;
++
++	reg = PPE_VSI_TBL_ADDR + PPE_VSI_TBL_INC * vsi;
++	ret = regmap_bulk_read(ppe_dev->regmap, reg,
++			       vsi_cfg, ARRAY_SIZE(vsi_cfg));
++	if (ret)
++		return ret;
++
++	PPE_VSI_SET_MEMBER_PORT_BITMAP(vsi_cfg, member_bitmap);
++	PPE_VSI_SET_UUC_BITMAP(vsi_cfg, uuc_bitmap);
++	PPE_VSI_SET_UMC_BITMAP(vsi_cfg, umc_bitmap);
++	PPE_VSI_SET_BC_BITMAP(vsi_cfg, bc_bitmap);
++	PPE_VSI_SET_NEW_ADDR_LRN_EN(vsi_cfg, learn);
++	PPE_VSI_SET_NEW_ADDR_FWD_CMD(vsi_cfg, PPE_ACTION_FORWARD);
++	PPE_VSI_SET_STATION_MOVE_LRN_EN(vsi_cfg, learn);
++	PPE_VSI_SET_STATION_MOVE_FWD_CMD(vsi_cfg, PPE_ACTION_FORWARD);
++
++	ret = regmap_bulk_write(ppe_dev->regmap, reg, vsi_cfg, ARRAY_SIZE(vsi_cfg));
++	if (ret || learn)
++		return ret;
++
++	ret = regmap_bulk_read(ppe_dev->regmap, reg, readback, ARRAY_SIZE(readback));
++	if (ret)
++		return ret;
++
++	if (vsi_cfg[0] != readback[0] || ((vsi_cfg[1] ^ readback[1]) & mask))
++		return -EIO;
++
++	return 0;
++}
++
++/**
++ * ppe_port_vsi_set - Bind a PPE port to a VSI
++ * @ppe_dev: PPE device
++ * @port: PPE port to configure
++ * @vsi: VSI ID to bind the port to, negative value to unbind
++ *
++ * Packets received on a port bound to a VSI are bridged in hardware
++ * within the VSI. Packets received on an unbound port bypass the L2
++ * bridge and take the invalid-VSI forwarding action configured by
++ * ppe_hw_config(), which redirects them to the CPU port.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_port_vsi_set(struct ppe_device *ppe_dev, int port, int vsi)
++{
++	u32 mask = PPE_L3_VP_PORT_W1_VSI_VALID | PPE_L3_VP_PORT_W1_VSI;
++	u32 reg, port_cfg[4], readback[4];
++	int ret;
++
++	guard(mutex)(&ppe_dev->l3_if_lock);
++
++	/* Commit the complete row, including the L3 binding and MAC. */
++	reg = PPE_L3_VP_PORT_TBL_ADDR + PPE_L3_VP_PORT_TBL_INC * port;
++	ret = regmap_bulk_read(ppe_dev->regmap, reg, port_cfg,
++			       ARRAY_SIZE(port_cfg));
++	if (ret)
++		return ret;
++
++	PPE_L3_VP_PORT_SET_VSI_VALID(port_cfg, vsi >= 0);
++	PPE_L3_VP_PORT_SET_VSI(port_cfg, vsi >= 0 ? vsi : 0);
++
++	ret = regmap_bulk_write(ppe_dev->regmap, reg, port_cfg, ARRAY_SIZE(port_cfg));
++	if (ret)
++		return ret;
++
++	ret = regmap_bulk_read(ppe_dev->regmap, reg, readback,
++			       ARRAY_SIZE(readback));
++	if (ret)
++		return ret;
++
++	return (port_cfg[1] ^ readback[1]) & mask ? -EIO : 0;
++}
++
++/**
++ * ppe_vsi_eg_mode_set - Set the per-port egress tag modes of a VSI
++ * @ppe_dev: PPE device
++ * @vsi: VSI ID to configure
++ * @port_modes: Egress tag modes, two bits per port (PPE_EG_VLAN_MODE_*)
++ *
++ * Control per (VSI, port) whether packets forwarded within the VSI
++ * leave the port tagged, untagged or unmodified. The hardware applies
++ * these modes on ports with the VSI tag mode enabled, which is the
++ * hardware reset default.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_vsi_eg_mode_set(struct ppe_device *ppe_dev, int vsi, u32 port_modes)
++{
++	u32 reg = PPE_EG_VSI_TAG_ADDR + PPE_EG_VSI_TAG_INC * vsi;
++
++	return regmap_update_bits(ppe_dev->regmap, reg,
++				  PPE_EG_VSI_TAG_PORT_MODE_BITMAP,
++				  FIELD_PREP(PPE_EG_VSI_TAG_PORT_MODE_BITMAP,
++					     port_modes));
++}
++
++/**
++ * ppe_port_default_cvid_set - Set the default C-VLAN ID of a PPE port
++ * @ppe_dev: PPE device
++ * @port: PPE port to configure
++ * @vid: VLAN ID assigned to packets received untagged, negative value
++ * to assign none
++ *
++ * The bridge ingress translation action also sets the C-VID so
++ * packets received without a C-tag can leave through a tagged port.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_port_default_cvid_set(struct ppe_device *ppe_dev, int port, int vid)
++{
++	u32 reg = PPE_PORT_DEF_VID_ADDR + PPE_PORT_DEF_VID_INC * port;
++	u32 mask = PPE_PORT_DEF_CVID | PPE_PORT_DEF_CVID_EN;
++	u32 val = 0;
++
++	if (vid >= 0)
++		val = FIELD_PREP(PPE_PORT_DEF_CVID, vid) |
++		      PPE_PORT_DEF_CVID_EN;
++
++	return regmap_update_bits(ppe_dev->regmap, reg, mask, val);
++}
++
++/**
++ * ppe_port_vlan_ingress_filter_set - Control ingress VLAN filtering
++ * @ppe_dev: PPE device
++ * @port: PPE port to configure
++ * @enable: Drop instead of forward packets missing the translation rules
++ *
++ * With the filter enabled, packets received on the port which do not
++ * match any ingress VLAN translation rule are dropped, which implements
++ * the ingress side of VLAN filtering: member VLANs of the port have
++ * translation rules, everything else misses.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_port_vlan_ingress_filter_set(struct ppe_device *ppe_dev, int port,
++				     bool enable)
++{
++	u32 reg = PPE_PORT_VLAN_CONFIG_ADDR + PPE_PORT_VLAN_CONFIG_INC * port;
++	u32 val = enable ? PPE_ACTION_DROP : PPE_ACTION_FORWARD;
++
++	return regmap_update_bits(ppe_dev->regmap, reg,
++				  PPE_PORT_VLAN_CONFIG_XLT_MISS_FWD_CMD,
++				  FIELD_PREP(PPE_PORT_VLAN_CONFIG_XLT_MISS_FWD_CMD,
++					     val));
++}
++
++/* Match QSDK hppe_reg_tbl_set(): all defined words in ascending address
++ * order. Bulk MMIO is still a sequence of word writes, not an atomic bus
++ * transaction. Verify the row before publishing ownership or freeing the
++ * dependencies of a withdrawn key. These tables are safe to read and are
++ * do not include packet or counter tables.
++ */
++static int ppe_xlt_write_verify(struct ppe_device *ppe_dev, u32 reg,
++				const u32 *value, size_t count)
++{
++	static struct ratelimit_state rate =
++		RATELIMIT_STATE_INIT_FLAGS(rate, 60 * HZ, 4,
++					   RATELIMIT_MSG_ON_RELEASE);
++	u32 readback[4] = {}, expected[4] = {};
++	int ret, write_err, read_err = -ENODATA;
++
++	if (!count || count > ARRAY_SIZE(readback))
++		return -EINVAL;
++	memcpy(expected, value, count * sizeof(*value));
++	write_err = regmap_bulk_write(ppe_dev->regmap, reg, value, count);
++	ret = write_err;
++	if (!ret) {
++		read_err = regmap_bulk_read(ppe_dev->regmap, reg, readback, count);
++		ret = read_err;
++		if (!ret && memcmp(expected, readback, count * sizeof(*value)))
++			ret = -EIO;
++	}
++	if (ret && __ratelimit(&rate))
++		dev_warn(ppe_dev->dev,
++			 "XLT verify failed: reg=%#x words=%zu write=%d read=%d err=%d expected=%08x/%08x/%08x/%08x actual=%08x/%08x/%08x/%08x\n",
++			 reg, count, write_err, read_err, ret,
++			 expected[0], expected[1], expected[2], expected[3],
++			 readback[0], readback[1], readback[2], readback[3]);
++
++	return ret;
++}
++
++/**
++ * ppe_ing_xlt_rule_set - Program an ingress VLAN translation rule
++ * @ppe_dev: PPE device
++ * @index: Rule index to program
++ * @port_value: Physical-port bitmap or virtual-port ID matched by the rule
++ * @is_vp: Match one virtual port instead of a physical-port bitmap
++ * @svid: S-VLAN ID matched by the rule, or a negative value for untagged
++ * @cvid: C-VLAN ID matched by the rule, or a negative value to match
++ * untagged and priority-tagged packets instead
++ * @vsi: VSI assigned to the matching packets
++ * @strip_svid: Delete the matched S-VLAN tag after classification
++ * @strip_cvid: Delete the matched C-VLAN tag after classification
++ * @new_cvid: Add or replace the C-VID, or -1 to skip this action
++ *
++ * The rule independently matches the provider and customer VLAN slots.
++ * This permits an 802.1ad DSA source tag to coexist with one ordinary
++ * customer VLAN while retaining the existing untagged and single-tag paths.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_ing_xlt_rule_set(struct ppe_device *ppe_dev, int index,
++			 unsigned int port_value, bool is_vp, int svid, int cvid,
++			 int vsi, bool strip_svid, bool strip_cvid, int new_cvid)
++{
++	u32 rule[4] = {}, action[3] = {};
++	u32 count[3] = {};
++	unsigned int cfmt, sfmt;
++	u32 reg;
++	int ret;
++
++	if (index < 0 || index >= PPE_XLT_RULE_TBL_ENTRIES ||
++	    (!is_vp && (!port_value ||
++			port_value & ~GENMASK(ppe_dev->num_ports - 1, 0))) ||
++	    (is_vp && (!ppe_dev->variant->has_vports ||
++		       port_value < PPE_VP_PORT_BASE ||
++		       port_value >= PPE_VP_PORT_BASE + PPE_VP_SLOTS)) ||
++	    vsi < 0 || vsi >= PPE_VSI_TBL_ENTRIES ||
++	    svid < -1 || svid > VLAN_VID_MASK ||
++	    cvid < -1 || cvid > VLAN_VID_MASK ||
++	    new_cvid < -1 || new_cvid > VLAN_VID_MASK ||
++	    (new_cvid >= 0 && strip_cvid))
++		return -EINVAL;
++
++	/* Withdraw and verify an old key before replacing its action.
++	 * Use the same complete-row sequence for setup and withdrawal.
++	 */
++	ret = ppe_ing_xlt_rule_clear(ppe_dev, index);
++	if (ret)
++		return ret;
++
++	/* The reserved routed/fallback rows own the matching counter IDs.
++	 * No bridge counter allocator shares these IDs.
++	 */
++	if (index >= PPE_XLT_RULE_TBL_ENTRIES - PPE_L3_RESERVED_VSIS) {
++		reg = PPE_XLT_CNT_TBL_ADDR + PPE_XLT_CNT_TBL_INC * index;
++		ret = regmap_bulk_write(ppe_dev->regmap, reg, count,
++					ARRAY_SIZE(count));
++		if (ret)
++			return ret;
++		action[1] = PPE_XLT_ACTION_W1_CNT_EN |
++			FIELD_PREP(PPE_XLT_ACTION_W1_CNT_ID_LO, index & 7);
++		action[2] = FIELD_PREP(PPE_XLT_ACTION_W2_CNT_ID_HI, index >> 3);
++	}
++
++	/* Program the action before making the rule valid. */
++	action[1] |= PPE_XLT_ACTION_W1_VSI_CMD;
++	action[1] |= FIELD_PREP(PPE_XLT_ACTION_W1_VSI, vsi);
++	if (strip_svid && svid >= 0)
++		action[0] |= FIELD_PREP(PPE_XLT_ACTION_W0_XLT_SVID_CMD,
++					PPE_XLT_VID_CMD_DELETE);
++	if (new_cvid >= 0) {
++		action[0] |= FIELD_PREP(PPE_XLT_ACTION_W0_XLT_CVID_CMD,
++					PPE_XLT_VID_CMD_ADD_OR_REPLACE);
++		action[0] |= FIELD_PREP(PPE_XLT_ACTION_W0_XLT_CVID, new_cvid);
++	} else if (strip_cvid && cvid >= 0) {
++		action[0] |= FIELD_PREP(PPE_XLT_ACTION_W0_XLT_CVID_CMD,
++					PPE_XLT_VID_CMD_DELETE);
++	}
++
++	reg = PPE_XLT_ACTION_TBL_ADDR + PPE_XLT_ACTION_TBL_INC * index;
++	ret = ppe_xlt_write_verify(ppe_dev, reg, action, ARRAY_SIZE(action));
++	if (ret)
++		return ret;
++
++	rule[0] = PPE_XLT_RULE_W0_VALID;
++	rule[0] |= FIELD_PREP(PPE_XLT_RULE_W0_PORT_BITMAP, port_value);
++	if (is_vp)
++		rule[2] |= FIELD_PREP(PPE_XLT_RULE_W2_PORT_TYPE, 1);
++
++	if (svid >= 0) {
++		sfmt = svid ? PPE_XLT_FMT_TAGGED : PPE_XLT_FMT_PRIO_TAGGED;
++		rule[0] |= PPE_XLT_RULE_W0_SKEY_VID_INCL;
++		rule[0] |= FIELD_PREP(PPE_XLT_RULE_W0_SKEY_VID, svid);
++	} else {
++		sfmt = PPE_XLT_FMT_UNTAGGED;
++	}
++	rule[0] |= FIELD_PREP(PPE_XLT_RULE_W0_SKEY_FMT, sfmt);
++
++	if (cvid >= 0) {
++		cfmt = cvid ? PPE_XLT_FMT_TAGGED : PPE_XLT_FMT_PRIO_TAGGED;
++		rule[1] |= PPE_XLT_RULE_W1_CKEY_VID_INCL;
++		rule[1] |= FIELD_PREP(PPE_XLT_RULE_W1_CKEY_VID, cvid);
++	} else {
++		cfmt = PPE_XLT_FMT_UNTAGGED | PPE_XLT_FMT_PRIO_TAGGED;
++	}
++
++	rule[0] |= FIELD_PREP(PPE_XLT_RULE_W0_CKEY_FMT_LO, cfmt & 0x1);
++	rule[1] |= FIELD_PREP(PPE_XLT_RULE_W1_CKEY_FMT_HI, cfmt >> 1);
++
++	reg = PPE_XLT_RULE_TBL_ADDR + PPE_XLT_RULE_TBL_INC * index;
++
++	/* Publish the complete key in QSDK word order. The previous split
++	 * tail/head sequence left word0 zero in the r15 RTL captures.
++	 */
++	ret = ppe_xlt_write_verify(ppe_dev, reg, rule, ARRAY_SIZE(rule));
++	if (ret)
++		return ret;
++
++	return 0;
++}
++
++/**
++ * ppe_ing_xlt_rule_clear - Invalidate an ingress VLAN translation rule
++ * @ppe_dev: PPE device
++ * @index: Rule index to clear
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_ing_xlt_rule_clear(struct ppe_device *ppe_dev, int index)
++{
++	u32 rule[4] = {};
++	u32 reg = PPE_XLT_RULE_TBL_ADDR + PPE_XLT_RULE_TBL_INC * index;
++
++	if (index < 0 || index >= PPE_XLT_RULE_TBL_ENTRIES)
++		return -EINVAL;
++
++	return ppe_xlt_write_verify(ppe_dev, reg, rule, ARRAY_SIZE(rule));
++}
++
++/* QSDK src_info_type=1 selects an L3 interface without changing the
++ * physical source port. Preserve the VSI, tag actions and hit counter.
++ * Only the reserved routed VLAN rows may own this override.
++ */
++int ppe_ing_xlt_l3_if_set(struct ppe_device *ppe_dev, int index, int l3_if)
++{
++	u32 action[3], reg;
++	u32 mask = PPE_XLT_ACTION_W1_SRC_INFO_VALID |
++		   PPE_XLT_ACTION_W1_SRC_INFO_L3 | PPE_XLT_ACTION_W1_SRC_INFO;
++	int ret;
++
++	if (index < PPE_XLT_RULE_TBL_ENTRIES - PPE_L3_RESERVED_VSIS ||
++	    index >= PPE_XLT_RULE_TBL_ENTRIES || l3_if < -1 ||
++	    l3_if >= PPE_IN_L3_IF_TBL_ENTRIES)
++		return -EINVAL;
++
++	reg = PPE_XLT_ACTION_TBL_ADDR + PPE_XLT_ACTION_TBL_INC * index;
++	ret = regmap_bulk_read(ppe_dev->regmap, reg, action, ARRAY_SIZE(action));
++	if (ret)
++		return ret;
++	action[1] &= ~mask;
++	if (l3_if >= 0)
++		action[1] |= PPE_XLT_ACTION_W1_SRC_INFO_VALID |
++			     PPE_XLT_ACTION_W1_SRC_INFO_L3 |
++			     FIELD_PREP(PPE_XLT_ACTION_W1_SRC_INFO, l3_if);
++
++	return ppe_xlt_write_verify(ppe_dev, reg, action, ARRAY_SIZE(action));
++}
++
++/* QSDK src_info_type=0 replaces the source port with a virtual port.
++ * Match the exact physical port/SVID/CVID in the existing consuming rule;
++ * retain its VSI, tag restoration and ordinary routed L3 selection.
++ */
++int ppe_ing_xlt_source_vp_set(struct ppe_device *ppe_dev, int index, int vp)
++{
++	u32 old[3], action[3], reg;
++	u32 mask = PPE_XLT_ACTION_W1_SRC_INFO_VALID |
++		   PPE_XLT_ACTION_W1_SRC_INFO_L3 | PPE_XLT_ACTION_W1_SRC_INFO;
++	int ret, restore;
++
++	if (index < PPE_XLT_RULE_TBL_ENTRIES - PPE_L3_RESERVED_VSIS ||
++	    index >= PPE_XLT_RULE_TBL_ENTRIES ||
++	    vp < PPE_VP_PORT_BASE || vp >= PPE_VP_PORT_BASE + PPE_VP_SLOTS)
++		return -EINVAL;
++	reg = PPE_XLT_ACTION_TBL_ADDR + PPE_XLT_ACTION_TBL_INC * index;
++	ret = regmap_bulk_read(ppe_dev->regmap, reg, old, ARRAY_SIZE(old));
++	if (ret)
++		return ret;
++	/* An active PPPoE/tunnel L3 override owns this source selector. */
++	if (old[1] & PPE_XLT_ACTION_W1_SRC_INFO_L3)
++		return -EBUSY;
++	memcpy(action, old, sizeof(action));
++	action[1] = (action[1] & ~mask) |
++		    PPE_XLT_ACTION_W1_SRC_INFO_VALID |
++		    FIELD_PREP(PPE_XLT_ACTION_W1_SRC_INFO, vp);
++	ret = ppe_xlt_write_verify(ppe_dev, reg, action, ARRAY_SIZE(action));
++	if (!ret)
++		return 0;
++	restore = ppe_xlt_write_verify(ppe_dev, reg, old, ARRAY_SIZE(old));
++	if (restore) {
++		/* Stop matching before its uncertain source port can be reused. */
++		ppe_ing_xlt_rule_clear(ppe_dev, index);
++		dev_err(ppe_dev->dev,
++			"source VP rollback failed: xlt=%d vp=%d ret=%d\n",
++			index, vp, restore);
++		return -EUCLEAN;
++	}
++	return ret;
++}
++
++/* Reserved flow VSIs never learn peer FDB entries or flood to physical
++ * ports. Only validated flow references may add egress members; misses,
++ * ARP and broadcast still go to CPU and the software bridge.
++ */
++int ppe_vsi_bridge_members_set(struct ppe_device *ppe_dev, int vsi, u32 members)
++{
++	u32 old[2], val[2], reg;
++	int ret;
++
++	if (vsi < PPE_VSI_TBL_ENTRIES - PPE_L3_VLAN_UPLINKS ||
++	    vsi >= PPE_VSI_TBL_ENTRIES || !(members & BIT(0)) ||
++	    members & ~GENMASK(ppe_dev->num_ports - 1, 0))
++		return -EINVAL;
++	reg = PPE_VSI_TBL_ADDR + PPE_VSI_TBL_INC * vsi;
++	ret = regmap_bulk_read(ppe_dev->regmap, reg, old, ARRAY_SIZE(old));
++	if (ret)
++		return ret;
++	memcpy(val, old, sizeof(val));
++	PPE_VSI_SET_MEMBER_PORT_BITMAP(val, members);
++	PPE_VSI_SET_UUC_BITMAP(val, BIT(0));
++	PPE_VSI_SET_UMC_BITMAP(val, BIT(0));
++	PPE_VSI_SET_BC_BITMAP(val, BIT(0));
++	PPE_VSI_SET_NEW_ADDR_LRN_EN(val, false);
++	PPE_VSI_SET_STATION_MOVE_LRN_EN(val, false);
++	ret = ppe_xlt_write_verify(ppe_dev, reg, val, ARRAY_SIZE(val));
++	if (ret && ppe_xlt_write_verify(ppe_dev, reg, old, ARRAY_SIZE(old)))
++		return -EUCLEAN;
++	return ret;
++}
++
++/**
++ * ppe_eg_xlt_rule_set - Program a BE egress VLAN translation rule
++ * @ppe_dev: PPE device
++ * @index: Rule index shared with the ingress VLAN translation table
++ * @port_bitmap: Bitmap of the egress ports the rule matches
++ * @svid: S-VLAN ID to add when @add_svid is true
++ * @cvid: C-VLAN ID to add when @add_cvid is true
++ * @vsi: VSI matched by the rule
++ * @add_svid: Add the S-VLAN tag when that tag slot is absent
++ * @add_cvid: Add the C-VLAN tag when that tag slot is absent
++ *
++ * Ingress VLAN translation removes tags before the PPE L3 and PPPoE stages.
++ * The corresponding egress rule restores the on-wire DSA tag on packets
++ * punted back to the CPU, including control packets which miss a flow entry.
++ * The BE table layout is two words for the rule and three for the action.
++ * The third action word is reserved today, but is written and cleared so a
++ * reused slot cannot inherit state from a previous owner.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_eg_xlt_rule_set(struct ppe_device *ppe_dev, int index,
++			unsigned int port_bitmap, int svid, int cvid,
++			int vsi, bool add_svid, bool add_cvid)
++{
++	u32 rule[2] = {}, action[3] = {};
++	unsigned int sfmt, cfmt;
++	u32 reg;
++	int ret;
++
++	if (index < 0 || index >= PPE_EG_XLT_RULE_TBL_ENTRIES ||
++	    index >= PPE_EG_XLT_ACTION_TBL_ENTRIES || !port_bitmap ||
++	    port_bitmap & ~GENMASK(ppe_dev->num_ports - 1, 0) ||
++	    vsi < 0 || vsi >= 64 ||
++	    svid < -1 || svid > VLAN_VID_MASK ||
++	    cvid < -1 || cvid > VLAN_VID_MASK ||
++	    (add_svid && svid < 0) || (add_cvid && cvid < 0) ||
++	    (!add_svid && !add_cvid))
++		return -EINVAL;
++
++	reg = PPE_EG_XLT_RULE_TBL_ADDR + PPE_EG_XLT_RULE_TBL_INC * index;
++	ret = ppe_xlt_write_verify(ppe_dev, reg, rule, ARRAY_SIZE(rule));
++	if (ret)
++		return ret;
++
++	if (add_svid)
++		action[0] |= FIELD_PREP(PPE_EG_XLT_ACTION_W0_XLT_SVID_CMD,
++					PPE_XLT_VID_CMD_ADD_OR_REPLACE) |
++			     FIELD_PREP(PPE_EG_XLT_ACTION_W0_XLT_SVID, svid);
++	if (add_cvid)
++		action[0] |= FIELD_PREP(PPE_EG_XLT_ACTION_W0_XLT_CVID_CMD,
++					PPE_XLT_VID_CMD_ADD_OR_REPLACE) |
++			     FIELD_PREP(PPE_EG_XLT_ACTION_W0_XLT_CVID, cvid);
++
++	/* The action must be valid before the rule is made visible. */
++	reg = PPE_EG_XLT_ACTION_TBL_ADDR + PPE_EG_XLT_ACTION_TBL_INC * index;
++	ret = ppe_xlt_write_verify(ppe_dev, reg, action, ARRAY_SIZE(action));
++	if (ret)
++		return ret;
++
++	rule[0] = PPE_EG_XLT_RULE_W0_VALID |
++		  FIELD_PREP(PPE_EG_XLT_RULE_W0_PORT_BITMAP, port_bitmap) |
++		  PPE_EG_XLT_RULE_W0_VSI_INCL |
++		  FIELD_PREP(PPE_EG_XLT_RULE_W0_VSI, vsi) |
++		  PPE_EG_XLT_RULE_W0_VSI_VALID;
++	/* Only match an absent slot that this action adds. This leaves
++	 * software-tagged control packets unchanged while still restoring
++	 * tags stripped from routed packets.
++	 */
++	sfmt = add_svid ? PPE_XLT_FMT_UNTAGGED :
++			  PPE_XLT_FMT_UNTAGGED |
++			  PPE_XLT_FMT_PRIO_TAGGED |
++			  PPE_XLT_FMT_TAGGED;
++	cfmt = add_cvid ? PPE_XLT_FMT_UNTAGGED :
++			  PPE_XLT_FMT_UNTAGGED |
++			  PPE_XLT_FMT_PRIO_TAGGED |
++			  PPE_XLT_FMT_TAGGED;
++	rule[0] |= FIELD_PREP(PPE_EG_XLT_RULE_W0_SKEY_FMT,
++			      sfmt);
++	rule[1] = FIELD_PREP(PPE_EG_XLT_RULE_W1_CKEY_FMT,
++			     cfmt);
++
++	reg = PPE_EG_XLT_RULE_TBL_ADDR + PPE_EG_XLT_RULE_TBL_INC * index;
++	return ppe_xlt_write_verify(ppe_dev, reg, rule, ARRAY_SIZE(rule));
++}
++
++/**
++ * ppe_eg_xlt_rule_clear - Invalidate a BE egress VLAN translation rule
++ * @ppe_dev: PPE device
++ * @index: Rule index shared with the ingress VLAN translation table
++ *
++ * The key is invalidated before its action is cleared so a teardown cannot
++ * briefly route packets through an incomplete translation entry.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_eg_xlt_rule_clear(struct ppe_device *ppe_dev, int index)
++{
++	u32 rule[2] = {}, action[3] = {};
++	u32 rule_reg, action_reg;
++	int ret;
++
++	if (index < 0 || index >= PPE_EG_XLT_RULE_TBL_ENTRIES ||
++	    index >= PPE_EG_XLT_ACTION_TBL_ENTRIES)
++		return -EINVAL;
++
++	rule_reg = PPE_EG_XLT_RULE_TBL_ADDR + PPE_EG_XLT_RULE_TBL_INC * index;
++	action_reg = PPE_EG_XLT_ACTION_TBL_ADDR +
++		     PPE_EG_XLT_ACTION_TBL_INC * index;
++	ret = ppe_xlt_write_verify(ppe_dev, rule_reg, rule, ARRAY_SIZE(rule));
++	if (ret)
++		return ret;
++
++	return ppe_xlt_write_verify(ppe_dev, action_reg, action,
++				    ARRAY_SIZE(action));
++}
++
++/**
++ * ppe_port_bridge_learning_set - Control hardware FDB learning of a port
++ * @ppe_dev: PPE device
++ * @port: PPE port to configure
++ * @enable: Enable or disable source address learning on the port
++ *
++ * Control the learning of new addresses and of station moves on the
++ * port. Learned packets are still forwarded.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_port_bridge_learning_set(struct ppe_device *ppe_dev, int port,
++				 bool enable)
++{
++	u32 reg = PPE_PORT_BRIDGE_CTRL_ADDR + PPE_PORT_BRIDGE_CTRL_INC * port;
++	u32 mask = PPE_PORT_BRIDGE_NEW_LRN_EN | PPE_PORT_BRIDGE_STA_MOVE_LRN_EN;
++
++	return regmap_update_bits(ppe_dev->regmap, reg, mask,
++				  enable ? mask : 0);
++}
++
+ static int ppe_config_bm_threshold(struct ppe_device *ppe_dev, int bm_port_id,
+ 				   const struct ppe_bm_port_config port_cfg)
+ {

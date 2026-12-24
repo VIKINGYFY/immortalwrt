@@ -1,0 +1,222 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: diagnose tunnel flows and bind upper devices
+
+Expose active flow details and synchronize offload state with
+upper-device and link events.
+
+Split from:
+  0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch - [PATCH] net: ethernet: qualcomm: implement IPIP6 and DS-Lite tunnel rows
+  0518-net-ppe-virtual-port-forwarding.patch - [PATCH] net: ethernet: qualcomm: offload and deliver virtual port flows
+  0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+  0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+  0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - [PATCH] net: ethernet: qualcomm: ppe: report flow rejection stages
+  0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+
+Merged from:
+  0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch - [PATCH] net: ethernet: qualcomm: implement IPIP6 and DS-Lite tunnel rows
+  0518-net-ppe-virtual-port-forwarding.patch - [PATCH] net: ethernet: qualcomm: offload and deliver virtual port flows
+  0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+  0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+  0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - [PATCH] net: ethernet: qualcomm: ppe: report flow rejection stages
+  0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+
+Previous sources (0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch):
+  Merged from:
+    0514-05-net-ethernet-qualcomm-ppe-build-ipip6-tunnel-rows.patch
+    0514-06-net-ethernet-qualcomm-ppe-offload-ds-lite-flows.patch
+  Based on work by:
+    Kenneth Kasilag <kenneth@kasilag.me>
+
+Previous sources (0518-net-ppe-virtual-port-forwarding.patch):
+  Previous merged from (0518-net-ppe-virtual-port-forwarding.patch):
+    0518-01-net-ethernet-qualcomm-ppe-offload-flows-to-virtual-ports.patch
+    0518-02-net-ethernet-qualcomm-ppe-deliver-virtual-port-flows-on-rx.patch
+
+Previous sources (0520-net-ppe-virtual-port-redirect-ownership.patch):
+  Previous merged from (0520-net-ppe-virtual-port-redirect-ownership.patch):
+    0520-01-net-ethernet-qualcomm-ppe-intercept-virtual-port-uplink.patch
+    0520-02-net-ethernet-qualcomm-ppe-harden-virtual-port-rx-and-teardown.patch
+
+Previous sources (0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch):
+  Original-author: JiaY-shi <shi05275@163.com>
+  Merged from:
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0590-net-ethernet-qualcomm-ppe-use-ipq5332-mppe-config.patch - net: ethernet: qualcomm: ppe: use IPQ5332 MPPE config
+
+Previous sources (0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch):
+  Original-author: JiaY-shi <shi05275@163.com>
+  Merged from:
+    0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - net: ethernet: qualcomm: ppe: report flow rejection stages
+    0631-net-ethernet-qualcomm-ppe-label-drop-reason-counters.patch - net: ethernet: qualcomm: label PPE drop reason counters
+
+Previous sources (0526-02-net-ppe-dsa-l3-binding.patch):
+  Original-author: Akshay Kakatkar <me@kakatkarakshay.dev>
+  Merged from:
+    0526-02-net-ppe-dsa-l3-binding.patch - net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+    0621-net-ethernet-qualcomm-ppe-support-PPPoE-over-DSA.patch - net: ethernet: qualcomm: ppe: support PPPoE over DSA
+  Previous merged from (0526-02-net-ppe-dsa-l3-binding.patch):
+    0526-02-net-ethernet-qualcomm-ppe-offload-flows-to-dsa-user-ports.patch
+    0526-03-net-ethernet-qualcomm-ppe-write-complete-L3-binding-rows.patch
+  Link: https://github.com/openwrt/openwrt/commit/142104bb90b3d7685b2a96f04f29b76cbd1e5ee9
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: Akshay Kakatkar <me@kakatkarakshay.dev>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -2773,6 +2773,13 @@
+ 		return -ENOENT;
+ 	}
+ 
++	if (flow->egress_dev &&
++	    (!netif_carrier_ok(flow->egress_dev) ||
++	     ppe_ft_dsa_port(flow->egress_dev, NULL) != flow->egress_vid)) {
++		rcu_read_unlock();
++		return 0;
++	}
++
+ 	/* Hardware-forwarded packets never revalidate the route in
+ 	 * software, and the hit counter of a flow counts at ingress
+ 	 * lookup whether or not egress delivery still works: a flow
+@@ -2820,6 +2827,8 @@
+ 	}
+ 
+ 	switch (code) {
++	case 0:
++		return "None (no drop reason)";
+ 	case 73:
+ 		return "L3 no-route action drop";
+ 	case 74:
+@@ -2830,6 +2839,8 @@
+ 		return "L3 flow miss action drop";
+ 	case 80:
+ 		return "L2 MTU checking fail drop";
++	case 122:
++		return "pause frame";
+ 	default:
+ 		return NULL;
+ 	}
+@@ -2891,7 +2902,7 @@
+ 	struct rhashtable_iter iter;
+ 	struct ppe_ft_flow *flow;
+ 	struct list_head *pos;
+-	int zombies = 0;
++	int i, zombies = 0;
+ 
+ 	mutex_lock(&ft->lock);
+ 	list_for_each(pos, &ft->zombies)
+@@ -2905,6 +2916,11 @@
+ 		   atomic_long_read(&ft->replace_unsupported),
+ 		   atomic_long_read(&ft->replace_failed),
+ 		   atomic_long_read(&ft->destroy_calls), zombies);
++	seq_puts(seq, "reject");
++	for (i = 0; i < PPE_FT_REJECT_MAX; i++)
++		seq_printf(seq, " %s:%ld", ppe_ft_reject_names[i],
++			   atomic_long_read(&ft->rejects[i]));
++	seq_putc(seq, '\n');
+ 
+ 	rhashtable_walk_enter(&ft->flows, &iter);
+ 	rhashtable_walk_start(&iter);
+@@ -2936,10 +2952,11 @@
+ 				   &flow->entry.dip.ip4,
+ 				   be16_to_cpu(flow->entry.dport));
+ 		seq_printf(seq,
+-			   " proto:%u index:%d valid:%u host:%u host_dst:%u nexthop:%u packets:%u bytes:%llu\n",
++			   " proto:%u index:%d valid:%u host:%u host_dst:%u nexthop:%u ivp:%d vp:%d packets:%u bytes:%llu\n",
+ 			   flow->entry.proto, flow->index,
+ 			   !!(w0 & PPE_FLOW_W0_VALID), flow->entry.host_index,
+ 			   !!(w0 & PPE_FLOW_W0_HOST_INDEX_TYPE), flow->nexthop,
++			   flow->ivp, flow->vp,
+ 			   packets, (unsigned long long)bytes);
+ 	}
+ 	rhashtable_walk_stop(&iter);
+@@ -2949,6 +2966,20 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(ppe_ft_flows);
+ 
++static int ppe_ft_active_flows_show(struct seq_file *seq, void *data)
++{
++	struct ppe_flowtable *ft = seq->private;
++	unsigned int capacity;
++
++	/* Every installed flow currently owns one next-hop table entry. */
++	capacity = min(ft->ppe_dev->variant->num_flow_entries,
++		       ft->ppe_dev->variant->num_nexthop_entries);
++	seq_printf(seq, "%d %u\n", atomic_read(&ft->flows.nelems), capacity);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ppe_ft_active_flows);
++
+ /**
+  * ppe_flowtable_debugfs_init - Expose the flowtable state in debugfs
+  * @ppe_dev: PPE device
+@@ -2967,8 +2998,10 @@
+ 	ft->debugfs = debugfs_create_file("flows", 0400,
+ 					  ppe_dev->debugfs_root, ft,
+ 					  &ppe_ft_flows_fops);
+-	debugfs_create_atomic_t("active_flows", 0400,
+-				ppe_dev->debugfs_root, &ft->flows.nelems);
++	ft->debugfs_active =
++		debugfs_create_file("active_flows", 0400,
++				    ppe_dev->debugfs_root, ft,
++				    &ppe_ft_active_flows_fops);
+ 	ft->debugfs_reasons = debugfs_create_file("reason_counters", 0400,
+ 						  ppe_dev->debugfs_root, ft,
+ 						  &ppe_ft_reason_counters_fops);
+@@ -3094,11 +3127,17 @@
+ 		return -ENOMEM;
+ 
+ 	ft->ppe_dev = ppe_dev;
+-	if (WARN_ON(ppe_ft_vlan_l3_if(ft, PPE_L3_VLAN_UPLINKS) >
++
++	/* The reserved L3 interface regions have compile-time sizes on
++	 * a runtime base (the port count); refuse a layout that would
++	 * overrun the interface tables.
++	 */
++	if (WARN_ON(ppe_ft_vp_l3_if(ft, PPE_VP_PORT_BASE + PPE_VP_SLOTS) >
+ 		    PPE_IN_L3_IF_TBL_ENTRIES)) {
+ 		kfree(ft);
+ 		return -ERANGE;
+ 	}
++
+ 	mutex_init(&ft->lock);
+ 	INIT_LIST_HEAD(&ft->block_cb_list);
+ 	INIT_LIST_HEAD(&ft->zombies);
+@@ -3139,7 +3178,7 @@
+ 
+ static void ppe_ft_flow_free(void *ptr, void *arg)
+ {
+-	kfree(ptr);
++	ppe_ft_flow_release(ptr);
+ }
+ 
+ /**
+@@ -3175,12 +3214,13 @@
+ 	mutex_unlock(&ft->lock);
+ 
+ 	debugfs_remove(ft->debugfs_reasons);
++	debugfs_remove(ft->debugfs_active);
+ 	debugfs_remove(ft->debugfs);
+ 	ppe_dev->flowtable = NULL;
+ 	rhashtable_free_and_destroy(&ft->flows, ppe_ft_flow_free, NULL);
+ 	list_for_each_entry_safe(flow, flow_tmp, &ft->zombies, zombie_node) {
+ 		list_del(&flow->zombie_node);
+-		kfree(flow);
++		ppe_ft_flow_release(flow);
+ 	}
+ 
+ 	hash_for_each_safe(ft->hosts, i, tmp, host, node) {
+@@ -3188,5 +3228,9 @@
+ 		kfree(host);
+ 	}
+ 
++	for (i = 0; i < PPE_FT_TUNNELS; i++)
++		if (ft->tunnels[i].dev)
++			dev_put(ft->tunnels[i].dev);
++
+ 	kfree(ft);
+ }

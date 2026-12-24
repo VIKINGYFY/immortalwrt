@@ -1,0 +1,56 @@
+From: Akshay Kakatkar <me@kakatkarakshay.dev>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: ppe: resolve tunnel PPPoE and VLAN underlays
+
+Select the PPPoE session by physical port and tag and use the route MTU
+for the underlay VLAN.
+
+Split from:
+  0530-net-ethernet-qualcomm-ppe-keep-dsa-tag-on-punted-frames.patch - [PATCH] net: ethernet: qualcomm: ppe: keep the DSA tag on punted frames
+  0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+
+Merged from:
+  0530-net-ethernet-qualcomm-ppe-keep-dsa-tag-on-punted-frames.patch - [PATCH] net: ethernet: qualcomm: ppe: keep the DSA tag on punted frames
+  0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+
+Previous sources (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+  Merged from:
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - net: ppe: own flow identity and retirement lifecycle
+    0682-net-ppe-read-flow-byte-counters-consistently.patch - net: ppe: read flow byte counters consistently
+  Previous split from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+  Previous merged from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    0683-net-ppe-drain-flow-blocks-outside-rcu-walks.patch - net: ppe: drain flow blocks outside RCU hash walks
+  Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+    0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+    0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+
+Signed-off-by: Akshay Kakatkar <me@kakatkarakshay.dev>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -2327,8 +2327,8 @@
+ 	}
+ 
+ 	if (have_pppoe) {
+-		pppoe = ppe_ft_pppoe_dev_get(ft, ppp_dev, sid, peer,
+-					     tunnel->underlay_port, vid);
++		pppoe = ppe_ft_pppoe_get(ft, ppp_dev, sid, peer, NULL,
++					 tunnel->underlay_port, -1, vid, -1);
+ 		if (pppoe < 0) {
+ 			ret = pppoe;
+ 			goto out_dst;
+@@ -2355,8 +2355,9 @@
+ 
+ 		if (vid >= 0) {
+ 			tunnel->vlan = ppe_ft_vlan_get(ft,
+-						       tunnel->underlay_port, vid,
+-						 dst->dev->mtu);
++						       tunnel->underlay_port,
++						       -1, vid, dst->dev->mtu,
++						       false, false);
+ 			if (tunnel->vlan < 0) {
+ 				ret = tunnel->vlan;
+ 				tunnel->vlan = -1;
