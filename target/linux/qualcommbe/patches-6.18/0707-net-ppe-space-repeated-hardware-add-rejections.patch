@@ -1,5 +1,5 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Thu, 24 Dec 2026 12:27:55 +0800
+Date: Thu, 24 Dec 2026 13:49:23 +0800
 Subject: [PATCH] net: ppe: space repeated hardware add rejections
 
 Under sustained mixed traffic a direction may be rejected repeatedly
@@ -12,18 +12,9 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
 +++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
-@@ -19,6 +19,7 @@
- #include <linux/dsa/8021q.h>
- #include <linux/etherdevice.h>
- #include <linux/hashtable.h>
+@@ -21,0 +22 @@
 +#include <linux/jiffies.h>
- #include <linux/if_arp.h>
- #include <linux/if_bridge.h>
- #include <linux/if_vlan.h>
-@@ -402,6 +403,16 @@
- 	unsigned int refcnt;
- };
- 
+@@ -404,0 +406,10 @@
 +/* Direct-mapped hints only. A collision allows an earlier retry. */
 +struct ppe_ft_retry {
 +	unsigned long cookie;
@@ -34,23 +25,11 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +#define PPE_FT_RETRY_BITS	8
 +#define PPE_FT_RETRY_DELAY	(4 * HZ)
 +
- /**
-  * struct ppe_flowtable - Flowtable offload state of the PPE.
-  * @ppe_dev: Back pointer to the PPE device.
-@@ -430,6 +441,9 @@
- 	struct list_head active_flows;
- 	struct list_head zombies;
- 	struct ppe_ft_flow **flow_owners;
+@@ -432,0 +444,3 @@
 +	struct ppe_ft_retry retries[1 << PPE_FT_RETRY_BITS];
 +	u32 slot_generation;
 +	unsigned long add_deferred;
- 	u64 topology_seq;
- 	u64 topology_invalidated;
- 	struct dentry *debugfs;
-@@ -2689,14 +2703,65 @@
- 		}
- }
- 
+@@ -2691,0 +2706,49 @@
 +/* A hardware add can fail repeatedly while both candidate buckets are
 + * occupied. Keep the first refresh immediate. After another rejection
 + * defer this direction until a slot is released or the timer expires.
@@ -100,57 +79,24 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +		slot->cookie = 0;
 +}
 +
- /* Flow-index ownership is protected by the flowtable lock. */
- static void ppe_ft_flow_owner_clear(struct ppe_flowtable *ft,
- 				    struct ppe_ft_flow *flow)
- {
- 	if (flow->index >= 0 &&
- 	    flow->index < ft->ppe_dev->variant->num_flow_entries &&
+@@ -2698 +2761 @@
 -	    ft->flow_owners[flow->index] == flow)
 +	    ft->flow_owners[flow->index] == flow) {
- 		ft->flow_owners[flow->index] = NULL;
+@@ -2699,0 +2763,2 @@
 +		ft->slot_generation++;
 +	}
- }
- 
- /* These references describe topology, not hardware table ownership. */
-@@ -3199,6 +3264,10 @@
- 	if (READ_ONCE(ft->ppe_dev->flow_pending))
- 		return -EBUSY;
- 	mutex_lock(&ft->lock);
+@@ -3201,0 +3267,4 @@
 +	if (ppe_ft_defer_add(ft, f->cookie)) {
 +		mutex_unlock(&ft->lock);
 +		return -EAGAIN;
 +	}
- 	topology_seq = ft->topology_seq;
- 	mutex_unlock(&ft->lock);
- 
-@@ -4323,8 +4392,12 @@
- 			flow->index = operation.index;
- 			goto err_added_flow;
- 		}
+@@ -4325,0 +4395,3 @@
 +		if (ret == -ENOENT && operation.result_valid &&
 +		    (operation.result & PPE_FLOW_OP_RSLT_FAIL))
 +			ppe_ft_add_rejected(ft, flow->cookie);
- 		goto err_host;
- 	}
+@@ -4327,0 +4400 @@
 +	ppe_ft_retry_clear(ft, flow->cookie);
- 	flow->index = ret;
- 
- 	/* A recycled table index can retain counters from its previous owner.
-@@ -4501,6 +4574,7 @@
- 	struct ppe_ft_flow *flow;
- 
- 	guard(mutex)(&ft->lock);
+@@ -4503,0 +4577 @@
 +	ppe_ft_retry_clear(ft, f->cookie);
- 	flow = rhashtable_lookup_fast(&ft->flows, &f->cookie, ppe_ft_params);
- 	if (!flow)
- 		return -ENOENT;
-@@ -4855,6 +4929,7 @@
- 		   "flow ipv4_directions:%d ipv6_directions:%d active_slots:%d capacity:%u\n",
- 		   ipv4, ipv6, ipv4 + 2 * ipv6,
- 		   ft->ppe_dev->variant->num_flow_entries);
+@@ -4857,0 +4932 @@
 +	seq_printf(seq, "flow_add deferred:%lu\n", ft->add_deferred);
- 	seq_printf(seq, "quarantine rules:%u slots_budget:%u\n",
- 		   quarantined, quarantine_slots);
- 	for (bucket = 0; bucket < PPE_FT_RES_MAX; bucket++) {
