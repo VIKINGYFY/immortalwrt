@@ -1,0 +1,82 @@
+From: George Moussalem <george.moussalem@outlook.com>
+Date: Thu, 24 Dec 2026 12:36:44 +0800
+Subject: [PATCH] usb: dwc3: pass the glue reference rate to the core
+
+Allow the DWC3 core to derive its reference period and frame length
+adjustment from the rate supplied by the glue driver.
+
+Split from:
+  0140-usb-dwc3-qcom-reference-clock-and-layout.patch - [PATCH] usb: dwc3: qcom: complete reference clocks and controller layout
+
+Previous sources (0140-usb-dwc3-qcom-reference-clock-and-layout.patch):
+  Previous merged from (0140-usb-dwc3-qcom-reference-clock-and-layout.patch):
+    0140-usb-dwc3-core-Allow-glue-layer-to-pass-reference-clo.patch
+    0141-usb-dwc3-qcom-Add-support-for-selecting-UTMI-as-refe.patch
+    0142-arm64-dts-qcom-ipq5018-Flatten-usb-controller-node.patch
+    0144-arm64-dts-qcom-ipq6018-Flatten-usb-controller-nodes.patch
+  Original-commit: 93a8fd3d8d04be9935a2897ef90e7f1100e69830
+  Original-commit: f598a5a7837caa3daef086fb42534572e4e9b540
+
+Signed-off-by: George Moussalem <george.moussalem@outlook.com>
+Signed-off-by: Krzysztof Kozlowski <krzysztof.kozlowski@oss.qualcomm.com>
+Signed-off-by: Bjorn Andersson <andersson@kernel.org>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -419,6 +419,9 @@
+ 	} else if (dwc->ref_clk_per) {
+ 		period = dwc->ref_clk_per;
+ 		rate = NSEC_PER_SEC / period;
++	} else if (dwc->ref_clk_rate) {
++		rate = dwc->ref_clk_rate;
++		period = NSEC_PER_SEC / rate;
+ 	} else {
+ 		return;
+ 	}
+@@ -2262,6 +2265,9 @@
+ 			goto err_put_psy;
+ 	}
+ 
++	if (data->ref_clk_rate > 0)
++		dwc->ref_clk_rate = data->ref_clk_rate;
++
+ 	ret = reset_control_deassert(dwc->reset);
+ 	if (ret)
+ 		goto err_put_psy;
+--- a/drivers/usb/dwc3/core.h
++++ b/drivers/usb/dwc3/core.h
+@@ -1043,6 +1043,7 @@
+  * @regs_size: address space size
+  * @fladj: frame length adjustment
+  * @ref_clk_per: reference clock period configuration
++ * @ref_clk_rate: reference clock rate provided by glue layer
+  * @irq_gadget: peripheral controller's IRQ number
+  * @otg_irq: IRQ number for OTG IRQs
+  * @current_otg_role: current role of operation while using the OTG block
+@@ -1271,6 +1272,7 @@
+ 
+ 	u32			fladj;
+ 	u32			ref_clk_per;
++	unsigned long		ref_clk_rate;
+ 	u32			irq_gadget;
+ 	u32			otg_irq;
+ 	u32			current_otg_role;
+--- a/drivers/usb/dwc3/glue.h
++++ b/drivers/usb/dwc3/glue.h
+@@ -15,11 +15,15 @@
+  * @res: resource for the DWC3 core mmio region
+  * @ignore_clocks_and_resets: clocks and resets defined for the device should
+  *		be ignored by the DWC3 core, as they are managed by the glue
++ * @ref_clk_rate: optional reference clock rate for the DWC3 core to compute the
++ *		period and frame length adjustment required if these values
++ *		differ from the hardware default.
+  */
+ struct dwc3_probe_data {
+ 	struct dwc3 *dwc;
+ 	struct resource *res;
+ 	bool ignore_clocks_and_resets;
++	unsigned long ref_clk_rate;
+ };
+ 
+ int dwc3_core_probe(const struct dwc3_probe_data *data);

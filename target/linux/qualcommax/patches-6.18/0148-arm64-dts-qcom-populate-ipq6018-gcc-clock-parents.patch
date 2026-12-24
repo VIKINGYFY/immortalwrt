@@ -1,0 +1,93 @@
+From: Robert Marko <robimarko@gmail.com>
+Date: Thu, 24 Dec 2026 12:36:44 +0800
+Subject: [PATCH] arm64: dts: qcom: populate IPQ6018 GCC clock parents
+
+Describe the common PLL, UNIPHY and PIPE parents together so the
+complete GCC input list is declared once.
+
+Merged from:
+  0145-arm64-dts-qcom-ipq6018-add-uniphy-clocks-to-gcc.patch - [PATCH] arm64: dts: qcom: ipq6018: add UNIPHY clocks to GCC
+  0148-arm64-dts-qcom-ipq6018-add-CMN-PLL-clocks-to-GCC.patch - [PATCH] arm64: dts: qcom: ipq6018: describe CMN PLL and GCC inputs
+  0149-02-arm64-dts-qcom-ipq6018-connect-PHY-PIPE-clocks-to-GCC.patch - [PATCH] arm64: dts: qcom: ipq6018: connect PHY PIPE clocks to GCC
+
+Previous sources (0149-02-arm64-dts-qcom-ipq6018-connect-PHY-PIPE-clocks-to-GCC.patch):
+  Split from:
+    0149-arm64-dts-qcom-ipq6018-connect-PHY-PIPE-clocks-to-GCC.patch
+      Subject: [PATCH] arm64: dts: qcom: ipq6018: connect PHY PIPE
+        clocks to GCC
+
+Signed-off-by: Robert Marko <robimarko@gmail.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/arch/arm64/boot/dts/qcom/ipq6018.dtsi
++++ b/arch/arm64/boot/dts/qcom/ipq6018.dtsi
+@@ -10,6 +10,8 @@
+ #include <dt-bindings/reset/qcom,gcc-ipq6018.h>
+ #include <dt-bindings/clock/qcom,apss-ipq.h>
+ #include <dt-bindings/thermal/thermal.h>
++#include <dt-bindings/net/qca-uniphy.h>
++#include <dt-bindings/clock/qcom,ipq6018-cmn-pll.h>
+ 
+ / {
+ 	#address-cells = <2>;
+@@ -17,6 +19,12 @@
+ 	interrupt-parent = <&intc>;
+ 
+ 	clocks {
++		ref_48mhz_clk: ref-48mhz-clk {
++			compatible = "fixed-clock";
++			clock-frequency = <48000000>;
++			#clock-cells = <0>;
++		};
++
+ 		sleep_clk: sleep-clk {
+ 			compatible = "fixed-clock";
+ 			clock-frequency = <32000>;
+@@ -337,6 +345,18 @@
+ 			status = "disabled";
+ 		};
+ 
++		cmn_pll: clock-controller@9b000 {
++			compatible = "qcom,ipq6018-cmn-pll";
++			reg = <0x0 0x0009b000 0x0 0x800>;
++			clocks = <&ref_48mhz_clk>,
++				 <&gcc GCC_CMN_12GPLL_AHB_CLK>,
++				 <&gcc GCC_CMN_12GPLL_SYS_CLK>;
++			clock-names = "ref", "ahb", "sys";
++			#clock-cells = <1>;
++			assigned-clocks = <&cmn_pll IPQ6018_CMN_PLL_CLK>;
++			assigned-clock-rates-u64 = /bits/ 64 <12000000000>;
++		};
++
+ 		qfprom: efuse@a4000 {
+ 			compatible = "qcom,ipq6018-qfprom", "qcom,qfprom";
+ 			reg = <0x0 0x000a4000 0x0 0x2000>;
+@@ -420,8 +440,26 @@
+ 		gcc: clock-controller@1800000 {
+ 			compatible = "qcom,gcc-ipq6018";
+ 			reg = <0x0 0x01800000 0x0 0x80000>;
+-			clocks = <&xo>, <&sleep_clk>;
+-			clock-names = "xo", "sleep_clk";
++			clocks = <&xo>,
++				 <&sleep_clk>,
++				 <&uniphy0 UNIPHY_CLK_RX>,
++				 <&uniphy0 UNIPHY_CLK_TX>,
++				 <&uniphy1 UNIPHY_CLK_RX>,
++				 <&uniphy1 UNIPHY_CLK_TX>,
++				 <&cmn_pll IPQ6018_BIAS_PLL_CC_CLK>,
++				 <&cmn_pll IPQ6018_BIAS_PLL_NSS_NOC_CLK>,
++				 <&ssphy_0>,
++				 <&pcie_phy>;
++			clock-names = "xo",
++				      "sleep_clk",
++				      "uniphy0_gcc_rx_clk",
++				      "uniphy0_gcc_tx_clk",
++				      "uniphy1_gcc_rx_clk",
++				      "uniphy1_gcc_tx_clk",
++				      "bias_pll_cc_clk",
++				      "bias_pll_nss_noc_clk",
++				      "usb3phy_0_cc_pipe_clk",
++				      "pcie20_phy0_pipe_clk";
+ 			#clock-cells = <1>;
+ 			#reset-cells = <1>;
+ 		};
