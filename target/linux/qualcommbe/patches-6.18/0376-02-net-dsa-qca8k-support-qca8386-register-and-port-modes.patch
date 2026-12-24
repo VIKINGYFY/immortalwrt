@@ -1,28 +1,23 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Wed, 26 Aug 2026 09:35:00 +0800
-Subject: [PATCH] net: dsa: qca8k: add QCA8386 support
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: dsa: qca8k: support QCA8386 register and port modes
 
-QCA8386 combines a QCA8K-compatible switch with a QCA8084 PHY package.
-Its switch registers use the MHT MDIO window and its CPU link is
-2500BASE-X. Add the device match, register access format, and phylink
-capabilities needed by the standard DSA driver.
+Select the MHT access path and expose its PHY serial modes and
+2500BASE-X CPU port.
+
+Split from:
+  0376-net-dsa-qca8k-add-QCA8386-support.patch - [PATCH] net: dsa: qca8k: add QCA8386 support
+
+Merged from:
+  0376-net-dsa-qca8k-add-QCA8386-support.patch - [PATCH] net: dsa: qca8k: add QCA8386 support
+  0382-net-dsa-qca8k-expose-QCA8386-PHY-serial-modes.patch - [PATCH] net: dsa: qca8k: expose QCA8386 PHY serial modes
+  0384-net-dsa-qca8k-configure-QCA8386-2500BASE-X-CPU.patch - [PATCH] net: dsa: qca8k: configure QCA8386 2500BASE-X CPU pad
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
----
---- a/drivers/net/dsa/qca/qca8k.h
-+++ b/drivers/net/dsa/qca/qca8k.h
-@@ -28,6 +28,8 @@
- #define QCA8K_ID_QCA8327				0x12
- #define PHY_ID_QCA8337					0x004dd036
- #define QCA8K_ID_QCA8337				0x13
-+#define PHY_ID_QCA8386					0x004dd180
-+#define QCA8K_ID_QCA8386				0x17
- 
- #define QCA8K_QCA832X_MIB_COUNT				39
- #define QCA8K_QCA833X_MIB_COUNT				41
+
 --- a/drivers/net/dsa/qca/qca8k-8xxx.c
 +++ b/drivers/net/dsa/qca/qca8k-8xxx.c
-@@ -37,6 +37,27 @@ qca8k_split_addr(u32 regaddr, u16 *r1, u
+@@ -37,6 +37,27 @@
  	*page = regaddr & 0x3ff;
  }
  
@@ -50,7 +45,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static int
  qca8k_mii_write_lo(struct mii_bus *bus, int phy_id, u32 regnum, u32 val)
  {
-@@ -432,6 +453,40 @@ qca8k_read_mii(struct qca8k_priv *priv,
+@@ -432,6 +453,40 @@
  	u16 r1, r2, page;
  	int ret;
  
@@ -91,7 +86,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	qca8k_split_addr(reg, &r1, &r2, &page);
  
  	mutex_lock_nested(&bus->mdio_lock, MDIO_MUTEX_NESTED);
-@@ -454,6 +509,30 @@ qca8k_write_mii(struct qca8k_priv *priv,
+@@ -454,6 +509,30 @@
  	u16 r1, r2, page;
  	int ret;
  
@@ -122,7 +117,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	qca8k_split_addr(reg, &r1, &r2, &page);
  
  	mutex_lock_nested(&bus->mdio_lock, MDIO_MUTEX_NESTED);
-@@ -478,6 +557,47 @@ qca8k_regmap_update_bits_mii(struct qca8
+@@ -478,6 +557,47 @@
  	u32 val;
  	int ret;
  
@@ -170,7 +165,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	qca8k_split_addr(reg, &r1, &r2, &page);
  
  	mutex_lock_nested(&bus->mdio_lock, MDIO_MUTEX_NESTED);
-@@ -508,7 +628,7 @@ qca8k_bulk_read(void *ctx, const void *r
+@@ -508,7 +628,7 @@
  	struct qca8k_priv *priv = ctx;
  	u32 reg = *(u16 *)reg_buf;
  
@@ -179,7 +174,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	    !qca8k_read_eth(priv, reg, val_buf, val_len))
  		return 0;
  
-@@ -531,7 +651,7 @@ qca8k_bulk_gather_write(void *ctx, const
+@@ -531,7 +651,7 @@
  	u32 reg = *(u16 *)reg_buf;
  	u32 *val = (u32 *)val_buf;
  
@@ -188,7 +183,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	    !qca8k_write_eth(priv, reg, val, val_len))
  		return 0;
  
-@@ -559,7 +679,8 @@ qca8k_regmap_update_bits(void *ctx, uint
+@@ -559,7 +679,8 @@
  {
  	struct qca8k_priv *priv = ctx;
  
@@ -198,7 +193,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		return 0;
  
  	return qca8k_regmap_update_bits_mii(priv, reg, mask, write_val);
-@@ -930,7 +1051,12 @@ qca8k_internal_mdio_read(struct mii_bus
+@@ -930,7 +1051,12 @@
  static int
  qca8k_legacy_mdio_write(struct mii_bus *slave_bus, int port, int regnum, u16 data)
  {
@@ -212,7 +207,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	return qca8k_internal_mdio_write(slave_bus, port, regnum, data);
  }
-@@ -938,7 +1064,12 @@ qca8k_legacy_mdio_write(struct mii_bus *
+@@ -938,7 +1064,12 @@
  static int
  qca8k_legacy_mdio_read(struct mii_bus *slave_bus, int port, int regnum)
  {
@@ -226,7 +221,26 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	return qca8k_internal_mdio_read(slave_bus, port, regnum);
  }
-@@ -1388,11 +1519,16 @@ qca8k_phylink_mac_config(struct phylink_
+@@ -1319,7 +1450,9 @@
+ 		    state->interface != PHY_INTERFACE_MODE_RGMII_ID &&
+ 		    state->interface != PHY_INTERFACE_MODE_RGMII_TXID &&
+ 		    state->interface != PHY_INTERFACE_MODE_RGMII_RXID &&
+-		    state->interface != PHY_INTERFACE_MODE_SGMII)
++		    state->interface != PHY_INTERFACE_MODE_SGMII &&
++		    !(qca8k_is_qca8386(priv) &&
++		      state->interface == PHY_INTERFACE_MODE_2500BASEX))
+ 			return;
+ 
+ 		reg = QCA8K_REG_PORT0_PAD_CTRL;
+@@ -1375,6 +1508,7 @@
+ 		break;
+ 	case PHY_INTERFACE_MODE_SGMII:
+ 	case PHY_INTERFACE_MODE_1000BASEX:
++	case PHY_INTERFACE_MODE_2500BASEX:
+ 		/* Enable SGMII on the port */
+ 		qca8k_write(priv, reg, QCA8K_PORT_PAD_SGMII_EN);
+ 		break;
+@@ -1388,11 +1522,16 @@
  static void qca8k_phylink_get_caps(struct dsa_switch *ds, int port,
  				   struct phylink_config *config)
  {
@@ -243,7 +257,20 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		break;
  
  	case 1:
-@@ -1418,6 +1554,9 @@ static void qca8k_phylink_get_caps(struc
+@@ -1405,6 +1544,12 @@
+ 			  config->supported_interfaces);
+ 		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
+ 			  config->supported_interfaces);
++		if (qca8k_is_qca8386(priv)) {
++			__set_bit(PHY_INTERFACE_MODE_SGMII,
++				  config->supported_interfaces);
++			__set_bit(PHY_INTERFACE_MODE_2500BASEX,
++				  config->supported_interfaces);
++		}
+ 		break;
+ 
+ 	case 6: /* 2nd CPU port / external PHY */
+@@ -1418,6 +1563,9 @@
  
  	config->mac_capabilities = MAC_ASYM_PAUSE | MAC_SYM_PAUSE |
  		MAC_10 | MAC_100 | MAC_1000FD;
@@ -253,7 +280,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  static void
-@@ -1452,6 +1591,7 @@ qca8k_phylink_mac_link_up(struct phylink
+@@ -1452,6 +1600,7 @@
  			reg = QCA8K_PORT_STATUS_SPEED_100;
  			break;
  		case SPEED_1000:
@@ -261,7 +288,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			reg = QCA8K_PORT_STATUS_SPEED_1000;
  			break;
  		default:
-@@ -2320,11 +2460,18 @@ static const struct qca8k_match_data qca
+@@ -2320,11 +2469,18 @@
  	.ops = &qca8xxx_ops,
  };
  
@@ -280,19 +307,14 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	{ /* sentinel */ },
  };
  
---- a/Documentation/devicetree/bindings/net/dsa/qca8k.yaml
-+++ b/Documentation/devicetree/bindings/net/dsa/qca8k.yaml
-@@ -29,11 +29,13 @@ properties:
-           - qca,qca8328
-           - qca,qca8334
-           - qca,qca8337
-+          - qca,qca8386
-     description: |
-       qca,qca8328: referenced as AR8328(N)-AK1(A/B) QFN 176 pin package
-       qca,qca8327: referenced as AR8327(N)-AL1A DR-QFN 148 pin package
-       qca,qca8334: referenced as QCA8334-AL3C QFN 88 pin package
-       qca,qca8337: referenced as QCA8337N-AL3(B/C) DR-QFN 148 pin package
-+      qca,qca8386: referenced as QCA8386 switch with four integrated 2.5G PHYs
+--- a/drivers/net/dsa/qca/qca8k.h
++++ b/drivers/net/dsa/qca/qca8k.h
+@@ -28,6 +28,8 @@
+ #define QCA8K_ID_QCA8327				0x12
+ #define PHY_ID_QCA8337					0x004dd036
+ #define QCA8K_ID_QCA8337				0x13
++#define PHY_ID_QCA8386					0x004dd180
++#define QCA8K_ID_QCA8386				0x17
  
-   reg:
-     maxItems: 1
+ #define QCA8K_QCA832X_MIB_COUNT				39
+ #define QCA8K_QCA833X_MIB_COUNT				41

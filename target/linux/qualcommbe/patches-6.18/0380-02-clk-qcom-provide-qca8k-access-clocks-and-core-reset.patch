@@ -1,116 +1,31 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Tue, 27 Oct 2026 09:40:00 +0800
-Subject: [PATCH] clk: qcom: preserve QCA8K access clocks and parent ownership
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] clk: qcom: provide QCA8K access clocks and core reset
 
-Consolidate consecutive changes within this functional responsibility.
-Retain the final implementation and its error handling directly.
+Keep switch access clocks available and provide a reset for the switch
+core independent of the PHY package.
+
+Split from:
+  0380-clk-qca8k-clock-lifecycle.patch - [PATCH] clk: qcom: preserve QCA8K access clocks and parent ownership
+  0401-net-dsa-qca8k-reset-qca8386-core-before-setup.patch - [PATCH] net: dsa: qca8k: reset QCA8386 after PHY package setup
 
 Merged from:
-  0380-01-clk-qcom-nsscc-qca8k-keep-qca8386-clocks-on.patch
-  0380-02-clk-qcom-qca8k-use-sleepable-rcg-status.patch
-  0380-03-clk-qcom-qca8k-preserve-mac-clock-parent.patch
+  0380-clk-qca8k-clock-lifecycle.patch - [PATCH] clk: qcom: preserve QCA8K access clocks and parent ownership
+  0401-net-dsa-qca8k-reset-qca8386-core-before-setup.patch - [PATCH] net: dsa: qca8k: reset QCA8386 after PHY package setup
 
-Based on work by:
-  OpenWrt community <openwrt-devel@lists.openwrt.org>
+Previous sources (0380-clk-qca8k-clock-lifecycle.patch):
+  Merged from:
+    0380-01-clk-qcom-nsscc-qca8k-keep-qca8386-clocks-on.patch
+    0380-02-clk-qcom-qca8k-use-sleepable-rcg-status.patch
+    0380-03-clk-qcom-qca8k-preserve-mac-clock-parent.patch
+  Based on work by:
+    OpenWrt community <openwrt-devel@lists.openwrt.org>
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
---- a/drivers/clk/qcom/clk-rcg.h
-+++ b/drivers/clk/qcom/clk-rcg.h
-@@ -189,9 +189,11 @@ struct clk_rcg2_gfx3d {
- 	container_of(to_clk_rcg2(_hw), struct clk_rcg2_gfx3d, rcg)
- 
- extern const struct clk_ops clk_rcg2_ops;
-+extern const struct clk_ops clk_rcg2_prepare_ops;
- extern const struct clk_ops clk_rcg2_gp_ops;
- extern const struct clk_ops clk_rcg2_floor_ops;
- extern const struct clk_ops clk_rcg2_fm_ops;
-+extern const struct clk_ops clk_rcg2_fm_prepare_ops;
- extern const struct clk_ops clk_rcg2_mux_closest_ops;
- extern const struct clk_ops clk_edp_pixel_ops;
- extern const struct clk_ops clk_byte_ops;
---- a/drivers/clk/qcom/clk-rcg2.c
-+++ b/drivers/clk/qcom/clk-rcg2.c
-@@ -290,13 +290,14 @@ __clk_rcg2_select_conf(struct clk_hw *hw
- 	unsigned long rate_diff, best_rate_diff = ULONG_MAX;
- 	const struct freq_conf *conf, *best_conf = NULL;
- 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
-+	bool no_reparent = clk_hw_get_flags(hw) & CLK_SET_RATE_NO_REPARENT;
- 	const char *name = clk_hw_get_name(hw);
- 	unsigned long parent_rate, rate;
- 	struct clk_hw *p;
- 	int index, i;
- 
- 	/* Exit early if only one config is defined */
--	if (f->num_confs == 1) {
-+	if (f->num_confs == 1 && !no_reparent) {
- 		best_conf = f->confs;
- 		goto exit;
- 	}
-@@ -310,6 +311,8 @@ __clk_rcg2_select_conf(struct clk_hw *hw
- 		p = clk_hw_get_parent_by_index(hw, index);
- 		if (!p)
- 			continue;
-+		if (no_reparent && p != clk_hw_get_parent(hw))
-+			continue;
- 
- 		parent_rate = clk_hw_get_rate(p);
- 		rate = calc_rate(parent_rate, conf->n, conf->m, conf->n, conf->pre_div);
-@@ -326,6 +329,9 @@ __clk_rcg2_select_conf(struct clk_hw *hw
- 		}
- 	}
- 
-+	if (!best_conf && no_reparent)
-+		return ERR_PTR(-EINVAL);
-+
- 	/*
- 	 * Very unlikely. Warn if we couldn't find a correct config
- 	 * due to parent not found in every config.
-@@ -811,6 +817,20 @@ const struct clk_ops clk_rcg2_ops = {
- };
- EXPORT_SYMBOL_GPL(clk_rcg2_ops);
- 
-+/* MDIO register accesses require the sleepable prepare context. */
-+const struct clk_ops clk_rcg2_prepare_ops = {
-+	.is_prepared = clk_rcg2_is_enabled,
-+	.get_parent = clk_rcg2_get_parent,
-+	.set_parent = clk_rcg2_set_parent,
-+	.recalc_rate = clk_rcg2_recalc_rate,
-+	.determine_rate = clk_rcg2_determine_rate,
-+	.set_rate = clk_rcg2_set_rate,
-+	.set_rate_and_parent = clk_rcg2_set_rate_and_parent,
-+	.get_duty_cycle = clk_rcg2_get_duty_cycle,
-+	.set_duty_cycle = clk_rcg2_set_duty_cycle,
-+};
-+EXPORT_SYMBOL_GPL(clk_rcg2_prepare_ops);
-+
- const struct clk_ops clk_rcg2_gp_ops = {
- 	.is_enabled = clk_rcg2_is_enabled,
- 	.get_parent = clk_rcg2_get_parent,
-@@ -849,6 +869,20 @@ const struct clk_ops clk_rcg2_fm_ops = {
- };
- EXPORT_SYMBOL_GPL(clk_rcg2_fm_ops);
- 
-+/* MDIO register accesses require the sleepable prepare context. */
-+const struct clk_ops clk_rcg2_fm_prepare_ops = {
-+	.is_prepared = clk_rcg2_is_enabled,
-+	.get_parent = clk_rcg2_get_parent,
-+	.set_parent = clk_rcg2_set_parent,
-+	.recalc_rate = clk_rcg2_recalc_rate,
-+	.determine_rate = clk_rcg2_fm_determine_rate,
-+	.set_rate = clk_rcg2_fm_set_rate,
-+	.set_rate_and_parent = clk_rcg2_fm_set_rate_and_parent,
-+	.get_duty_cycle = clk_rcg2_get_duty_cycle,
-+	.set_duty_cycle = clk_rcg2_set_duty_cycle,
-+};
-+EXPORT_SYMBOL_GPL(clk_rcg2_fm_prepare_ops);
-+
- const struct clk_ops clk_rcg2_mux_closest_ops = {
- 	.determine_rate = __clk_mux_determine_rate_closest,
- 	.get_parent = clk_rcg2_get_parent,
 --- a/drivers/clk/qcom/nsscc-qca8k.c
 +++ b/drivers/clk/qcom/nsscc-qca8k.c
-@@ -75,6 +75,7 @@ static struct clk_rcg2 nss_cc_switch_cor
+@@ -75,6 +75,7 @@
  		.name = "nss_cc_switch_core_clk_src",
  		.parent_data = nss_cc_uniphy1_tx312p5m_data,
  		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_tx312p5m_data),
@@ -118,7 +33,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		.ops = &clk_rcg2_mux_closest_ops,
  	},
  };
-@@ -91,7 +92,7 @@ static struct clk_branch nss_cc_switch_c
+@@ -91,7 +92,7 @@
  				&nss_cc_switch_core_clk_src.clkr.hw,
  			},
  			.num_parents = 1,
@@ -127,7 +42,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			.ops = &clk_branch2_prepare_ops,
  		},
  	},
-@@ -109,7 +110,7 @@ static struct clk_branch nss_cc_apb_brid
+@@ -109,7 +110,7 @@
  				&nss_cc_switch_core_clk_src.clkr.hw,
  			},
  			.num_parents = 1,
@@ -136,7 +51,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			.ops = &clk_branch2_prepare_ops,
  		},
  	},
-@@ -313,7 +314,8 @@ static struct clk_rcg2 nss_cc_mac1_tx_cl
+@@ -313,7 +314,8 @@
  		.name = "nss_cc_mac1_tx_clk_src",
  		.parent_data = nss_cc_uniphy1_rx_tx312p5m_data,
  		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_rx_tx312p5m_data),
@@ -146,7 +61,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	},
  };
  
-@@ -450,7 +452,7 @@ static struct clk_rcg2 nss_cc_mac1_rx_cl
+@@ -450,7 +452,7 @@
  		.name = "nss_cc_mac1_rx_clk_src",
  		.parent_data = nss_cc_uniphy1_tx312p5m_prx_data,
  		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_tx312p5m_prx_data),
@@ -155,7 +70,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	},
  };
  
-@@ -569,7 +571,8 @@ static struct clk_rcg2 nss_cc_mac2_tx_cl
+@@ -569,7 +571,8 @@
  		.name = "nss_cc_mac2_tx_clk_src",
  		.parent_data = nss_cc_uniphy1_rx_tx312p5m_data,
  		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_rx_tx312p5m_data),
@@ -165,7 +80,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	},
  };
  
-@@ -688,7 +691,7 @@ static struct clk_rcg2 nss_cc_mac2_rx_cl
+@@ -688,7 +691,7 @@
  		.name = "nss_cc_mac2_rx_clk_src",
  		.parent_data = nss_cc_uniphy1_tx312p5m_prx_data,
  		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_tx312p5m_prx_data),
@@ -174,7 +89,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	},
  };
  
-@@ -807,7 +810,8 @@ static struct clk_rcg2 nss_cc_mac3_tx_cl
+@@ -807,7 +810,8 @@
  		.name = "nss_cc_mac3_tx_clk_src",
  		.parent_data = nss_cc_uniphy1_rx_tx312p5m_data,
  		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_rx_tx312p5m_data),
@@ -184,7 +99,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	},
  };
  
-@@ -926,7 +930,7 @@ static struct clk_rcg2 nss_cc_mac3_rx_cl
+@@ -926,7 +930,7 @@
  		.name = "nss_cc_mac3_rx_clk_src",
  		.parent_data = nss_cc_uniphy1_tx312p5m_prx_data,
  		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_tx312p5m_prx_data),
@@ -193,7 +108,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	},
  };
  
-@@ -1087,7 +1091,8 @@ static struct clk_rcg2 nss_cc_mac4_tx_cl
+@@ -1087,7 +1091,8 @@
  		.name = "nss_cc_mac4_tx_clk_src",
  		.parent_data = nss_cc_uniphy0_rx_uniphy1_rx_tx312p5m_data,
  		.num_parents = ARRAY_SIZE(nss_cc_uniphy0_rx_uniphy1_rx_tx312p5m_data),
@@ -203,7 +118,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	},
  };
  
-@@ -1243,7 +1248,8 @@ static struct clk_rcg2 nss_cc_mac4_rx_cl
+@@ -1243,7 +1248,8 @@
  		.name = "nss_cc_mac4_rx_clk_src",
  		.parent_data = nss_cc_uniphy0_tx_uniphy1_tx312p5m_data,
  		.num_parents = ARRAY_SIZE(nss_cc_uniphy0_tx_uniphy1_tx312p5m_data),
@@ -213,7 +128,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	},
  };
  
-@@ -1575,7 +1581,8 @@ static struct clk_rcg2 nss_cc_ahb_clk_sr
+@@ -1575,7 +1581,8 @@
  		.name = "nss_cc_ahb_clk_src",
  		.parent_data = nss_cc_uniphy1_tx312p5m_data,
  		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_tx312p5m_data),
@@ -223,7 +138,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	},
  };
  
-@@ -1591,7 +1598,7 @@ static struct clk_branch nss_cc_ahb_clk
+@@ -1591,7 +1598,7 @@
  				&nss_cc_ahb_clk_src.clkr.hw,
  			},
  			.num_parents = 1,
@@ -232,7 +147,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			.ops = &clk_branch2_prepare_ops,
  		},
  	},
-@@ -1609,7 +1616,7 @@ static struct clk_branch nss_cc_sec_ctrl
+@@ -1609,7 +1616,7 @@
  				&nss_cc_ahb_clk_src.clkr.hw,
  			},
  			.num_parents = 1,
@@ -241,7 +156,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			.ops = &clk_branch2_prepare_ops,
  		},
  	},
-@@ -1627,7 +1634,7 @@ static struct clk_branch nss_cc_tlmm_clk
+@@ -1627,7 +1634,7 @@
  				&nss_cc_ahb_clk_src.clkr.hw,
  			},
  			.num_parents = 1,
@@ -250,7 +165,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			.ops = &clk_branch2_prepare_ops,
  		},
  	},
-@@ -1645,7 +1652,7 @@ static struct clk_branch nss_cc_tlmm_ahb
+@@ -1645,7 +1652,7 @@
  				&nss_cc_ahb_clk_src.clkr.hw,
  			},
  			.num_parents = 1,
@@ -259,7 +174,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			.ops = &clk_branch2_prepare_ops,
  		},
  	},
-@@ -1663,7 +1670,7 @@ static struct clk_branch nss_cc_cnoc_ahb
+@@ -1663,7 +1670,7 @@
  				&nss_cc_ahb_clk_src.clkr.hw,
  			},
  			.num_parents = 1,
@@ -268,7 +183,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			.ops = &clk_branch2_prepare_ops,
  		},
  	},
-@@ -1681,7 +1688,7 @@ static struct clk_branch nss_cc_mdio_ahb
+@@ -1681,7 +1688,7 @@
  				&nss_cc_ahb_clk_src.clkr.hw,
  			},
  			.num_parents = 1,
@@ -277,7 +192,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			.ops = &clk_branch2_prepare_ops,
  		},
  	},
-@@ -1699,7 +1706,7 @@ static struct clk_branch nss_cc_mdio_mas
+@@ -1699,7 +1706,7 @@
  				&nss_cc_ahb_clk_src.clkr.hw,
  			},
  			.num_parents = 1,
@@ -286,7 +201,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			.ops = &clk_branch2_prepare_ops,
  		},
  	},
-@@ -1727,7 +1734,8 @@ static struct clk_rcg2 nss_cc_sys_clk_sr
+@@ -1727,7 +1734,8 @@
  		.name = "nss_cc_sys_clk_src",
  		.parent_data = nss_cc_xo_data,
  		.num_parents = ARRAY_SIZE(nss_cc_xo_data),
@@ -296,7 +211,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	},
  };
  
-@@ -1743,6 +1751,7 @@ static struct clk_branch nss_cc_srds0_sy
+@@ -1743,6 +1751,7 @@
  				&nss_cc_sys_clk_src.clkr.hw,
  			},
  			.num_parents = 1,
@@ -304,7 +219,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			.ops = &clk_branch2_prepare_ops,
  		},
  	},
-@@ -1760,6 +1769,7 @@ static struct clk_branch nss_cc_srds1_sy
+@@ -1760,6 +1769,7 @@
  				&nss_cc_sys_clk_src.clkr.hw,
  			},
  			.num_parents = 1,
@@ -312,7 +227,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			.ops = &clk_branch2_prepare_ops,
  		},
  	},
-@@ -1777,6 +1787,7 @@ static struct clk_branch nss_cc_gephy0_s
+@@ -1777,6 +1787,7 @@
  				&nss_cc_sys_clk_src.clkr.hw,
  			},
  			.num_parents = 1,
@@ -320,7 +235,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			.ops = &clk_branch2_prepare_ops,
  		},
  	},
-@@ -1794,6 +1805,7 @@ static struct clk_branch nss_cc_gephy1_s
+@@ -1794,6 +1805,7 @@
  				&nss_cc_sys_clk_src.clkr.hw,
  			},
  			.num_parents = 1,
@@ -328,7 +243,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			.ops = &clk_branch2_prepare_ops,
  		},
  	},
-@@ -1811,6 +1823,7 @@ static struct clk_branch nss_cc_gephy2_s
+@@ -1811,6 +1823,7 @@
  				&nss_cc_sys_clk_src.clkr.hw,
  			},
  			.num_parents = 1,
@@ -336,7 +251,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			.ops = &clk_branch2_prepare_ops,
  		},
  	},
-@@ -1828,6 +1841,7 @@ static struct clk_branch nss_cc_gephy3_s
+@@ -1828,6 +1841,7 @@
  				&nss_cc_sys_clk_src.clkr.hw,
  			},
  			.num_parents = 1,
@@ -344,3 +259,64 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			.ops = &clk_branch2_prepare_ops,
  		},
  	},
+@@ -1937,47 +1951,47 @@
+ };
+ 
+ static const struct qcom_reset_map nss_cc_qca8k_resets[] = {
+-	[NSS_CC_SWITCH_CORE_ARES] = { 0xc, 2 },
++	[NSS_CC_SWITCH_CORE_ARES] = { 0x8, 2, 10 },
+ 	[NSS_CC_APB_BRIDGE_ARES] = { 0x10, 2 },
+-	[NSS_CC_MAC0_TX_ARES] = { 0x20, 2 },
++	[NSS_CC_MAC0_TX_ARES] = { 0x20, 2, 10 },
+ 	[NSS_CC_MAC0_TX_SRDS1_ARES] = { 0x24, 2 },
+-	[NSS_CC_MAC0_RX_ARES] = { 0x34, 2 },
++	[NSS_CC_MAC0_RX_ARES] = { 0x34, 2, 10 },
+ 	[NSS_CC_MAC0_RX_SRDS1_ARES] = { 0x3c, 2 },
+ 	[NSS_CC_MAC1_SRDS1_CH0_RX_ARES] = { 0x50, 2 },
+-	[NSS_CC_MAC1_TX_ARES] = { 0x54, 2 },
++	[NSS_CC_MAC1_TX_ARES] = { 0x54, 2, 10 },
+ 	[NSS_CC_MAC1_GEPHY0_TX_ARES] = { 0x58, 2 },
+ 	[NSS_CC_MAC1_SRDS1_CH0_XGMII_RX_ARES] = { 0x5c, 2 },
+ 	[NSS_CC_MAC1_SRDS1_CH0_TX_ARES] = { 0x70, 2 },
+-	[NSS_CC_MAC1_RX_ARES] = { 0x74, 2 },
++	[NSS_CC_MAC1_RX_ARES] = { 0x74, 2, 10 },
+ 	[NSS_CC_MAC1_GEPHY0_RX_ARES] = { 0x78, 2 },
+ 	[NSS_CC_MAC1_SRDS1_CH0_XGMII_TX_ARES] = { 0x7c, 2 },
+ 	[NSS_CC_MAC2_SRDS1_CH1_RX_ARES] = { 0x90, 2 },
+-	[NSS_CC_MAC2_TX_ARES] = { 0x94, 2 },
++	[NSS_CC_MAC2_TX_ARES] = { 0x94, 2, 10 },
+ 	[NSS_CC_MAC2_GEPHY1_TX_ARES] = { 0x98, 2 },
+ 	[NSS_CC_MAC2_SRDS1_CH1_XGMII_RX_ARES] = { 0x9c, 2 },
+ 	[NSS_CC_MAC2_SRDS1_CH1_TX_ARES] = { 0xb0, 2 },
+-	[NSS_CC_MAC2_RX_ARES] = { 0xb4, 2 },
++	[NSS_CC_MAC2_RX_ARES] = { 0xb4, 2, 10 },
+ 	[NSS_CC_MAC2_GEPHY1_RX_ARES] = { 0xb8, 2 },
+ 	[NSS_CC_MAC2_SRDS1_CH1_XGMII_TX_ARES] = { 0xbc, 2 },
+ 	[NSS_CC_MAC3_SRDS1_CH2_RX_ARES] = { 0xd0, 2 },
+-	[NSS_CC_MAC3_TX_ARES] = { 0xd4, 2 },
++	[NSS_CC_MAC3_TX_ARES] = { 0xd4, 2, 10 },
+ 	[NSS_CC_MAC3_GEPHY2_TX_ARES] = { 0xd8, 2 },
+ 	[NSS_CC_MAC3_SRDS1_CH2_XGMII_RX_ARES] = { 0xdc, 2 },
+ 	[NSS_CC_MAC3_SRDS1_CH2_TX_ARES] = { 0xf0, 2 },
+-	[NSS_CC_MAC3_RX_ARES] = { 0xf4, 2 },
++	[NSS_CC_MAC3_RX_ARES] = { 0xf4, 2, 10 },
+ 	[NSS_CC_MAC3_GEPHY2_RX_ARES] = { 0xf8, 2 },
+ 	[NSS_CC_MAC3_SRDS1_CH2_XGMII_TX_ARES] = { 0xfc, 2 },
+ 	[NSS_CC_MAC4_SRDS1_CH3_RX_ARES] = { 0x110, 2 },
+-	[NSS_CC_MAC4_TX_ARES] = { 0x114, 2 },
++	[NSS_CC_MAC4_TX_ARES] = { 0x114, 2, 10 },
+ 	[NSS_CC_MAC4_GEPHY3_TX_ARES] = { 0x118, 2 },
+ 	[NSS_CC_MAC4_SRDS1_CH3_XGMII_RX_ARES] = { 0x11c, 2 },
+ 	[NSS_CC_MAC4_SRDS1_CH3_TX_ARES] = { 0x130, 2 },
+-	[NSS_CC_MAC4_RX_ARES] = { 0x134, 2 },
++	[NSS_CC_MAC4_RX_ARES] = { 0x134, 2, 10 },
+ 	[NSS_CC_MAC4_GEPHY3_RX_ARES] = { 0x138, 2 },
+ 	[NSS_CC_MAC4_SRDS1_CH3_XGMII_TX_ARES] = { 0x13c, 2 },
+-	[NSS_CC_MAC5_TX_ARES] = { 0x14c, 2 },
++	[NSS_CC_MAC5_TX_ARES] = { 0x14c, 2, 10 },
+ 	[NSS_CC_MAC5_TX_SRDS0_ARES] = { 0x150, 2 },
+-	[NSS_CC_MAC5_RX_ARES] = { 0x160, 2 },
++	[NSS_CC_MAC5_RX_ARES] = { 0x160, 2, 10 },
+ 	[NSS_CC_MAC5_RX_SRDS0_ARES] = { 0x164, 2 },
+ 	[NSS_CC_AHB_ARES] = { 0x170, 2 },
+ 	[NSS_CC_SEC_CTRL_AHB_ARES] = { 0x174, 2 },

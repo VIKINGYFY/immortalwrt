@@ -1,117 +1,49 @@
 From: Lei Wei <quic_leiwei@quicinc.com>
-Date: Sun, 15 Nov 2026 14:43:15 +0800
-Subject: [PATCH] net: pcs: ipq9574: implement link modes and UNIPHY bring-up
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: pcs: bring up the IPQ9574 UNIPHY
 
-The 'UNIPHY' PCS block in the IPQ9574 SoC includes PCS and SerDes
-functions. It supports different interface modes to enable Ethernet MAC
-connections to different types of external PHYs/switch. It includes PCS
-functions for 1Gbps and 2.5Gbps interface modes and XPCS functions for
-10Gbps interface modes. There are three UNIPHY (PCS) instances in IPQ9574
-SoC which provide PCS/XPCS functions to the six Ethernet ports.
+Program the supported SerDes modes and expose the PCS interfaces to the
+Ethernet driver.
 
-The 'UNIPHY' PCS hardware block in Qualcomm's IPQ SoC supports different
-interface modes to enable Ethernet MAC connections for different types of
-external PHYs/switch. Each UNIPHY block includes a SerDes and PCS/XPCS
-blocks, and can operate in either PCS or XPCS modes. It supports 1Gbps and
-2.5Gbps interface modes (Ex: SGMII) using the PCS, and 10Gbps interface
-modes (Ex: USXGMII) using the XPCS. There are three UNIPHY (PCS) instances
-in IPQ9574 SoC which support the six Ethernet ports in the SoC.
+Split from:
+  0313-net-pcs-ipq9574-modes-and-bringup.patch - [PATCH] net: pcs: ipq9574: implement link modes and UNIPHY bring-up
 
-This patch adds the following PCS functionality for the PCS driver for
-IPQ9574 SoC:
-
-USXGMII mode is enabled by PCS when 10Gbps PHYs are connected, such as
-Aquantia 10Gbps PHY.
-
-10GBASER mode is used when PCS connects with a 10G SFP module.
-
-2500BASEX mode is used when PCS connects with QCA8386 switch in a fixed
-2500M link. It is also used when PCS connectes with QCA8081 PHY which works
-at 2500M link speed. In addition, it can be also used when PCS connects
-with a 2.5G SFP module.
-
-1000BASEX is used when PCS connects with a 1G SFP module.
-
-10G_QXGMII is used when PCS connectes with QCA8084 four ports 2.5G PHYs.
-
-When 2500base-x mode is enabled MISC2 regsister needs to have different
-value than for other 1G modes.
-
-Keep the PCS driver synced with the latest version posted to the kernel
-community and add the XPCS reset support.
-
-The XPCS signals USXGMII in-band autonegotiation completion through an
-interrupt that is never enabled, waited for or acknowledged, so rate
-adaptation never starts and the MAC receives nothing even though the SerDes
-achieves block lock. The advertised speed and duplex are also left at their
-reset values while autonegotiation runs.
-
-Some board designs feed an external PHY its reference clock from the uniphy
-25MHz clock output instead of a local crystal. Enable the output when the
-devicetree opts in with "qcom,uniphy-clkout-25mhz".
-
-The uniphy never receives a software reset pulse during interface mode
-configuration. The vendor SSDK asserts the GCC system reset and the NSSCC
-soft reset together for 100ms on every uniphy mode change; without the
-pulse, parts of the uniphy analog block can remain in their power-on state.
-
-The MISC2 phy mode field is modelled as two bits at the wrong offset: the
-hardware field is three bits wide and starts one bit lower. The SGMII and
-2500BASE-X values only come out right because the power-on default happens
-to keep the missed bit set, and USXGMII is not programmed at all, leaving
-the uniphy in its power-on SGMII personality.
-
-Align the USXGMII configuration sequence with the SSDK:
-
-Reuse the qcom-ipq9574 PCS driver for IPQ5332 with an explicit MII clock
-rate request during link-up.
-
-Use the SFP state machine to gate forced 1000BASE-X links without
-in-band negotiation. Read the PCS link bit for 2500BASE-X even when
-autonegotiation is disabled: copper modules can leave LOS deasserted
-while their copper link is down. Select the SGMII+ MAC personality
-explicitly without inheriting bootloader or previous interface settings.
-
-Select the NSSCC USXGMII MII clock source before releasing XPCS reset
-so initial negotiation does not depend on a previous bootloader.
-
-Merged from:
-  0313-dt-bindings-net-pcs-Add-Ethernet-PCS-for-Qualcomm-IP.patch
-  0314-net-pcs-Add-PCS-driver-for-Qualcomm-IPQ9574-SoC.patch
-  0315-net-pcs-qcom-ipq9574-Add-PCS-instantiation-and-phyli.patch
-  0316-net-pcs-qcom-ipq9574-Add-USXGMII-interface-mode-supp.patch
-  0317-net-pcs-Add-10GBASER-interface-mode-support-to-IPQ-U.patch
-  0318-net-pcs-Add-2500BASEX-interface-mode-support-to-IPQ-.patch
-  0319-net-pcs-Add-1000BASEX-interface-mode-support-to-IPQ-.patch
-  0320-net-pcs-Add-10G_QXGMII-interface-mode-support-to-IPQ.patch
-  0321-net-pcs-ipq-uniphy-control-MISC2-register-for-2.5G-s.patch
-  0323-01-net-pcs-qcom-ipq9574-Update-IPQ9574-PCS-driver.patch
-  0323-02-net-pcs-qcom-ipq9574-complete-USXGMII-in-band-AN.patch
-  0323-03-net-pcs-qcom-ipq9574-enable-uniphy-25MHz-clock-output.patch
-  0323-04-net-pcs-qcom-ipq9574-pulse-uniphy-sys-reset.patch
-  0323-05-net-pcs-qcom-ipq9574-set-MISC2-phy-mode-for-USXGMII.patch
-  0323-06-net-pcs-qcom-ipq9574-align-USXGMII-bring-up-with-SSDK.patch
-  0323-07-net-pcs-qcom-ipq9574-set-IPQ5332-MII-clocks-on-link-up.patch
-  0323-08-net-pcs-qcom-ipq9574-initialize-basex-sfp.patch
-
-Based on work by:
-  Alexandru Gagniuc <mr.nuke.me@gmail.com>
-  Kenneth Kasilag <kenneth@kasilag.me>
-  Lei Wei <quic_leiwei@quicinc.com>
-  Luo Jie <quic_luoj@quicinc.com>
-  Mantas Pucka <mantas@8devices.com>
-  Til Kaiser <mail@tk154.de>
-
-Original-commit: 0828bc67d0fee47eb1224a4fba93e9917f838ffc
-Original-commit: c03b5a514b319c03a1883142694afa5deb69af6f
-Original-commit: 58403accdc0c62dbba55befe607051a0ef68d64a
-Original-commit: bc30bc70975d985b05864d54d6c294022633cf8c
-Original-commit: 827dda24d66b1ecfaa4981b6fe505cedf0579e51
-Original-commit: aaa1ff298e5b354a9368bf27230e9f314d6a51eb
-Original-commit: adc1625e7096b4da6802c6c8ef1f398f1670e856
-Original-commit: 99115669f98a98bedaca1ec147440a205d3c90c1
-Original-commit: b5c662f1fd1f894a49e3f95582db5d48999e98ce
-Original-commit: d7b52f91ca08479291817c5ac22991d032911e12
+Previous sources (0313-net-pcs-ipq9574-modes-and-bringup.patch):
+  Merged from:
+    0313-dt-bindings-net-pcs-Add-Ethernet-PCS-for-Qualcomm-IP.patch
+    0314-net-pcs-Add-PCS-driver-for-Qualcomm-IPQ9574-SoC.patch
+    0315-net-pcs-qcom-ipq9574-Add-PCS-instantiation-and-phyli.patch
+    0316-net-pcs-qcom-ipq9574-Add-USXGMII-interface-mode-supp.patch
+    0317-net-pcs-Add-10GBASER-interface-mode-support-to-IPQ-U.patch
+    0318-net-pcs-Add-2500BASEX-interface-mode-support-to-IPQ-.patch
+    0319-net-pcs-Add-1000BASEX-interface-mode-support-to-IPQ-.patch
+    0320-net-pcs-Add-10G_QXGMII-interface-mode-support-to-IPQ.patch
+    0321-net-pcs-ipq-uniphy-control-MISC2-register-for-2.5G-s.patch
+    0323-01-net-pcs-qcom-ipq9574-Update-IPQ9574-PCS-driver.patch
+    0323-02-net-pcs-qcom-ipq9574-complete-USXGMII-in-band-AN.patch
+    0323-03-net-pcs-qcom-ipq9574-enable-uniphy-25MHz-clock-output.patch
+    0323-04-net-pcs-qcom-ipq9574-pulse-uniphy-sys-reset.patch
+    0323-05-net-pcs-qcom-ipq9574-set-MISC2-phy-mode-for-USXGMII.patch
+    0323-06-net-pcs-qcom-ipq9574-align-USXGMII-bring-up-with-SSDK.patch
+    0323-07-net-pcs-qcom-ipq9574-set-IPQ5332-MII-clocks-on-link-up.patch
+    0323-08-net-pcs-qcom-ipq9574-initialize-basex-sfp.patch
+  Based on work by:
+    Alexandru Gagniuc <mr.nuke.me@gmail.com>
+    Kenneth Kasilag <kenneth@kasilag.me>
+    Lei Wei <quic_leiwei@quicinc.com>
+    Luo Jie <quic_luoj@quicinc.com>
+    Mantas Pucka <mantas@8devices.com>
+    Til Kaiser <mail@tk154.de>
+  Original-commit: 0828bc67d0fee47eb1224a4fba93e9917f838ffc
+  Original-commit: c03b5a514b319c03a1883142694afa5deb69af6f
+  Original-commit: 58403accdc0c62dbba55befe607051a0ef68d64a
+  Original-commit: bc30bc70975d985b05864d54d6c294022633cf8c
+  Original-commit: 827dda24d66b1ecfaa4981b6fe505cedf0579e51
+  Original-commit: aaa1ff298e5b354a9368bf27230e9f314d6a51eb
+  Original-commit: adc1625e7096b4da6802c6c8ef1f398f1670e856
+  Original-commit: 99115669f98a98bedaca1ec147440a205d3c90c1
+  Original-commit: b5c662f1fd1f894a49e3f95582db5d48999e98ce
+  Original-commit: d7b52f91ca08479291817c5ac22991d032911e12
 
 Signed-off-by: Lei Wei <quic_leiwei@quicinc.com>
 Signed-off-by: Alexandru Gagniuc <mr.nuke.me@gmail.com>
@@ -120,211 +52,10 @@ Signed-off-by: Luo Jie <quic_luoj@quicinc.com>
 Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
 Signed-off-by: Til Kaiser <mail@tk154.de>
 Signed-off-by: ViKing <viking.yfy@qq.com>
----
 
---- /dev/null
-+++ b/Documentation/devicetree/bindings/net/pcs/qcom,ipq9574-pcs.yaml
-@@ -0,0 +1,197 @@
-+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
-+%YAML 1.2
-+---
-+$id: http://devicetree.org/schemas/net/pcs/qcom,ipq9574-pcs.yaml#
-+$schema: http://devicetree.org/meta-schemas/core.yaml#
-+
-+title: Ethernet PCS for Qualcomm IPQ9574 SoC
-+
-+maintainers:
-+  - Lei Wei <quic_leiwei@quicinc.com>
-+
-+description:
-+  The UNIPHY hardware blocks in the Qualcomm IPQ SoC include PCS and SerDes
-+  functions. They enable connectivity between the Ethernet MAC inside the
-+  PPE (packet processing engine) and external Ethernet PHY/switch. There are
-+  three UNIPHY instances in IPQ9574 SoC which provide PCS functions to the
-+  six Ethernet ports.
-+
-+  For SGMII (1Gbps PHY) or 2500BASE-X (2.5Gbps PHY) interface modes, the PCS
-+  function is enabled by using the PCS block inside UNIPHY. For USXGMII (10Gbps
-+  PHY), the XPCS block in UNIPHY is used.
-+
-+  The SerDes provides 125M (1Gbps mode) or 312.5M (2.5Gbps and 10Gbps modes)
-+  RX and TX clocks to the NSSCC (Networking Sub System Clock Controller). The
-+  NSSCC divides these clocks and generates the MII RX and TX clocks to each
-+  of the MII interfaces between the PCS and MAC, as per the link speeds and
-+  interface modes.
-+
-+  Different IPQ SoC may support different number of UNIPHYs (PCSes) since the
-+  number of ports and their capabilities can be different between these SoCs
-+
-+  Below diagram depicts the UNIPHY (PCS) connections for an IPQ9574 SoC based
-+  board. In this example, the PCS0 has four GMIIs/XGMIIs, which can connect
-+  with four MACs to support QSGMII (4 x 1Gbps) or 10G_QXGMII (4 x 2.5Gbps)
-+  interface modes.
-+
-+  -           +-------+ +---------+  +-------------------------+
-+    +---------+CMN PLL| |  GCC    |  |   NSSCC (Divider)       |
-+    |         +----+--+ +----+----+  +--+-------+--------------+
-+    |              |         |          ^       |
-+    |       31.25M |  SYS/AHB|clk  RX/TX|clk    +------------+
-+    |       ref clk|         |          |       |            |
-+    |              |         v          | MII RX|TX clk   MAC| RX/TX clk
-+    |25/50M     +--+---------+----------+-------+---+      +-+---------+
-+    |ref clk    |  |   +----------------+       |   |      | |     PPE |
-+    v           |  |   |     UNIPHY0            V   |      | V         |
-+  +-------+     |  v   |       +-----------+ (X)GMII|      |           |
-+  |       |     |  +---+---+   |           |--------|------|-- MAC0    |
-+  |       |     |  |       |   |           | (X)GMII|      |           |
-+  |  Quad |     |  |SerDes |   | PCS/XPCS  |--------|------|-- MAC1    |
-+  |       +<----+  |       |   |           | (X)GMII|      |           |
-+  |(X)GPHY|     |  |       |   |           |--------|------|-- MAC2    |
-+  |       |     |  |       |   |           | (X)GMII|      |           |
-+  |       |     |  +-------+   |           |--------|------|-- MAC3    |
-+  +-------+     |              |           |        |      |           |
-+                |              +-----------+        |      |           |
-+                +-----------------------------------+      |           |
-+                +--+---------+----------+-------+---+      |           |
-+  +-------+     |            UNIPHY1                |      |           |
-+  |       |     |              +-----------+        |      |           |
-+  |(X)GPHY|     | +-------+    |           | (X)GMII|      |           |
-+  |       +<----+ |SerDes |    | PCS/XPCS  |--------|------|- MAC4     |
-+  |       |     | |       |    |           |        |      |           |
-+  +-------+     | +-------+    |           |        |      |           |
-+                |              +-----------+        |      |           |
-+                +-----------------------------------+      |           |
-+                +--+---------+----------+-------+---+      |           |
-+  +-------+     |           UNIPHY2                 |      |           |
-+  |       |     |              +-----------+        |      |           |
-+  |(X)GPHY|     | +-------+    |           | (X)GMII|      |           |
-+  |       +<----+ |SerDes |    | PCS/XPCS  |--------|------|- MAC5     |
-+  |       |     | |       |    |           |        |      |           |
-+  +-------+     | +-------+    |           |        |      |           |
-+                |              +-----------+        |      |           |
-+                +-----------------------------------+      +-----------+
-+
-+properties:
-+  compatible:
-+    enum:
-+      - qcom,ipq9574-pcs
-+
-+  reg:
-+    maxItems: 1
-+
-+  '#address-cells':
-+    const: 1
-+
-+  '#size-cells':
-+    const: 0
-+
-+  clocks:
-+    items:
-+      - description: System clock
-+      - description: AHB clock needed for register interface access
-+
-+  clock-names:
-+    items:
-+      - const: sys
-+      - const: ahb
-+
-+  resets:
-+    maxItems: 1
-+    description: XPCS reset
-+
-+  '#clock-cells':
-+    const: 1
-+    description: See include/dt-bindings/net/qcom,ipq9574-pcs.h for constants
-+
-+patternProperties:
-+  '^pcs-mii@[0-4]$':
-+    type: object
-+    description: PCS MII interface.
-+
-+    properties:
-+      reg:
-+        minimum: 0
-+        maximum: 4
-+        description: MII index
-+
-+      clocks:
-+        items:
-+          - description: PCS MII RX clock
-+          - description: PCS MII TX clock
-+
-+      clock-names:
-+        items:
-+          - const: rx
-+          - const: tx
-+
-+    required:
-+      - reg
-+      - clocks
-+      - clock-names
-+
-+    additionalProperties: false
-+
-+required:
-+  - compatible
-+  - reg
-+  - '#address-cells'
-+  - '#size-cells'
-+  - clocks
-+  - clock-names
-+  - resets
-+  - '#clock-cells'
-+
-+additionalProperties: false
-+
-+examples:
-+  - |
-+    #include <dt-bindings/clock/qcom,ipq9574-gcc.h>
-+    #include <dt-bindings/reset/qcom,ipq9574-gcc.h>
-+
-+    ethernet-pcs@7a00000 {
-+        compatible = "qcom,ipq9574-pcs";
-+        reg = <0x7a00000 0x10000>;
-+        #address-cells = <1>;
-+        #size-cells = <0>;
-+        clocks = <&gcc GCC_UNIPHY0_SYS_CLK>,
-+                 <&gcc GCC_UNIPHY0_AHB_CLK>;
-+        clock-names = "sys",
-+                      "ahb";
-+        resets = <&gcc GCC_UNIPHY0_XPCS_RESET>;
-+        #clock-cells = <1>;
-+
-+        pcs-mii@0 {
-+            reg = <0>;
-+            clocks = <&nsscc 116>,
-+                     <&nsscc 117>;
-+            clock-names = "rx",
-+                          "tx";
-+        };
-+
-+        pcs-mii@1 {
-+            reg = <1>;
-+            clocks = <&nsscc 118>,
-+                     <&nsscc 119>;
-+            clock-names = "rx",
-+                          "tx";
-+        };
-+
-+        pcs-mii@2 {
-+            reg = <2>;
-+            clocks = <&nsscc 120>,
-+                     <&nsscc 121>;
-+            clock-names = "rx",
-+                          "tx";
-+        };
-+
-+        pcs-mii@3 {
-+            reg = <3>;
-+            clocks = <&nsscc 122>,
-+                     <&nsscc 123>;
-+            clock-names = "rx",
-+                          "tx";
-+        };
-+    };
 --- a/drivers/net/pcs/Kconfig
 +++ b/drivers/net/pcs/Kconfig
-@@ -45,6 +45,15 @@ config PCS_MTK_USXGMII
+@@ -45,6 +45,15 @@
  	  1000Base-X, 2500Base-X and Cisco SGMII are supported on the same
  	  differential pairs via an embedded LynxI PCS.
  
@@ -342,7 +73,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	depends on OF
 --- a/drivers/net/pcs/Makefile
 +++ b/drivers/net/pcs/Makefile
-@@ -10,3 +10,4 @@ obj-$(CONFIG_PCS_LYNX)		+= pcs-lynx.o
+@@ -10,3 +10,4 @@
  obj-$(CONFIG_PCS_MTK_LYNXI)	+= pcs-mtk-lynxi.o
  obj-$(CONFIG_PCS_MTK_USXGMII)	+= pcs-mtk-usxgmii.o
  obj-$(CONFIG_PCS_RZN1_MIIC)	+= pcs-rzn1-miic.o
@@ -1729,24 +1460,6 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +MODULE_LICENSE("GPL");
 +MODULE_DESCRIPTION("Qualcomm IPQ9574 PCS driver");
 +MODULE_AUTHOR("Lei Wei <quic_leiwei@quicinc.com>");
---- /dev/null
-+++ b/include/dt-bindings/net/qcom,ipq9574-pcs.h
-@@ -0,0 +1,15 @@
-+/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
-+/*
-+ * Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
-+ *
-+ * Device Tree constants for the Qualcomm IPQ9574 PCS
-+ */
-+
-+#ifndef _DT_BINDINGS_PCS_QCOM_IPQ9574_H
-+#define _DT_BINDINGS_PCS_QCOM_IPQ9574_H
-+
-+/* The RX and TX clocks which are provided from the SerDes to NSSCC. */
-+#define PCS_RX_CLK		0
-+#define PCS_TX_CLK		1
-+
-+#endif /* _DT_BINDINGS_PCS_QCOM_IPQ9574_H */
 --- /dev/null
 +++ b/include/linux/pcs/pcs-qcom-ipq9574.h
 @@ -0,0 +1,15 @@

@@ -1,23 +1,22 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Mon, 16 Nov 2026 17:00:00 +0800
-Subject: [PATCH] net: phy: qca8084: serialize and retry package initialization
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: phy: serialize QCA8084 setup and initialize idle links
 
-phy_package_init_once() claims its bit before running shared hardware
-initialization. Another PHY can therefore skip a partially initialized
-package, and a failed SRAM, PCS or clock operation permanently suppresses
-later attempts while the package remains joined.
+Serialize package bring-up and initialize idle PHY links before exposing
+ports to switch traffic.
 
-Serialize QCA8084 package configuration and publish completion only on
-success. Unwind package clocks enabled by an unsuccessful attempt so
-retries do not accumulate enable references. Keep the existing
-successful clock order and apply the same handling to QXGMII and
-switch package modes.
+Split from:
+  0398-net-dsa-qca8k-initialize-idle-ports-and-expose-stalls.patch - [PATCH] net: dsa: qca8k: initialize MHT idle ports
+
+Merged from:
+  0398-net-dsa-qca8k-initialize-idle-ports-and-expose-stalls.patch - [PATCH] net: dsa: qca8k: initialize MHT idle ports
+  0402-net-phy-qca8084-serialize-package-initialization.patch - [PATCH] net: phy: qca8084: serialize and retry package initialization
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
----
+
 --- a/drivers/net/phy/qcom/qca808x.c
 +++ b/drivers/net/phy/qcom/qca808x.c
-@@ -192,6 +192,7 @@ struct qca808x_priv {
+@@ -192,6 +192,7 @@
  };
  
  struct qca808x_shared_priv {
@@ -25,7 +24,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	int package_mode;
  	int phy_addr[4];
  	struct clk *clk[PACKAGE_CLK_MAX];
-@@ -958,7 +959,12 @@ static void qca808x_get_phy_stats(struct
+@@ -979,7 +980,12 @@
  
  static int qca8084_package_clock_init(struct qca808x_shared_priv *shared_priv)
  {
@@ -39,7 +38,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	/* Configure clock rate 312.5MHZ for the PHY package
  	 * APB bridge clock tree.
-@@ -967,46 +973,25 @@ static int qca8084_package_clock_init(st
+@@ -988,46 +994,25 @@
  	if (ret)
  		return ret;
  
@@ -102,44 +101,115 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  static int qca8084_phy_package_config_init_once(struct phy_device *phydev)
-@@ -1103,15 +1088,35 @@ static int qca8084_mac_clock_set(struct
- 	return 0;
+@@ -1105,12 +1090,59 @@
+ 	return qca8084_package_clock_init(shared_priv);
  }
  
--static int qca8084_config_init(struct phy_device *phydev)
++static int qca8084_mac_clock_set(struct phy_device *phydev, unsigned long rate)
++{
++	struct qca808x_priv *priv = phydev->priv;
++	struct clk *clks[] = {
++		priv->mac_tx_clk, priv->mac_rx_clk,
++		priv->gephy_tx_clk, priv->gephy_rx_clk,
++	};
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(clks); i++) {
++		if (!clks[i])
++			continue;
++		ret = clk_set_rate(clks[i], rate);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
 +static DEFINE_MUTEX(qca8084_package_init_lock);
 +
 +static int qca8084_phy_package_config_init(struct phy_device *phydev)
- {
--	int ret;
++{
 +	struct qca808x_shared_priv *shared_priv = phy_package_get_priv(phydev);
 +	int ret = 0;
- 
--	if (phy_package_init_once(phydev)) {
++
 +	/* The package once bit is set before initialization runs. Serialize
 +	 * the sequence and publish completion only after every step succeeds,
 +	 * so another PHY neither skips a failure nor uses partial setup.
 +	 */
 +	mutex_lock(&qca8084_package_init_lock);
 +	if (!shared_priv->config_initialized) {
- 		ret = qca8084_phy_package_config_init_once(phydev);
--		if (ret)
--			return ret;
++		ret = qca8084_phy_package_config_init_once(phydev);
 +		if (!ret)
 +			shared_priv->config_initialized = true;
- 	}
++	}
 +	mutex_unlock(&qca8084_package_init_lock);
 +
 +	return ret;
 +}
 +
-+static int qca8084_config_init(struct phy_device *phydev)
-+{
-+	int ret;
-+
+ static int qca8084_config_init(struct phy_device *phydev)
+ {
+ 	int ret;
+ 
+-	if (phy_package_init_once(phydev)) {
+-		ret = qca8084_phy_package_config_init_once(phydev);
 +	ret = qca8084_phy_package_config_init(phydev);
 +	if (ret)
 +		return ret;
++
++	/* Never-up ports also need the QSDK 1G idle MAC clocks. */
++	if (!phydev->link && of_property_read_bool(phy_package_get_node(phydev),
++						   "qcom,pcs1-sgmii-plus")) {
++		ret = qca8084_mac_clock_set(phydev, 125000000);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -1149,16 +1181,9 @@
  
- 	/* Never-up ports also need the QSDK 1G idle MAC clocks. */
- 	if (!phydev->link && of_property_read_bool(phy_package_get_node(phydev),
+ static void qca8084_link_change_notify(struct phy_device *phydev)
+ {
+-	struct qca808x_priv *priv = phydev->priv;
+ 	struct qca808x_shared_priv *shared_priv;
+-	struct clk *mac_clks[] = {
+-		priv->mac_tx_clk,
+-		priv->mac_rx_clk,
+-		priv->gephy_tx_clk,
+-		priv->gephy_rx_clk,
+-	};
+ 	unsigned long rate;
+-	int i, ret;
++	int ret;
+ 
+ 	if (phydev->link) {
+ 		switch (phydev->speed) {
+@@ -1181,19 +1206,19 @@
+ 			return;
+ 		}
+ 
+-		for (i = 0; i < ARRAY_SIZE(mac_clks); i++) {
+-			if (!mac_clks[i])
+-				continue;
+-
+-			ret = clk_set_rate(mac_clks[i], rate);
+-			if (ret) {
+-				phydev_err(phydev,
+-					   "Setting switch MAC clock to %lu failed: %pe\n",
+-					   rate, ERR_PTR(ret));
+-				return;
+-			}
+-		}
++	} else if (of_property_read_bool(phy_package_get_node(phydev),
++					 "qcom,pcs1-sgmii-plus")) {
++		rate = 125000000;
++	} else {
++		goto reset_fifo;
++	}
++	ret = qca8084_mac_clock_set(phydev, rate);
++	if (ret) {
++		phydev_err(phydev, "Setting switch MAC clock to %lu failed: %pe\n",
++			   rate, ERR_PTR(ret));
++		return;
+ 	}
++reset_fifo:
+ 
+ 	/* Assert the FIFO between PHY and MAC. */
+ 	ret = phy_modify(phydev, QCA8084_FIFO_CONTROL,

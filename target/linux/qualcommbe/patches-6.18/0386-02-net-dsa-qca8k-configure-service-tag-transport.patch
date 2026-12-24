@@ -1,30 +1,24 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Fri, 06 Nov 2026 02:36:39 +0800
-Subject: [PATCH] net: dsa: implement QCA 8021Q service tag transport
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: dsa: qca8k: configure service tag transport
 
-Consolidate consecutive changes within this functional responsibility.
-Retain the final implementation and its error handling directly.
+Program port headers, service VLANs and tag protocol transitions in the
+switch driver.
 
-Merged from:
-  0386-net-dsa-add-qca-8021q-tag.patch
-  0387-net-dsa-qca8k-configure-qca-8021q-protocol.patch
-  0390-net-dsa-qca8k-preserve-qca-8021q-egress-tags.patch
+Split from:
+  0386-net-dsa-qca-8021q-service-tags.patch - [PATCH] net: dsa: implement QCA 8021Q service tag transport
+
+Previous sources (0386-net-dsa-qca-8021q-service-tags.patch):
+  Merged from:
+    0386-net-dsa-add-qca-8021q-tag.patch
+    0387-net-dsa-qca8k-configure-qca-8021q-protocol.patch
+    0390-net-dsa-qca8k-preserve-qca-8021q-egress-tags.patch
+
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
----
---- a/Documentation/devicetree/bindings/net/dsa/dsa-port.yaml
-+++ b/Documentation/devicetree/bindings/net/dsa/dsa-port.yaml
-@@ -55,6 +55,7 @@ properties:
-       - edsa
-       - ocelot
-       - ocelot-8021q
-+      - qca_8021q
-       - rtl8_4
-       - rtl8_4t
-       - seville
 --- a/drivers/net/dsa/qca/qca8k-8xxx.c
 +++ b/drivers/net/dsa/qca/qca8k-8xxx.c
-@@ -1896,6 +1896,52 @@ qca8k_get_tag_protocol(struct dsa_switch
+@@ -1896,6 +1896,52 @@
  	return DSA_TAG_PROTO_QCA;
  }
  
@@ -77,7 +71,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static struct dsa_port *
  qca8k_preferred_default_local_cpu_port(struct dsa_switch *ds)
  {
-@@ -2052,6 +2098,8 @@ static int qca8k_connect_tag_protocol(st
+@@ -2052,6 +2098,8 @@
  		tagger_data->mib_autocast_handler = qca8k_mib_autocast_handler;
  
  		break;
@@ -86,7 +80,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	default:
  		return -EOPNOTSUPP;
  	}
-@@ -2312,6 +2360,7 @@ static const struct dsa_switch_ops qca8k
+@@ -2312,6 +2360,7 @@
  	.port_change_conduit	= qca8k_port_change_master,
  	.conduit_state_change	= qca8k_conduit_change,
  	.connect_tag_protocol	= qca8k_connect_tag_protocol,
@@ -104,7 +98,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  #include "qca8k.h"
  
-@@ -466,6 +467,142 @@ out:
+@@ -466,6 +467,142 @@
  	return ret;
  }
  
@@ -247,7 +241,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  int qca8k_mib_init(struct qca8k_priv *priv)
  {
  	int ret;
-@@ -592,6 +729,9 @@ static int qca8k_port_configure_learning
+@@ -592,6 +729,9 @@
  {
  	struct qca8k_priv *priv = ds->priv;
  
@@ -257,7 +251,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (learning)
  		return regmap_set_bits(priv->regmap,
  				       QCA8K_PORT_LOOKUP_CTRL(port),
-@@ -706,6 +846,8 @@ int qca8k_port_bridge_flags(struct dsa_s
+@@ -706,6 +846,8 @@
  		if (ret)
  			return ret;
  	}
@@ -266,7 +260,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	if (flags.mask & BR_ISOLATED) {
  		struct dsa_port *dp = dsa_to_port(ds, port);
-@@ -731,6 +873,9 @@ int qca8k_port_bridge_join(struct dsa_sw
+@@ -731,6 +873,9 @@
  {
  	struct qca8k_priv *priv = ds->priv;
  
@@ -276,7 +270,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	return qca8k_update_port_member(priv, port, bridge.dev, true);
  }
  
-@@ -740,6 +885,9 @@ void qca8k_port_bridge_leave(struct dsa_
+@@ -740,6 +885,9 @@
  	struct qca8k_priv *priv = ds->priv;
  	int err;
  
@@ -286,7 +280,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	err = qca8k_update_port_member(priv, port, bridge.dev, false);
  	if (err)
  		dev_err(priv->dev,
-@@ -1051,6 +1199,11 @@ int qca8k_port_vlan_filtering(struct dsa
+@@ -1051,6 +1199,11 @@
  	struct qca8k_priv *priv = ds->priv;
  	int ret;
  
@@ -350,7 +344,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  /* L3 registers */
  #define QCA8K_HROUTER_CONTROL				0xe00
-@@ -470,6 +492,7 @@ struct qca8k_priv {
+@@ -470,6 +492,7 @@
  	struct qca8k_pcs pcs_port_0;
  	struct qca8k_pcs pcs_port_6;
  	const struct qca8k_match_data *info;
@@ -358,7 +352,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	struct qca8k_led ports_led[QCA8K_LED_COUNT];
  };
  
-@@ -511,6 +534,8 @@ int qca8k_read_switch_id(struct qca8k_pr
+@@ -511,6 +534,8 @@
  int qca8k_read(struct qca8k_priv *priv, u32 reg, u32 *val);
  int qca8k_write(struct qca8k_priv *priv, u32 reg, u32 val);
  int qca8k_rmw(struct qca8k_priv *priv, u32 reg, u32 mask, u32 write_val);
@@ -367,120 +361,3 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  /* Common ops function */
  void qca8k_fdb_flush(struct qca8k_priv *priv);
---- a/include/linux/dsa/8021q.h
-+++ b/include/linux/dsa/8021q.h
-@@ -7,6 +7,7 @@
- 
- #include <net/dsa.h>
- #include <linux/types.h>
-+#define DSA_TAG_8021Q_VLAN_PROTO ETH_P_8021Q
- 
- /* VBID is limited to three bits only and zero is reserved.
-  * Only 7 bridges can be enumerated.
---- a/include/net/dsa.h
-+++ b/include/net/dsa.h
-@@ -62,6 +62,7 @@ struct tc_action;
- #define DSA_TAG_PROTO_YT922X_4B_VALUE		34
- #define DSA_TAG_PROTO_RTL837X_8021AD_VALUE	38
- #define DSA_TAG_PROTO_RTL9303_8021AD_VALUE	35
-+#define DSA_TAG_PROTO_QCA_8021Q_VALUE		37
- 
- enum dsa_tag_protocol {
- 	DSA_TAG_PROTO_NONE		= DSA_TAG_PROTO_NONE_VALUE,
-@@ -101,6 +102,7 @@ enum dsa_tag_protocol {
- 	DSA_TAG_PROTO_YT922X_4B		= DSA_TAG_PROTO_YT922X_4B_VALUE,
- 	DSA_TAG_PROTO_RTL837X_8021AD	= DSA_TAG_PROTO_RTL837X_8021AD_VALUE,
- 	DSA_TAG_PROTO_RTL9303_8021AD	= DSA_TAG_PROTO_RTL9303_8021AD_VALUE,
-+	DSA_TAG_PROTO_QCA_8021Q		= DSA_TAG_PROTO_QCA_8021Q_VALUE,
- };
- 
- struct dsa_switch;
---- a/net/dsa/Makefile
-+++ b/net/dsa/Makefile
-@@ -34,6 +34,7 @@ obj-$(CONFIG_NET_DSA_TAG_NONE) += tag_no
- obj-$(CONFIG_NET_DSA_TAG_OCELOT) += tag_ocelot.o
- obj-$(CONFIG_NET_DSA_TAG_OCELOT_8021Q) += tag_ocelot_8021q.o
- obj-$(CONFIG_NET_DSA_TAG_QCA) += tag_qca.o
-+obj-$(CONFIG_NET_DSA_TAG_QCA) += tag_qca_8021q.o
- obj-$(CONFIG_NET_DSA_TAG_RTL4_A) += tag_rtl4_a.o
- obj-$(CONFIG_NET_DSA_TAG_RTL8_4) += tag_rtl8_4.o
- obj-$(CONFIG_NET_DSA_TAG_RZN1_A5PSW) += tag_rzn1_a5psw.o
---- /dev/null
-+++ b/net/dsa/tag_qca_8021q.c
-@@ -0,0 +1,76 @@
-+// SPDX-License-Identifier: GPL-2.0
-+/* Copyright (c) 2026 OpenWrt porting team */
-+
-+#include <linux/dsa/8021q.h>
-+#include <linux/if_vlan.h>
-+
-+#include "tag.h"
-+#include "tag_8021q.h"
-+
-+#define QCA8021Q_NAME "qca_8021q"
-+
-+static struct sk_buff *qca_8021q_xmit(struct sk_buff *skb,
-+				      struct net_device *netdev)
-+{
-+	struct dsa_port *dp = dsa_user_to_port(netdev);
-+	u16 queue_mapping = skb_get_queue_mapping(skb);
-+	u16 tx_vid = dsa_tag_8021q_standalone_vid(dp);
-+	u8 pcp = netdev_txq_to_tc(netdev, queue_mapping);
-+
-+	return dsa_8021q_xmit(skb, netdev, ETH_P_8021Q,
-+			      (pcp << VLAN_PRIO_SHIFT) | tx_vid);
-+}
-+
-+/* QCA8386 returns a service VID which encodes the source port directly.
-+ * Unlike the generic DSA 802.1Q tagger, it does not carry the reserved
-+ * switch-id/port bits expected by dsa_8021q_rcv(). Decode the VID exactly
-+ * as the QSDK QCA tagger does, while accepting both hardware-accelerated
-+ * and in-packet VLAN tags.
-+ */
-+static struct sk_buff *qca_8021q_rcv(struct sk_buff *skb,
-+				     struct net_device *netdev)
-+{
-+	int src_port, switch_id, qos_class;
-+	u16 vid, tci;
-+
-+	if (skb_vlan_tag_present(skb)) {
-+		tci = skb_vlan_tag_get(skb);
-+		__vlan_hwaccel_clear_tag(skb);
-+	} else {
-+		skb_push_rcsum(skb, ETH_HLEN);
-+		__skb_vlan_pop(skb, &tci);
-+		skb_pull_rcsum(skb, ETH_HLEN);
-+	}
-+
-+	vid = tci & VLAN_VID_MASK;
-+	src_port = dsa_8021q_rx_source_port(vid);
-+	switch_id = dsa_8021q_rx_switch_id(vid);
-+	qos_class = (tci & VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT;
-+
-+	skb->dev = dsa_conduit_find_user(netdev, switch_id, src_port);
-+	if (!skb->dev) {
-+		dev_warn_ratelimited(&netdev->dev,
-+				     "QCA 802.1Q decode failed: tci=0x%04x vid=%u src=%d switch=%d\n",
-+				     tci, vid, src_port, switch_id);
-+		return NULL;
-+	}
-+
-+	skb->priority = qos_class;
-+
-+	return skb;
-+}
-+
-+static const struct dsa_device_ops qca_8021q_netdev_ops = {
-+	.name = QCA8021Q_NAME,
-+	.proto = DSA_TAG_PROTO_QCA_8021Q,
-+	.xmit = qca_8021q_xmit,
-+	.rcv = qca_8021q_rcv,
-+	.needed_headroom = VLAN_HLEN,
-+	.promisc_on_conduit = true,
-+};
-+
-+MODULE_LICENSE("GPL");
-+MODULE_DESCRIPTION("DSA tag driver for Qualcomm Atheros QCA8K switches using VLAN");
-+MODULE_ALIAS_DSA_TAG_DRIVER(DSA_TAG_PROTO_QCA_8021Q, QCA8021Q_NAME);
-+
-+module_dsa_tag_driver(qca_8021q_netdev_ops);

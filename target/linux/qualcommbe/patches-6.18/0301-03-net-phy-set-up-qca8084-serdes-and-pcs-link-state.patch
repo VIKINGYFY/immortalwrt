@@ -1,76 +1,46 @@
 From: Luo Jie <quic_luoj@quicinc.com>
-Date: Mon, 16 Nov 2026 17:00:00 +0800
-Subject: [PATCH] net: phy: qca8084: implement SerDes probing and link configuration
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: phy: set up QCA8084 SerDes and PCS link state
 
-QCA8084 PHY package needs to do the PHY package clean up, add
-phy_package_remove_once helper to support.
+Drive SerDes initialization and report QCA8386 PCS status through the
+package interface.
 
-QCA8084 PHY package integrates the XPCS and PCS, which is used to support
-10G-QXGMII. XPCS includes 4 channels to connect with Quad PHY, and PCS
-controls the interface mode configured.
-
-When QCA8084 works on 10G-QXGMII, the XPCS and PCS need to be configured in
-the PHY package init function.
-
-When the link of PHY is changed, the XPCS channel needs to be configured to
-adapt the current link status.
+Split from:
+  0309-net-phy-qca8084-serdes-lifecycle.patch - [PATCH] net: phy: qca8084: implement SerDes probing and link configuration
+  0385-01-net-phy-qca8386-pcs-link-state.patch - [PATCH] net: phy: qca8084: initialize QCA8386 PCS and forward link state
 
 Merged from:
-  0309-net-phy-Add-phy_package_remove_once-helper.patch
-  0310-net-phy-qca808x-Add-QCA8084-SerDes-probe-and-remove-.patch
-  0311-net-phy-qca808x-Add-QCA8084-SerDes-init-function.patch
-  0312-net-phy-qca808x-Add-QCA8084-SerDes-speed-config.patch
+  0309-net-phy-qca8084-serdes-lifecycle.patch - [PATCH] net: phy: qca8084: implement SerDes probing and link configuration
+  0385-01-net-phy-qca8386-pcs-link-state.patch - [PATCH] net: phy: qca8084: initialize QCA8386 PCS and forward link state
 
-Based on work by:
-  Alexandru Gagniuc <mr.nuke.me@gmail.com>
-  Luo Jie <quic_luoj@quicinc.com>
+Previous sources (0309-net-phy-qca8084-serdes-lifecycle.patch):
+  Merged from:
+    0309-net-phy-Add-phy_package_remove_once-helper.patch
+    0310-net-phy-qca808x-Add-QCA8084-SerDes-probe-and-remove-.patch
+    0311-net-phy-qca808x-Add-QCA8084-SerDes-init-function.patch
+    0312-net-phy-qca808x-Add-QCA8084-SerDes-speed-config.patch
+  Based on work by:
+    Alexandru Gagniuc <mr.nuke.me@gmail.com>
+    Luo Jie <quic_luoj@quicinc.com>
+  Original-commit: f3b0ae884a0b7e0a1e15fe188da278ed69a87b7c
+  Original-commit: bc9732a26a25719475f2c6babb6968842cf97108
+  Original-commit: 94540ce4131c873e9294088f29230fdac8e97081
+  Original-commit: c2d664e748ce7b96dbd07f79091527aaf1725165
 
-Original-commit: f3b0ae884a0b7e0a1e15fe188da278ed69a87b7c
-Original-commit: bc9732a26a25719475f2c6babb6968842cf97108
-Original-commit: 94540ce4131c873e9294088f29230fdac8e97081
-Original-commit: c2d664e748ce7b96dbd07f79091527aaf1725165
+Previous sources (0385-01-net-phy-qca8386-pcs-link-state.patch):
+  Merged from:
+    0385-01-net-phy-qca8084-configure-QCA8386-PCS1-with-SRAM-timing.patch
+    0385-02-net-phy-qca8084-forward-phy-link-status-to-xpcs.patch
+  Based on work by:
+    OpenWrt community <openwrt-devel@lists.openwrt.org>
 
 Signed-off-by: Luo Jie <quic_luoj@quicinc.com>
 Signed-off-by: Alexandru Gagniuc <mr.nuke.me@gmail.com>
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
---- a/drivers/net/phy/phy_package.c
-+++ b/drivers/net/phy/phy_package.c
-@@ -178,6 +178,12 @@ bool phy_package_probe_once(struct phy_d
- }
- EXPORT_SYMBOL_GPL(phy_package_probe_once);
- 
-+bool phy_package_remove_once(struct phy_device *phydev)
-+{
-+	return __phy_package_set_once(phydev, 2);
-+}
-+EXPORT_SYMBOL_GPL(phy_package_remove_once);
-+
- /**
-  * phy_package_join - join a common PHY group
-  * @phydev: target phy_device struct
---- a/drivers/net/phy/phylib.h
-+++ b/drivers/net/phy/phylib.h
-@@ -23,6 +23,7 @@ int __phy_package_write_mmd(struct phy_d
- 			    u32 regnum, u16 val);
- bool phy_package_init_once(struct phy_device *phydev);
- bool phy_package_probe_once(struct phy_device *phydev);
-+bool phy_package_remove_once(struct phy_device *phydev);
- int phy_package_join(struct phy_device *phydev, int base_addr, size_t priv_size);
- int of_phy_package_join(struct phy_device *phydev, size_t priv_size);
- void phy_package_leave(struct phy_device *phydev);
---- a/drivers/net/phy/qcom/Makefile
-+++ b/drivers/net/phy/qcom/Makefile
-@@ -2,5 +2,5 @@
- obj-$(CONFIG_QCOM_NET_PHYLIB)	+= qcom-phy-lib.o
- obj-$(CONFIG_AT803X_PHY)	+= at803x.o
- obj-$(CONFIG_QCA83XX_PHY)	+= qca83xx.o
--obj-$(CONFIG_QCA808X_PHY)	+= qca808x.o
-+obj-$(CONFIG_QCA808X_PHY)	+= qca808x.o qca8084_serdes.o
- obj-$(CONFIG_QCA807X_PHY)	+= qca807x.o
 --- /dev/null
 +++ b/drivers/net/phy/qcom/qca8084_serdes.c
-@@ -0,0 +1,782 @@
+@@ -0,0 +1,939 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Copyright (c) 2024, Qualcomm Innovation Center, Inc. All rights reserved.
@@ -130,6 +100,11 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +#define BYPASS_TUNNING_IPG_MASK			GENMASK(11, 0)
 +
 +#define QP_USXG_RESET				0x18c
++#define QP_USXG_SGMII_CHANNEL0_CFG		0x120
++#define QP_USXG_SGMII_CH0_FORCE_SPEED_MASK	GENMASK(3, 1)
++#define QP_USXG_SGMII_CH0_FORCE_ENABLE		BIT(3)
++#define QP_USXG_SGMII_CH0_FORCE_SPEED_1G	BIT(2)
++#define QP_USXG_SGMII_CH0_ADPT_RESET		BIT(11)
 +#define QP_USXG_SGMII_FUNC_RESET		BIT(4)
 +#define QP_USXG_P3_FUNC_RESET			BIT(3)
 +#define QP_USXG_P2_FUNC_RESET			BIT(2)
@@ -183,6 +158,9 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +#define PCS_SPEED_100				BIT(13)
 +#define PCS_SPEED_10				0
 +
++#define MII_DIG_CONTROL1			0x8000
++#define MII_PHY_MODE_CONTROL_EN		BIT(0)
++
 +#define DIG_CONTROL2				0x8001
 +#define MII_BIT_CONTROL				BIT(8)
 +#define TX_CONFIG				BIT(3)
@@ -199,6 +177,14 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	PCS_RX_ROOT_CLK,
 +	PCS_TX_ROOT_CLK,
 +	PCS_CLK_MAX
++};
++
++enum pcs_mac_clk_id {
++	PCS_MAC_TX_CLK,
++	PCS_MAC_RX_CLK,
++	PCS_MAC_TX_SERDES_CLK,
++	PCS_MAC_RX_SERDES_CLK,
++	PCS_MAC_CLK_MAX
 +};
 +
 +enum xpcs_clk_id {
@@ -221,7 +207,9 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +
 +struct qca8084_pcs_data {
 +	struct reset_control *rstc;
++	struct reset_control *xpcs_rstc;
 +	struct clk *clks[PCS_CLK_MAX];
++	struct clk *mac_clks[PCS_MAC_CLK_MAX];
 +};
 +
 +struct qca8084_xpcs_data {
@@ -244,6 +232,13 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	[PCS_CLK] =		"pcs",
 +	[PCS_RX_ROOT_CLK] =	"pcs_rx_root",
 +	[PCS_TX_ROOT_CLK] =	"pcs_tx_root",
++};
++
++static const char *const pcs_mac_clock_names[PCS_MAC_CLK_MAX] = {
++	[PCS_MAC_TX_CLK] =		"mac_tx",
++	[PCS_MAC_RX_CLK] =		"mac_rx",
++	[PCS_MAC_TX_SERDES_CLK] =	"mac_tx_serdes",
++	[PCS_MAC_RX_SERDES_CLK] =	"mac_rx_serdes",
 +};
 +
 +static const int qca8084_xpcs_ch_mmd[QCA8084_CHANNEL_MAX] = { 31, 26, 27, 28 };
@@ -276,6 +271,14 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +
 +	pcs_data->rstc = rstc;
 +
++	rstc = devm_reset_control_get_optional_exclusive(dev, "xpcs");
++	if (IS_ERR(rstc)) {
++		dev_err(dev, "Get optional XPCS reset failed\n");
++		return ERR_CAST(rstc);
++	}
++
++	pcs_data->xpcs_rstc = rstc;
++
 +	for (i = 0; i < ARRAY_SIZE(pcs_clock_names); i++) {
 +		clk = devm_clk_get(dev, pcs_clock_names[i]);
 +		if (IS_ERR(clk)) {
@@ -284,6 +287,16 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +			return ERR_CAST(clk);
 +		}
 +		pcs_data->clks[i] = clk;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(pcs_mac_clock_names); i++) {
++		clk = devm_clk_get_optional(dev, pcs_mac_clock_names[i]);
++		if (IS_ERR(clk)) {
++			dev_err(dev, "Failed to get optional PCS MAC clock %s\n",
++				pcs_mac_clock_names[i]);
++			return ERR_CAST(clk);
++		}
++		pcs_data->mac_clks[i] = clk;
 +	}
 +
 +	mdiodev_set_drvdata(mdiodev, pcs_data);
@@ -406,18 +419,23 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +void qca8084_package_xpcs_and_pcs_remove(struct mdio_device *xpcs_mdiodev,
 +					 struct mdio_device *pcs_mdiodev)
 +{
-+	struct qca8084_xpcs_data *xpcs_data = mdiodev_get_drvdata(xpcs_mdiodev);
++	struct qca8084_xpcs_data *xpcs_data;
 +	int i, j;
 +
-+	for (i = 0; i < ARRAY_SIZE(xpcs_data->xpcs_ch); i++) {
-+		reset_control_put(xpcs_data->xpcs_ch[i].rstcs);
++	if (xpcs_mdiodev) {
++		xpcs_data = mdiodev_get_drvdata(xpcs_mdiodev);
++		for (i = 0; i < ARRAY_SIZE(xpcs_data->xpcs_ch); i++) {
++			reset_control_put(xpcs_data->xpcs_ch[i].rstcs);
 +
-+		for (j = 0; j < ARRAY_SIZE(xpcs_data->xpcs_ch[i].clks); j++)
-+			clk_put(xpcs_data->xpcs_ch[i].clks[j]);
++			for (j = 0; j < ARRAY_SIZE(xpcs_data->xpcs_ch[i].clks); j++)
++				clk_put(xpcs_data->xpcs_ch[i].clks[j]);
++		}
++
++		mdio_device_put(xpcs_mdiodev);
 +	}
 +
-+	mdio_device_put(xpcs_mdiodev);
-+	mdio_device_put(pcs_mdiodev);
++	if (pcs_mdiodev)
++		mdio_device_put(pcs_mdiodev);
 +}
 +
 +static int qca8084_pcs_set_interface_mode(struct mdio_device *mdio_dev,
@@ -571,6 +589,14 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +					 TX_IPG_CHECK_DISABLE);
 +		if (ret)
 +			return ret;
++
++		/* Forward the PHY link state to this XPCS channel. */
++		ret = mdiodev_c45_modify(xpcs_mdiodev, qca8084_xpcs_ch_mmd[i],
++					 MII_DIG_CONTROL1,
++					 MII_PHY_MODE_CONTROL_EN,
++					 MII_PHY_MODE_CONTROL_EN);
++		if (ret)
++			return ret;
 +	}
 +
 +	/* Check EEE capability supported or not */
@@ -722,6 +748,107 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +				  reset_function, reset_function);
 +}
 +
++int qca8084_pcs_set_sgmii_mac_mode(struct mdio_device *mdio_dev)
++{
++	struct qca8084_pcs_data *pcs_data = mdiodev_get_drvdata(mdio_dev);
++	int i, ret;
++
++	if (!pcs_data)
++		return -ENODEV;
++
++	/* Keep PCS1 clock/reset sequencing aligned with the QSDK path. */
++	ret = clk_prepare_enable(pcs_data->clks[PCS_CLK]);
++	if (ret)
++		return ret;
++
++	ret = reset_control_deassert(pcs_data->rstc);
++	if (ret)
++		return ret;
++
++	if (pcs_data->xpcs_rstc) {
++		ret = reset_control_assert(pcs_data->xpcs_rstc);
++		if (ret)
++			return ret;
++	}
++
++	ret = clk_set_rate(pcs_data->clks[PCS_RX_ROOT_CLK], 312500000);
++	if (ret)
++		return ret;
++
++	ret = clk_set_rate(pcs_data->clks[PCS_TX_ROOT_CLK], 312500000);
++	if (ret)
++		return ret;
++
++	ret = mdiodev_c45_modify(mdio_dev, MDIO_MMD_PMAPMD,
++				 BYPASS_TUNNING_IPG, BYPASS_TUNNING_IPG_MASK, 0);
++	if (ret)
++		return ret;
++
++	ret = qca8084_pcs_set_interface_mode(mdio_dev,
++					     PHY_INTERFACE_MODE_2500BASEX);
++	if (ret)
++		return ret;
++
++	/* PCS1 is connected to the switch MAC, not to an external PHY. */
++	ret = mdiodev_c45_modify(mdio_dev, MDIO_MMD_PMAPMD, MODE_CONTROL,
++				 MODE_CONTROL_SGMII_SEL_MASK,
++				 FIELD_PREP(MODE_CONTROL_SGMII_SEL_MASK,
++					    MODE_CONTROL_SGMII_MAC));
++	if (ret)
++		return ret;
++
++	/* SGMII+ uses the 1G channel encoding for a fixed 2.5G link. */
++	ret = mdiodev_c45_modify(mdio_dev, MDIO_MMD_PMAPMD,
++				 QP_USXG_SGMII_CHANNEL0_CFG,
++				 QP_USXG_SGMII_CH0_FORCE_SPEED_MASK,
++				 QP_USXG_SGMII_CH0_FORCE_ENABLE |
++				 QP_USXG_SGMII_CH0_FORCE_SPEED_1G);
++	if (ret)
++		return ret;
++
++	ret = qca8084_do_calibration(mdio_dev);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < ARRAY_SIZE(pcs_data->mac_clks); i++) {
++		if (!pcs_data->mac_clks[i])
++			continue;
++
++		ret = clk_set_rate(pcs_data->mac_clks[i], 312500000);
++		if (ret)
++			return ret;
++
++		ret = clk_prepare_enable(pcs_data->mac_clks[i]);
++		if (ret)
++			return ret;
++	}
++
++	ret = mdiodev_c45_modify(mdio_dev, MDIO_MMD_PMAPMD,
++				 QP_USXG_SGMII_CHANNEL0_CFG,
++				 QP_USXG_SGMII_CH0_ADPT_RESET,
++				 0);
++	if (ret)
++		return ret;
++
++	usleep_range(1000, 1100);
++
++	ret = mdiodev_c45_modify(mdio_dev, MDIO_MMD_PMAPMD,
++				 QP_USXG_SGMII_CHANNEL0_CFG,
++				 QP_USXG_SGMII_CH0_ADPT_RESET,
++				 QP_USXG_SGMII_CH0_ADPT_RESET);
++	if (ret)
++		return ret;
++
++	ret = qca8084_pcs_ipg_tune_reset(mdio_dev,
++					 QP_USXG_SGMII_FUNC_RESET);
++	if (ret)
++		return ret;
++
++	dev_info(&mdio_dev->dev,
++		 "QCA8084 PCS1 SGMII+ MAC 2500 initialized\n");
++	return 0;
++}
++
 +static int qca8084_xpcs_an_restart(struct mdio_device *xpcs_mdiodev,
 +				   int channel)
 +{
@@ -855,7 +982,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +}
 --- /dev/null
 +++ b/drivers/net/phy/qcom/qca8084_serdes.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,24 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Driver for QCA8084 SerDes
@@ -875,200 +1002,8 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +					 struct mdio_device *pcs_mdiodev);
 +int qca8084_qxgmii_set_mode(struct mdio_device *xpcs_mdiodev,
 +			    struct mdio_device *pcs_mdiodev);
++int qca8084_pcs_set_sgmii_mac_mode(struct mdio_device *mdio_dev);
 +void qca8084_qxgmii_set_speed(struct mdio_device *xpcs_mdiodev,
 +			      struct mdio_device *pcs_mdiodev,
 +			      int channel, int speed);
 +#endif /* _QCA8084_SERDES_H_ */
---- a/drivers/net/phy/qcom/qca808x.c
-+++ b/drivers/net/phy/qcom/qca808x.c
-@@ -1,13 +1,14 @@
- // SPDX-License-Identifier: GPL-2.0+
- 
--#include <dt-bindings/net/qcom,qca808x.h>
- #include <linux/phy.h>
- #include <linux/module.h>
- #include <linux/of.h>
- #include <linux/reset.h>
- #include <linux/clk.h>
-+#include <dt-bindings/net/qcom,qca808x.h>
- 
- #include "../phylib.h"
-+#include "qca8084_serdes.h"
- #include "qcom.h"
- 
- /* ADC threshold */
-@@ -172,12 +173,14 @@ enum {
- 
- struct qca808x_priv {
- 	int led_polarity_mode;
-+	int channel_id;
- 	struct qcom_phy_hw_stats hw_stats;
- };
- 
- struct qca808x_shared_priv {
- 	int package_mode;
- 	struct clk *clk[PACKAGE_CLK_MAX];
-+	struct mdio_device *mdiodev[2];	/* PCS and XPCS mdio device */
- };
- 
- static const char *const qca8084_package_clk_name[PACKAGE_CLK_MAX] = {
-@@ -361,6 +364,8 @@ static int qca808x_probe(struct phy_devi
- {
- 	struct device *dev = &phydev->mdio.dev;
- 	struct qca808x_priv *priv;
-+	u32 ch_id = 0;
-+	int ret;
- 
- 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
- 	if (!priv)
-@@ -369,6 +374,14 @@ static int qca808x_probe(struct phy_devi
- 	/* Init LED polarity mode to -1 */
- 	priv->led_polarity_mode = -1;
- 
-+	/* DT property qcom,xpcs-channel" is optional and only available for
-+	 * 10G-QXGMII mode.
-+	 */
-+	ret = of_property_read_u32(dev->of_node, "qcom,xpcs-channel", &ch_id);
-+	if (ret && ret != -EINVAL)
-+		return ret;
-+
-+	priv->channel_id = ch_id;
- 	phydev->priv = priv;
- 
- 	return 0;
-@@ -952,6 +965,14 @@ static int qca8084_phy_package_config_in
- 
- 	usleep_range(10000, 11000);
- 
-+	/* Configure PCS working on 10G-QXGMII mode */
-+	if (phydev->interface == PHY_INTERFACE_MODE_10G_QXGMII) {
-+		ret = qca8084_qxgmii_set_mode(shared_priv->mdiodev[1],
-+					      shared_priv->mdiodev[0]);
-+		if (ret)
-+			return ret;
-+	}
-+
- 	/* Initialize the PHY package clock and reset, which is the
- 	 * necessary config sequence after GPIO reset on the PHY package.
- 	 */
-@@ -994,6 +1015,7 @@ static int qca8084_config_init(struct ph
- 
- static void qca8084_link_change_notify(struct phy_device *phydev)
- {
-+	struct qca808x_shared_priv *shared_priv;
- 	int ret;
- 
- 	/* Assert the FIFO between PHY and MAC. */
-@@ -1025,14 +1047,25 @@ static void qca8084_link_change_notify(s
- 		}
- 	}
- 
--	/* Enable IPG level 10 to 11 tuning for link speed 1000M in the
-+	/* Enable IPG level 10 to 11 tuning for link speed 1000M and
-+	 * configure the related XPCS channel with the phydev in the
- 	 * 10G_QXGMII mode.
- 	 */
--	if (phydev->interface == PHY_INTERFACE_MODE_10G_QXGMII)
-+	if (phydev->interface == PHY_INTERFACE_MODE_10G_QXGMII) {
-+		struct qca808x_priv *priv = phydev->priv;
-+
-+		shared_priv = phy_package_get_priv(phydev);
-+
- 		phy_modify_mmd(phydev, MDIO_MMD_AN, QCA8084_MMD7_IPG_OP,
- 			       QCA8084_IPG_10_TO_11_EN,
- 			       phydev->speed == SPEED_1000 ?
- 			       QCA8084_IPG_10_TO_11_EN : 0);
-+
-+		qca8084_qxgmii_set_speed(shared_priv->mdiodev[1],
-+					 shared_priv->mdiodev[0],
-+					 priv->channel_id,
-+					 phydev->speed);
-+	}
- }
- 
- /* QCA8084 is a four-port PHY, which integrates the clock controller,
-@@ -1051,6 +1084,7 @@ static int qca8084_phy_package_probe_onc
- 	struct device_node *np = phy_package_get_node(phydev);
- 	struct qca808x_shared_priv *shared_priv;
- 	struct reset_control *rstc;
-+	struct device_node *child;
- 	int i, ret, clear, set;
- 	struct clk *clk;
- 
-@@ -1111,6 +1145,26 @@ static int qca8084_phy_package_probe_onc
- 	if (ret && ret != -EINVAL)
- 		return ret;
- 
-+	for_each_available_child_of_node(np, child) {
-+		struct mdio_device *mdiodev;
-+
-+		if (of_node_name_eq(child, "pcs-phy")) {
-+			mdiodev = qca8084_package_pcs_probe(child);
-+			if (IS_ERR(mdiodev))
-+				return PTR_ERR(mdiodev);
-+
-+			shared_priv->mdiodev[0] = mdiodev;
-+		}
-+
-+		if (of_node_name_eq(child, "xpcs-phy")) {
-+			mdiodev = qca8084_package_xpcs_probe(child);
-+			if (IS_ERR(mdiodev))
-+				return PTR_ERR(mdiodev);
-+
-+			shared_priv->mdiodev[1] = mdiodev;
-+		}
-+	}
-+
- 	rstc = of_reset_control_get_exclusive(np, NULL);
- 	if (IS_ERR(rstc))
- 		return dev_err_probe(&phydev->mdio.dev, PTR_ERR(rstc),
-@@ -1120,6 +1174,14 @@ static int qca8084_phy_package_probe_onc
- 	return reset_control_deassert(rstc);
- }
- 
-+static void qca8084_phy_package_remove_once(struct phy_device *phydev)
-+{
-+	struct qca808x_shared_priv *shared_priv = phy_package_get_priv(phydev);;
-+
-+	qca8084_package_xpcs_and_pcs_remove(shared_priv->mdiodev[1],
-+					    shared_priv->mdiodev[0]);
-+}
-+
- static int qca8084_probe(struct phy_device *phydev)
- {
- 	struct qca808x_shared_priv *shared_priv;
-@@ -1138,6 +1200,10 @@ static int qca8084_probe(struct phy_devi
- 			return ret;
- 	}
- 
-+	ret = qca808x_probe(phydev);
-+	if (ret)
-+		return ret;
-+
- 	/* Enable clock of PHY device, so that the PHY register
- 	 * can be accessed to get PHY features.
- 	 */
-@@ -1155,6 +1221,15 @@ static int qca8084_probe(struct phy_devi
- 	return reset_control_deassert(rstc);
- }
- 
-+static void qca8084_remove(struct phy_device *phydev)
-+{
-+	if (phydev->interface != PHY_INTERFACE_MODE_10G_QXGMII)
-+		return;
-+
-+	if (phy_package_remove_once(phydev))
-+		qca8084_phy_package_remove_once(phydev);
-+}
-+
- static struct phy_driver qca808x_driver[] = {
- {
- 	/* Qualcomm QCA8081 */
-@@ -1208,6 +1283,7 @@ static struct phy_driver qca808x_driver[
- 	.config_init		= qca8084_config_init,
- 	.link_change_notify	= qca8084_link_change_notify,
- 	.probe			= qca8084_probe,
-+	.remove			= qca8084_remove,
- }, };
- 
- module_phy_driver(qca808x_driver);

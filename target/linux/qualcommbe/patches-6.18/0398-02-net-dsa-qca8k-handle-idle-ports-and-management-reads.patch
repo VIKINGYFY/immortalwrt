@@ -1,0 +1,182 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 24 Dec 2026 12:59:42 +0800
+Subject: [PATCH] net: dsa: qca8k: handle idle ports and management reads
+
+Initialize idle MHT ports, account for stalls and correct bulk read
+stride and MIB delivery for the active tag protocol.
+
+Split from:
+  0398-net-dsa-qca8k-initialize-idle-ports-and-expose-stalls.patch - [PATCH] net: dsa: qca8k: initialize MHT idle ports
+
+Merged from:
+  0398-net-dsa-qca8k-initialize-idle-ports-and-expose-stalls.patch - [PATCH] net: dsa: qca8k: initialize MHT idle ports
+  0399-net-dsa-qca8k-fix-MDIO-bulk-read-buffer-stride.patch - [PATCH] net: dsa: qca8k: fix MDIO bulk read buffer stride
+  0400-net-dsa-qca8k-gate-MIB-autocast-on-tag-support.patch - [PATCH] net: dsa: qca8k: gate MIB autocast on tag support
+
+Previous sources (0400-net-dsa-qca8k-gate-MIB-autocast-on-tag-support.patch):
+  Original-author: Local OpenWrt development
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/dsa/qca/qca8k-8xxx.c
++++ b/drivers/net/dsa/qca/qca8k-8xxx.c
+@@ -37,11 +37,6 @@
+ 	*page = regaddr & 0x3ff;
+ }
+ 
+-static bool qca8k_is_qca8386(const struct qca8k_priv *priv)
+-{
+-	return priv->info && priv->info->id == QCA8K_ID_QCA8386;
+-}
+-
+ static void
+ qca8k_mht_split_addr(u32 regaddr, u16 *r1, u16 *r2, u16 *page,
+ 		     u16 *switch_phy_id)
+@@ -502,6 +497,16 @@
+ 	return ret;
+ }
+ 
++
++static bool qca8k_mib_autocast_supported(struct dsa_switch *ds)
++{
++	struct qca_tagger_data *tagger_data = ds->tagger_data;
++
++	/* QCA_4B and QCA_8021Q do not register a MIB receive handler. */
++	return tagger_data && tagger_data->mib_autocast_handler;
++}
++
++
+ static int
+ qca8k_write_mii(struct qca8k_priv *priv, uint32_t reg, uint32_t val)
+ {
+@@ -634,7 +639,7 @@
+ 
+ 	/* loop count times and increment reg of 4 */
+ 	for (i = 0; i < count; i++, reg += sizeof(u32)) {
+-		ret = qca8k_read_mii(priv, reg, val_buf + i);
++		ret = qca8k_read_mii(priv, reg, (u32 *)val_buf + i);
+ 		if (ret < 0)
+ 			return ret;
+ 	}
+@@ -1614,8 +1619,11 @@
+ 		if (rx_pause || dsa_port_is_cpu(dp))
+ 			reg |= QCA8K_PORT_STATUS_RXFLOW;
+ 
+-		if (tx_pause || dsa_port_is_cpu(dp))
++		if (tx_pause || dsa_port_is_cpu(dp)) {
+ 			reg |= QCA8K_PORT_STATUS_TXFLOW;
++			if (qca8k_is_qca8386(priv))
++				reg |= QCA8K_MHT_PORT_STATUS_TX_HALF_FLOW;
++		}
+ 	}
+ 
+ 	reg |= QCA8K_PORT_STATUS_TXMAC | QCA8K_PORT_STATUS_RXMAC;
+@@ -1846,6 +1854,12 @@
+ 
+ 	mutex_lock(&mib_eth_data->mutex);
+ 
++	/* Do not emit management frames that the selected tagger cannot parse. */
++	if (!qca8k_mib_autocast_supported(ds)) {
++		ret = 0;
++		goto exit;
++	}
++
+ 	reinit_completion(&mib_eth_data->rw_done);
+ 
+ 	mib_eth_data->req_port = dp->index;
+@@ -1862,8 +1876,9 @@
+ 
+ 	mutex_unlock(&priv->reg_mutex);
+ 
+-	if (ret)
++	if (ret) {
+ 		goto exit;
++	}
+ 
+ 	ret = wait_for_completion_timeout(&mib_eth_data->rw_done, QCA8K_ETHERNET_TIMEOUT);
+ 
+@@ -2429,7 +2444,11 @@
+ 	mutex_init(&priv->reg_mutex);
+ 	dev_set_drvdata(&mdiodev->dev, priv);
+ 
+-	return dsa_register_switch(priv->ds);
++	ret = dsa_register_switch(priv->ds);
++	if (ret)
++		return ret;
++
++	return 0;
+ }
+ 
+ static void
+@@ -2441,6 +2460,7 @@
+ 	if (!priv)
+ 		return;
+ 
++
+ 	for (i = 0; i < QCA8K_NUM_PORTS; i++)
+ 		qca8k_port_set_status(priv, i, 0);
+ 
+@@ -2454,6 +2474,7 @@
+ 	if (!priv)
+ 		return;
+ 
++
+ 	dsa_switch_shutdown(priv->ds);
+ 
+ 	dev_set_drvdata(&mdiodev->dev, NULL);
+--- a/drivers/net/dsa/qca/qca8k-common.c
++++ b/drivers/net/dsa/qca/qca8k-common.c
+@@ -634,6 +634,21 @@
+ {
+ 	u32 mask = QCA8K_PORT_STATUS_TXMAC | QCA8K_PORT_STATUS_RXMAC;
+ 
++	/* MHT needs a 1G/full idle MAC to avoid its QM link-down issue.
++	 * MACs remain gated until phylink's link_up programs the live state.
++	 */
++	if (qca8k_is_qca8386(priv) && dsa_is_user_port(priv->ds, port) &&
++	    !enable) {
++		regmap_update_bits(priv->regmap, QCA8K_REG_PORT_STATUS(port),
++				   QCA8K_PORT_STATUS_SPEED | QCA8K_PORT_STATUS_DUPLEX |
++				   QCA8K_PORT_STATUS_TXMAC | QCA8K_PORT_STATUS_RXMAC |
++				   QCA8K_PORT_STATUS_TXFLOW | QCA8K_PORT_STATUS_RXFLOW |
++				   QCA8K_MHT_PORT_STATUS_TX_HALF_FLOW |
++				   QCA8K_PORT_STATUS_LINK_AUTO | QCA8K_PORT_STATUS_FLOW_AUTO,
++				   QCA8K_PORT_STATUS_SPEED_1000 | QCA8K_PORT_STATUS_DUPLEX);
++		return;
++	}
++
+ 	/* Port 0 and 6 have no internal PHY */
+ 	if (port > 0 && port < 6)
+ 		mask |= QCA8K_PORT_STATUS_LINK_AUTO;
+@@ -929,7 +944,8 @@
+ {
+ 	struct qca8k_priv *priv = ds->priv;
+ 
+-	qca8k_port_set_status(priv, port, 1);
++	if (!qca8k_is_qca8386(priv) || !dsa_is_user_port(ds, port))
++		qca8k_port_set_status(priv, port, 1);
+ 	priv->port_enabled_map |= BIT(port);
+ 
+ 	if (dsa_is_user_port(ds, port))
+--- a/drivers/net/dsa/qca/qca8k.h
++++ b/drivers/net/dsa/qca/qca8k.h
+@@ -151,6 +151,7 @@
+ #define   QCA8K_PORT_STATUS_TXFLOW			BIT(4)
+ #define   QCA8K_PORT_STATUS_RXFLOW			BIT(5)
+ #define   QCA8K_PORT_STATUS_DUPLEX			BIT(6)
++#define   QCA8K_MHT_PORT_STATUS_TX_HALF_FLOW		BIT(7)
+ #define   QCA8K_PORT_STATUS_LINK_UP			BIT(8)
+ #define   QCA8K_PORT_STATUS_LINK_AUTO			BIT(9)
+ #define   QCA8K_PORT_STATUS_LINK_PAUSE			BIT(10)
+@@ -496,6 +497,11 @@
+ 	struct qca8k_led ports_led[QCA8K_LED_COUNT];
+ };
+ 
++static inline bool qca8k_is_qca8386(const struct qca8k_priv *priv)
++{
++	return priv->info && priv->info->id == QCA8K_ID_QCA8386;
++}
++
+ struct qca8k_mib_desc {
+ 	unsigned int size;
+ 	unsigned int offset;
