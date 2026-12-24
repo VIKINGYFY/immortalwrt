@@ -1,0 +1,183 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Fri, 25 Dec 2026 00:45:22 +0800
+Subject: [PATCH] wifi: cfg80211: scope user country hints to the requested wiphy
+
+A global user hint reaches every self-managed device. When two radios
+have different countries, bringing up the second one can invalidate
+the first radio's channel list after it has started.
+
+Accept a wiphy on ordinary user hints and resolve it in the sender's
+network namespace. Use the existing request queue to notify only the
+target self-managed driver. Keep shared regulatory handling for core
+devices and the existing broadcast semantics for unqualified hints.
+Resolve GET_REG by interface as well, so iwinfo reports the domain
+of the actual device instead of the unrelated global country.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/include/uapi/linux/nl80211.h
++++ b/include/uapi/linux/nl80211.h
+@@ -455,8 +455,9 @@
+  *	%NL80211_ATTR_IFINDEX.
+  *
+  * @NL80211_CMD_GET_REG: ask the wireless core to send us its currently set
+- *	regulatory domain. If %NL80211_ATTR_WIPHY is specified and the device
+- *	has a private regulatory domain, it will be returned. Otherwise, the
++ *	regulatory domain. If %NL80211_ATTR_WIPHY, %NL80211_ATTR_IFINDEX or
++ *	%NL80211_ATTR_WDEV identifies a device with a private regulatory
++ *	domain, that domain will be returned. Otherwise, the
+  *	global regdomain will be returned.
+  *	A device will have a private regulatory domain if it uses the
+  *	regulatory_hint() API. Even when a private regdomain is used the channel
+@@ -480,6 +481,9 @@
+  * @NL80211_CMD_REQ_SET_REG: ask the wireless core to set the regulatory domain
+  *	to the specified ISO/IEC 3166-1 alpha2 country code. The core will
+  *	store this as a valid request and then query userspace for it.
++ *	User hints may select a device as for %NL80211_CMD_GET_REG.
++ *	A self-managed wiphy receives the hint privately. Other devices
++ *	share the core domain, without notifying self-managed wiphys.
+  *
+  * @NL80211_CMD_GET_MESH_CONFIG: Get mesh networking properties for the
+  *	interface identified by %NL80211_ATTR_IFINDEX
+--- a/net/wireless/nl80211.c
++++ b/net/wireless/nl80211.c
+@@ -10240,6 +10240,13 @@
+ 	return rdev_change_bss(rdev, dev, &params);
+ }
+ 
++static bool nl80211_has_reg_target(struct genl_info *info)
++{
++	return info->attrs[NL80211_ATTR_WIPHY] ||
++	       info->attrs[NL80211_ATTR_IFINDEX] ||
++	       info->attrs[NL80211_ATTR_WDEV];
++}
++
+ static int nl80211_req_set_reg(struct sk_buff *skb, struct genl_info *info)
+ {
+ 	char *data = NULL;
+@@ -10267,7 +10274,23 @@
+ 			return -EINVAL;
+ 
+ 		data = nla_data(info->attrs[NL80211_ATTR_REG_ALPHA2]);
+-		return regulatory_hint_user(data, user_reg_hint_type);
++		if (user_reg_hint_type == NL80211_USER_REG_HINT_USER &&
++		    nl80211_has_reg_target(info)) {
++			struct cfg80211_registered_device *rdev;
++			int idx;
++
++			rtnl_lock();
++			rdev = cfg80211_get_dev_from_info(genl_info_net(info), info);
++			idx = IS_ERR(rdev) ? PTR_ERR(rdev) :
++			      get_wiphy_idx(&rdev->wiphy);
++			rtnl_unlock();
++			if (idx < 0)
++				return idx;
++
++			return regulatory_hint_user(data, user_reg_hint_type, idx);
++		}
++		return regulatory_hint_user(data, user_reg_hint_type,
++					    WIPHY_IDX_INVALID);
+ 	case NL80211_USER_REG_HINT_INDOOR:
+ 		if (info->attrs[NL80211_ATTR_SOCKET_OWNER]) {
+ 			owner_nlportid = info->snd_portid;
+@@ -10782,7 +10805,7 @@
+ 
+ 	rtnl_lock();
+ 
+-	if (info->attrs[NL80211_ATTR_WIPHY]) {
++	if (nl80211_has_reg_target(info)) {
+ 		bool self_managed;
+ 
+ 		rdev = cfg80211_get_dev_from_info(genl_info_net(info), info);
+--- a/net/wireless/reg.c
++++ b/net/wireless/reg.c
+@@ -3111,10 +3111,27 @@
+ 
+ 	spin_unlock(&reg_requests_lock);
+ 
+-	notify_self_managed_wiphys(reg_request);
++	if (reg_request->initiator == NL80211_REGDOM_SET_BY_USER &&
++	    reg_request->wiphy_idx != WIPHY_IDX_INVALID) {
++		struct wiphy *wiphy = wiphy_idx_to_wiphy(reg_request->wiphy_idx);
++
++		/* Never turn a vanished target into a global country change. */
++		if (!wiphy || wiphy->regulatory_flags & REGULATORY_WIPHY_SELF_MANAGED) {
++			if (wiphy)
++				reg_call_notifier(wiphy, reg_request);
++			reg_free_request(reg_request);
++			goto next;
++		}
++
++		/* Core-managed devices share a single regulatory domain. */
++		reg_request->wiphy_idx = WIPHY_IDX_INVALID;
++	} else {
++		notify_self_managed_wiphys(reg_request);
++	}
+ 
+ 	reg_process_hint(reg_request);
+ 
++next:
+ 	lr = get_last_request();
+ 
+ 	spin_lock(&reg_requests_lock);
+@@ -3246,7 +3263,8 @@
+ 
+ /* User hints */
+ int regulatory_hint_user(const char *alpha2,
+-			 enum nl80211_user_reg_hint_type user_reg_hint_type)
++			 enum nl80211_user_reg_hint_type user_reg_hint_type,
++			 int wiphy_idx)
+ {
+ 	struct regulatory_request *request;
+ 
+@@ -3260,7 +3278,7 @@
+ 	if (!request)
+ 		return -ENOMEM;
+ 
+-	request->wiphy_idx = WIPHY_IDX_INVALID;
++	request->wiphy_idx = wiphy_idx;
+ 	request->alpha2[0] = alpha2[0];
+ 	request->alpha2[1] = alpha2[1];
+ 	request->initiator = NL80211_REGDOM_SET_BY_USER;
+@@ -3546,7 +3564,8 @@
+ 		reg_set_request_processed();
+ 
+ 		if (is_an_alpha2(alpha2) &&
+-		    !regulatory_hint_user(alpha2, NL80211_USER_REG_HINT_USER)) {
++		    !regulatory_hint_user(alpha2, NL80211_USER_REG_HINT_USER,
++					  WIPHY_IDX_INVALID)) {
+ 			struct regulatory_request *ureq;
+ 
+ 			spin_lock(&reg_requests_lock);
+@@ -3570,7 +3589,8 @@
+ 		 * settings, user regulatory settings takes precedence.
+ 		 */
+ 		if (is_an_alpha2(alpha2))
+-			regulatory_hint_user(alpha2, NL80211_USER_REG_HINT_USER);
++			regulatory_hint_user(alpha2, NL80211_USER_REG_HINT_USER,
++					     WIPHY_IDX_INVALID);
+ 	}
+ 
+ 	spin_lock(&reg_requests_lock);
+@@ -4321,7 +4341,8 @@
+ 	 */
+ 	if (!is_world_regdom(ieee80211_regdom))
+ 		regulatory_hint_user(ieee80211_regdom,
+-				     NL80211_USER_REG_HINT_USER);
++				     NL80211_USER_REG_HINT_USER,
++				     WIPHY_IDX_INVALID);
+ 
+ 	return 0;
+ }
+--- a/net/wireless/reg.h
++++ b/net/wireless/reg.h
+@@ -23,7 +23,8 @@
+ enum nl80211_dfs_regions reg_get_dfs_region(struct wiphy *wiphy);
+ 
+ int regulatory_hint_user(const char *alpha2,
+-			 enum nl80211_user_reg_hint_type user_reg_hint_type);
++			 enum nl80211_user_reg_hint_type user_reg_hint_type,
++			 int wiphy_idx);
+ 
+ /**
+  * regulatory_hint_indoor - hint operation in indoor env. or not
