@@ -1,11 +1,13 @@
 From: openwrt-sonic-fullcone contributors
-Subject: [PATCH] firewall3: add SONiC fullcone with zone controls and all supported protocols
+Date: Thu, 24 Dec 2026 15:27:20 +0800
+Subject: [PATCH] firewall3: require FULLCONE for enabled IPv4 NAT zones
 
-Use global/zone gates and the kernel target probe. Generate IPv4 rules for
-TCP, UDP, UDP-Lite and SCTP, with a port range on source NAT. Keep normal
-masquerade fallback and source/destination restrictions. Append reverse
-lookup after explicit redirects and once per zone. IPv6 FULLCONE is
-available through ip6tables; fw3 itself generates only IPv4 masquerade.
+Check the requested target before starting or replacing rules. Leave stop
+and flush available. Apply source restrictions to TCP, UDP, UDP-Lite and
+SCTP mappings and append one reverse lookup per protocol after redirects.
+Other protocols use MASQUERADE. IPv6 remains available via ip6tables.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/defaults.c
 +++ b/defaults.c
@@ -18,14 +20,34 @@ available through ip6tables; fw3 itself generates only IPv4 masquerade.
  	FW3_OPT("tcp_syncookies",      bool,     defaults, tcp_syncookies),
  	FW3_OPT("tcp_ecn",             int,      defaults, tcp_ecn),
  	FW3_OPT("tcp_window_scaling",  bool,     defaults, tcp_window_scaling),
-@@ -163,6 +165,7 @@
- 
- 		/* exists in both ipv4 and ipv6, if at all, so only check ipv4 */
- 		check_target(e, &defs->flow_offloading, "FLOWOFFLOAD", false);
-+		check_target(e, &defs->fullcone, "FULLCONE", false);
+--- a/main.c
++++ b/main.c
+@@ -551,6 +551,25 @@
+ 		goto out;
  	}
- }
  
++	/* Validate before restart can tear down the running firewall. */
++	if (defs->fullcone &&
++	    (!strcmp(argv[optind], "start") || !strcmp(argv[optind], "restart") ||
++	     !strcmp(argv[optind], "reload") ||
++	     (family != FW3_FAMILY_V6 && !strcmp(argv[optind], "print"))))
++	{
++		struct fw3_zone *z;
++
++		list_for_each_entry(z, &cfg_state->zones, list)
++		{
++			if (!z->masq || !z->fullcone || !fw3_is_family(z, FW3_FAMILY_V4))
++				continue;
++
++			if (!fw3_has_target(false, "FULLCONE"))
++				error("Zone '%s' requires the FULLCONE target", z->name);
++			break;
++		}
++	}
++
+ 	if (!strcmp(argv[optind], "print"))
+ 	{
+ 		if (family == FW3_FAMILY_ANY)
 --- a/options.h
 +++ b/options.h
 @@ -297,6 +297,7 @@
@@ -36,15 +58,15 @@ available through ip6tables; fw3 itself generates only IPv4 masquerade.
  	struct fw3_limit syn_flood_rate;
  
  	bool tcp_syncookies;
-@@ -342,6 +343,8 @@
- 	struct list_head masq_dest;
+@@ -343,6 +344,8 @@
  
  	bool mtu_fix;
-+
-+	bool fullcone;
  
++	bool fullcone;
++
  	struct list_head cthelpers;
  
+ 	int log;
 --- a/zones.c
 +++ b/zones.c
 @@ -84,6 +84,8 @@
