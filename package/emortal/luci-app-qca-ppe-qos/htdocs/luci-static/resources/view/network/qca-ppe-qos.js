@@ -293,6 +293,31 @@ function classNumber(classes, value) {
 	return /^[0-9]{1,2}$/.test(value) && +value <= 63 ? +value : null;
 }
 
+// Saving a grid dialog reloads the parent map without parsing its other tabs.
+// Keep those edits in LuCI's client-side draft until the user saves.
+const RuleSection = form.GridSection.extend({
+	async renderMoreOptionsModal(sid, ev) {
+		const map = this.map;
+		map.checkDepends();
+		try {
+			await map.parse();
+		}
+		catch (err) {
+			if (map.addedSection == sid) {
+				map.data.remove(map.config, sid);
+				delete map.addedSection;
+			}
+			ui.addNotification(null, E('p', {}, err.message), 'error');
+			return;
+		}
+		finally {
+			// Compare subsequent edits against the draft, including after Cancel.
+			await map.load();
+		}
+		return this.super('renderMoreOptionsModal', [ sid, ev ]);
+	}
+});
+
 function renderRules(g, status, be) {
 	const title = be ? _('Flow priority') : _('Marking rules');
 	g.tab('rules', title);
@@ -308,7 +333,7 @@ function renderRules(g, status, be) {
 		flag(g, 'rules', 'mark_upload', _('Mark upload'), '0',
 			_('Also mark uploads entering other PPE switch ports. This uses additional hardware entries and does not control NSS flow priority.'));
 	}
-	const s = subsection(g, 'rules', be ? 'flow_rule' : 'rule', form.GridSection, be
+	const s = subsection(g, 'rules', be ? 'flow_rule' : 'rule', RuleSection, be
 		? _('First match wins. Priority 0 keeps packet classification. Values 2, 4 and 6 use 3, 5 and 7 in the same band to avoid IPv4 TOS conflicts. DSCP stays unchanged.')
 		: _('Specify the connection from the client side. The switch reverses source and destination for replies.'), _('Classification rules'));
 	s.sortable = true;
