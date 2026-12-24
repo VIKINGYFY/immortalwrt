@@ -1,5 +1,5 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Wed, 09 Dec 2026 00:00:13 +0800
+Date: Thu, 24 Dec 2026 16:50:55 +0800
 Subject: [PATCH] rtl837x: propagate switch initialization errors
 
 Validate DT register tuples and propagate errors for the extra-init,
@@ -21,13 +21,14 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/src/rtl8372n.c
 +++ b/src/rtl8372n.c
-@@ -1085,25 +1085,31 @@ static int of_extra_init(struct dsa_swit
+@@ -1097,28 +1097,32 @@ static const struct phylink_mac_ops rtl8
+ static int of_extra_init(struct dsa_switch *ds)
  {
  	struct realtek_priv *priv = ds->priv;
+-	int size, data_len, ret;
  	struct device_node *np = ds->dev->of_node;
 +	const int tuple_size = 3 * sizeof(__be32);
  	const __be32 *list;
--	int size, data_len;
 -	u32 reg, mask, val;
 +	int size, ret;
  
@@ -56,62 +57,53 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +					     "extra-init: empty mask at %#x\n", reg);
  		dev_dbg(ds->dev, "[%s] reg:0x%04X mask:0x%08X val:0x%08X\n",
  			__func__, reg, mask, val);
--		rtl837x_reg_bits_write(priv, reg, mask, val);
-+		ret = rtl837x_reg_bits_write(priv, reg, mask, val);
-+		if (ret)
+ 		ret = rtl837x_reg_bits_write(priv, reg, mask, val);
+ 		if (ret)
+-			return ret;
 +			return dev_err_probe(ds->dev, ret,
 +					     "extra-init: write failed at %#x\n", reg);
  	}
  	return 0;
  }
-@@ -3106,17 +3112,21 @@ static int rtl8372n_setup(struct dsa_swi
- 	}
+@@ -3138,9 +3142,9 @@ static int rtl8372n_setup(struct dsa_swi
  
  	//#cfg_FWD_INVLD_MAC_CTRL_EN,cfg_FWD_UNKN_OPCODE_EN
--	rtl837x_reg_bits_write(priv, RTL837X_MAC_L2_GLOBAL_CTRL_REG,
-+	ret = rtl837x_reg_bits_write(priv, RTL837X_MAC_L2_GLOBAL_CTRL_REG,
- 			       RTL837X_MAC_L2_GLOBAL_CTRL_FWD_UNKN_OPCODE_EN_MASK |
- 			       RTL837X_MAC_L2_GLOBAL_CTRL_FWD_INVLD_MAC_EN_MASK,
- 			       0b11);
-+	if (ret)
-+		return ret;
+ 	ret = rtl837x_reg_bits_write(priv, RTL837X_MAC_L2_GLOBAL_CTRL_REG,
+-				     RTL837X_MAC_L2_GLOBAL_CTRL_FWD_UNKN_OPCODE_EN_MASK |
+-				     RTL837X_MAC_L2_GLOBAL_CTRL_FWD_INVLD_MAC_EN_MASK,
+-				     0b11);
++			       RTL837X_MAC_L2_GLOBAL_CTRL_FWD_UNKN_OPCODE_EN_MASK |
++			       RTL837X_MAC_L2_GLOBAL_CTRL_FWD_INVLD_MAC_EN_MASK,
++			       0b11);
+ 	if (ret)
+ 		return ret;
  
- 	/* Set RS_LINK_FAULT_INDI_OFF to disable the link fault flag, which
+@@ -3148,8 +3152,8 @@ static int rtl8372n_setup(struct dsa_swi
  	 * resolves a DSC expansion issue on port4-port7 link down.
  	 */
--	rtl837x_reg_bits_write(priv, RTL837X_RS_LAYER_CONFIG_REG,
-+	ret = rtl837x_reg_bits_write(priv, RTL837X_RS_LAYER_CONFIG_REG,
- 			       RTL837X_RS_LAYER_CONFIG_RS_LINK_FAULT_INDI_OFF_MASK,
- 			       1);
-+	if (ret)
-+		return ret;
- 
- 	ret = rtl8372n_of_setup_phy_and_serdes(priv);
+ 	ret = rtl837x_reg_bits_write(priv, RTL837X_RS_LAYER_CONFIG_REG,
+-				     RTL837X_RS_LAYER_CONFIG_RS_LINK_FAULT_INDI_OFF_MASK,
+-				     1);
++			       RTL837X_RS_LAYER_CONFIG_RS_LINK_FAULT_INDI_OFF_MASK,
++			       1);
  	if (ret)
-@@ -3124,15 +3134,18 @@ static int rtl8372n_setup(struct dsa_swi
+ 		return ret;
  
- 	msleep(20);
- 
--	of_extra_init(ds);
-+	ret = of_extra_init(ds);
-+	if (ret)
-+		return ret;
+@@ -3163,12 +3167,12 @@ static int rtl8372n_setup(struct dsa_swi
+ 	if (ret)
+ 		return ret;
  
 -	// enable SMI0/1/2 MDC clock output
--	rtl837x_reg_bits_write(priv, RTL837X_SMI_CTRL_REG,
--			       RTL837X_SMI_CTRL_SMI0_MDC_EN_MASK |
--			  RTL837X_SMI_CTRL_SMI1_MDC_EN_MASK |
--			  RTL837X_SMI_CTRL_SMI2_MDC_EN_MASK,
--			 0xffffffff
--			);
 +	/* Enable SMI0/1/2 MDC clock output. */
-+	ret = rtl837x_reg_bits_write(priv, RTL837X_SMI_CTRL_REG,
+ 	ret = rtl837x_reg_bits_write(priv, RTL837X_SMI_CTRL_REG,
+-				     RTL837X_SMI_CTRL_SMI0_MDC_EN_MASK |
+-				     RTL837X_SMI_CTRL_SMI1_MDC_EN_MASK |
+-				     RTL837X_SMI_CTRL_SMI2_MDC_EN_MASK,
+-				     0xffffffff);
 +				    RTL837X_SMI_CTRL_SMI0_MDC_EN_MASK |
 +				    RTL837X_SMI_CTRL_SMI1_MDC_EN_MASK |
 +				    RTL837X_SMI_CTRL_SMI2_MDC_EN_MASK,
 +				    0xffffffff);
-+	if (ret)
-+		return ret;
+ 	if (ret)
+ 		return ret;
  
- 	dsa_switch_for_each_port(dp, ds) {
- 		ret = rtl8372n_setup_port(priv, dp->index);

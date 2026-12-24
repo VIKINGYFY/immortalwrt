@@ -1,0 +1,51 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 24 Dec 2026 16:50:55 +0800
+Subject: [PATCH] rtl837x: serialize indirect Clause 45 PHY updates
+
+Keep the indirect transaction lock across the PHY read and write.
+The upstream SerDes helpers now provide their own serialization.
+
+Refresh of 130-serialize-indirect-read-modify-write.patch ([PATCH] rtl837x: serialize indirect read modify write).
+
+Split from:
+  package/kernel/rtl837x/patches/110-serialize-indirect-register-commands.patch ([PATCH] rtl837x: serialize indirect register commands)
+  package/kernel/rtl837x/patches/100-migrate-local-behavior-to-upstream-regmap.patch ([PATCH] rtl837x: migrate local board and forwarding policy to regmap)
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/src/rtl837x.h
++++ b/src/rtl837x.h
+@@ -141,6 +141,8 @@ int rtl837x_phys_write_c45(struct realte
+ 			   int regnum, u16 val);
+ int rtl837x_phy_write_c45(struct realtek_priv *priv, int phy, int devad,
+ 			  int regnum, u16 val);
++int rtl837x_phy_bits_write_c45(struct realtek_priv *priv, int phy, int devad,
++			       int regnum, u16 mask, u16 data);
+ 
+ int rtl837x_sds_reg_read(struct realtek_priv *priv, u8 sds_idx, u16 sds_page,
+ 			 u16 sds_reg, u16 *pdata);
+--- a/src/rtl837x_reg.c
++++ b/src/rtl837x_reg.c
+@@ -289,6 +289,22 @@ int rtl837x_phy_write_c45(struct realtek
+ 	return ret;
+ }
+ 
++int rtl837x_phy_bits_write_c45(struct realtek_priv *priv, int phy, int devad,
++			       int regnum, u16 mask, u16 data)
++{
++	int ret;
++	u16 val;
++
++	mutex_lock(&priv->map_lock);
++	ret = __rtl837x_phy_read_c45(priv, phy, devad, regnum, &val);
++	if (!ret) {
++		val = (val & ~mask) | ((data << __ffs(mask)) & mask);
++		ret = __rtl837x_phys_write_c45(priv, BIT(phy), devad, regnum, val);
++	}
++	mutex_unlock(&priv->map_lock);
++	return ret;
++}
++
+ static int __rtl837x_sds_reg_read(struct realtek_priv *priv, u8 sds_idx, u16 sds_page,
+ 				  u16 sds_reg, u16 *pdata)
+ {

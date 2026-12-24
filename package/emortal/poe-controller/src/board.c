@@ -94,7 +94,12 @@ static int parse_profile(struct uci_context *ctx, struct uci_section *section,
 	    copy_option(ctx, section, "reset_line", board->reset_line, sizeof(board->reset_line)) ||
 	    (!!board->reset_line[0] != !!board->reset_chip[0]) ||
 	    copy_option(ctx, section, "firmware", board->firmware, sizeof(board->firmware)) ||
-	    copy_option(ctx, section, "led_mask_path", board->led_mask_path, sizeof(board->led_mask_path)))
+	    copy_option(ctx, section, "link_led", board->link_led, sizeof(board->link_led)) ||
+	    copy_option(ctx, section, "power_led", board->power_led, sizeof(board->power_led)) ||
+	    (!!board->link_led[0] != !!board->power_led[0]) ||
+	    (board->power_led[0] && !strcmp(board->link_led, board->power_led)) ||
+	    strspn(board->link_led, "abcdefghijklmnopqrstuvwxyz") != strlen(board->link_led) ||
+	    strspn(board->power_led, "abcdefghijklmnopqrstuvwxyz") != strlen(board->power_led))
 		return -EINVAL;
 
 	if (parse_uint(uci_lookup_option_string(ctx, section, "channels"), 4, POE_MAX_PORTS,

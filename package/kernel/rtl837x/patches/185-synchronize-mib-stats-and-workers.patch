@@ -1,5 +1,5 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Wed, 09 Dec 2026 00:00:13 +0800
+Date: Thu, 24 Dec 2026 20:50:05 +0800
 Subject: [PATCH] rtl837x: synchronize MIB statistics and workers
 
 Serialize pause counter reads, use bottom-half-safe stats locking and
@@ -18,7 +18,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/src/rtl8372n.c
 +++ b/src/rtl8372n.c
-@@ -3057,6 +3057,24 @@ static int rtl8372n_setup_port(struct re
+@@ -3091,6 +3091,24 @@ static int rtl8372n_setup_port(struct re
  	return 0;
  }
  
@@ -43,7 +43,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static int rtl8372n_port_enable(struct dsa_switch *ds, int port,
  			       struct phy_device *phy)
  {
-@@ -3125,7 +3143,7 @@ static void rtl8372n_stats_update(struct
+@@ -3163,7 +3181,7 @@ static void rtl8372n_stats_update(struct
  	if (ret)
  		return;
  
@@ -52,7 +52,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	stats->rx_packets = cnt[RTL837X_MIB_ifInUcastPkts] +
  			    cnt[RTL837X_MIB_ifInMulticastPkts] +
-@@ -3152,7 +3170,7 @@ static void rtl8372n_stats_update(struct
+@@ -3190,7 +3208,7 @@ static void rtl8372n_stats_update(struct
  	stats->tx_window_errors = cnt[RTL837X_MIB_dot3StatsLateCollisions];
  	stats->tx_errors = stats->tx_aborted_errors + stats->tx_window_errors;
  
@@ -61,9 +61,9 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  static void rtl8372n_stats_poll(struct work_struct *work)
-@@ -3171,9 +3189,9 @@ static void rtl8372n_get_stats64(struct
- 	struct rtl8372n *chip_data = priv->chip_data;
- 	struct rtl8372n_port *p = &chip_data->ports[port];
+@@ -3212,38 +3230,35 @@ static void rtl8372n_get_stats64(struct
+ 	chip_data = priv->chip_data;
+ 	p = &chip_data->ports[port];
  
 -	spin_lock(&p->stats_lock);
 +	spin_lock_bh(&p->stats_lock);
@@ -73,10 +73,14 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  static void rtl8372n_stats_start(struct dsa_switch *ds)
-@@ -3182,13 +3200,14 @@ static void rtl8372n_stats_start(struct
- 	struct rtl8372n *chip_data = priv->chip_data;
+ {
+-	struct rtl8372n *chip_data;
+ 	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip_data = priv->chip_data;
  	struct dsa_port *dp;
  
+-	chip_data = priv->chip_data;
+-
 -	/* priv and index are set in rtl8372n_setup_port() */
 -	dsa_switch_for_each_available_port(dp, ds) {
 +	/* Initialize every port, including ports that may become unused. */
@@ -91,16 +95,21 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	}
  }
  
-@@ -3198,7 +3217,7 @@ static void rtl8372n_teardown(struct dsa
- 	struct rtl8372n *chip_data = priv->chip_data;
+ static void rtl8372n_teardown(struct dsa_switch *ds)
+ {
+-	struct rtl8372n *chip_data;
+ 	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip_data = priv->chip_data;
  	struct dsa_port *dp;
  
+-	chip_data = priv->chip_data;
+-
 -	dsa_switch_for_each_available_port(dp, ds)
 +	dsa_switch_for_each_port(dp, ds)
  		cancel_delayed_work_sync(&chip_data->ports[dp->index].mib_work);
  }
  
-@@ -3462,6 +3481,7 @@ static const struct dsa_switch_ops rtl83
+@@ -3510,6 +3525,7 @@ static const struct dsa_switch_ops rtl83
  	.get_eth_phy_stats = rtl8372n_get_phy_stats,
  	.get_eth_mac_stats = rtl8372n_get_mac_stats,
  	.get_eth_ctrl_stats = rtl8372n_get_ctrl_stats,

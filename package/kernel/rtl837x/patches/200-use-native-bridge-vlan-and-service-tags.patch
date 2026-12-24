@@ -1,5 +1,5 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Wed, 16 Dec 2026 19:49:11 +0800
+Date: Thu, 24 Dec 2026 20:50:05 +0800
 Subject: [PATCH] rtl837x: offload native bridges, customer VLANs and service tags
 
 Replace the legacy tag switching, STP, bridge and VLAN callbacks with
@@ -62,7 +62,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  rtl8372n_dsa-objs += rtl837x_mdio.o
 --- a/src/rtl8372n.c
 +++ b/src/rtl8372n.c
-@@ -512,16 +512,6 @@ static const struct rtl837x_chip_info rt
+@@ -514,16 +514,6 @@ static const struct rtl837x_chip_info rt
  	},
  };
  
@@ -79,7 +79,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static bool rtl837x_is_rtl8373n(struct realtek_priv *priv)
  {
  	struct rtl8372n *chip_data = priv->chip_data;
-@@ -671,167 +661,6 @@ static int rtl8372n_set_vlan_4k(struct r
+@@ -673,169 +663,6 @@ static int rtl8372n_set_vlan_4k(struct r
  	return 0;
  }
  
@@ -169,6 +169,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 -{
 -	enum rtl837x_frame_ingress accepted_frame, prev_accepted_frame;
 -	struct rtl8372n *chip_data = priv->chip_data;
+-	bool prev_pvid_enabled = chip_data->pvid_enabled[port];
 -	struct dsa_switch *ds = priv->ds;
 -	u32 configured_ports = 0;
 -	struct dsa_port *dp;
@@ -235,6 +236,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 -	}
 -
 -	(void)rtl837x_vlan_port_set_pvid(priv, port, prev_pvid);
+-	chip_data->pvid_enabled[port] = prev_pvid_enabled;
 -
 -undo_set_framefilter:
 -	if (prev_accepted_frame != accepted_frame)
@@ -247,7 +249,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static int rtl8372n_get_mib_counter(struct realtek_priv *priv,
  				    int port,
  		const struct rtl837x_mib_counter *mib,
-@@ -1236,377 +1065,56 @@ static int of_extra_init(struct dsa_swit
+@@ -1258,377 +1085,56 @@ static int of_extra_init(struct dsa_swit
  	return 0;
  }
  
@@ -638,7 +640,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  static int rtl8372n_port_set_isolation(struct realtek_priv *priv, int port,
-@@ -1615,20 +1123,6 @@ static int rtl8372n_port_set_isolation(s
+@@ -1637,20 +1143,6 @@ static int rtl8372n_port_set_isolation(s
  	return rtl837x_reg_write(priv, RTL837X_PORT_ISOLATION_REG(port), mask);
  }
  
@@ -659,7 +661,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static void rtl8372n_get_strings(struct dsa_switch *ds, int port, u32 stringset,
  				 uint8_t *data)
  {
-@@ -1779,108 +1273,6 @@ static void rtl8372n_get_ctrl_stats(stru
+@@ -1800,108 +1292,6 @@ static void rtl8372n_get_ctrl_stats(stru
  	mutex_unlock(&priv->mib_lock);
  }
  
@@ -768,7 +770,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  /*
   * We can utilize the TRAP functionality of the rtl8_4 tag to redirect BPDU
   * frames to the CPU. This process attaches an rtk8_4 DSA tag to the frames,
-@@ -1900,11 +1292,11 @@ undo_transparent:
+@@ -1921,11 +1311,11 @@ undo_transparent:
   * to the CPU and to no other port", whereas the member port mask of an L2
   * multicast entry can.
   */
@@ -782,7 +784,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	int ret;
  
  	entry.type = RTL837X_LUT_TYPE_L2_MC;
-@@ -1926,136 +1318,6 @@ static int rtl8372n_set_bpdu_l2mc_cpu_tr
+@@ -1947,136 +1337,6 @@ static int rtl8372n_set_bpdu_l2mc_cpu_tr
  	return rtl837x_lut_del(priv, entry.addr);
  }
  
@@ -919,7 +921,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static int rtl8372n_port_set_ucast_flood(struct realtek_priv *priv, int port,
  					 bool enable)
  {
-@@ -2166,124 +1428,6 @@ static int rtl8372n_port_bridge_flags(st
+@@ -2187,124 +1447,6 @@ static int rtl8372n_port_bridge_flags(st
  	return 0;
  }
  
@@ -1044,7 +1046,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static int rtl8372n_set_mac_eee(struct dsa_switch *ds, int port, struct ethtool_keee *eee)
  {
  	struct realtek_priv *priv = ds->priv;
-@@ -3198,6 +2342,10 @@ static void rtl8372n_teardown(struct dsa
+@@ -3239,6 +2381,10 @@ static void rtl8372n_teardown(struct dsa
  
  	dsa_switch_for_each_port(dp, ds)
  		cancel_delayed_work_sync(&chip_data->ports[dp->index].mib_work);
@@ -1055,7 +1057,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  // TODO: init chip based on rtl837x_chip_info
-@@ -3270,6 +2418,7 @@ static int rtl8372n_setup(struct dsa_swi
+@@ -3314,6 +2460,7 @@ static int rtl8372n_setup(struct dsa_swi
  	struct dsa_port *dp;
  	u16 phy_mask = 0;
  	u32 phy_enables = RTL837X_RESET_CTRL_GPHY_EN;
@@ -1063,7 +1065,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	int cpu_dp_cnt = 0;
  	int ret;
  
-@@ -3384,7 +2533,6 @@ static int rtl8372n_setup(struct dsa_swi
+@@ -3428,7 +2575,6 @@ static int rtl8372n_setup(struct dsa_swi
  		return ret;
  	}
  
@@ -1071,7 +1073,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	ds->assisted_learning_on_cpu_port = rtl837x_has_peer_tree(ds);
  
  	// Reset vlan table
-@@ -3392,55 +2540,24 @@ static int rtl8372n_setup(struct dsa_swi
+@@ -3436,55 +2582,24 @@ static int rtl8372n_setup(struct dsa_swi
  				     RTL837X_VLAN_CTRL_TABLE_RST_MASK, 1);
  	if (ret)
  		return ret;
@@ -1137,7 +1139,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	}
  
  	ret = rtl837x_lut_l2_flush_all(priv);
-@@ -3460,17 +2577,24 @@ static int rtl8372n_setup(struct dsa_swi
+@@ -3504,17 +2619,24 @@ static int rtl8372n_setup(struct dsa_swi
  	ret = rtl8372n_set_ageing_time(ds, 300 * MSEC_PER_SEC);
  	if (ret)
  		return ret;
@@ -1172,7 +1174,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	rtnl_unlock();
  	if (ret)
  		return ret;
-@@ -3482,7 +2606,6 @@ static int rtl8372n_setup(struct dsa_swi
+@@ -3526,7 +2648,6 @@ static int rtl8372n_setup(struct dsa_swi
  
  static const struct dsa_switch_ops rtl8372n_switch_ops_mdio = {
  	.get_tag_protocol = rtl8372n_get_tag_protocol,
@@ -1180,7 +1182,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	.setup = rtl8372n_setup,
  	.teardown = rtl8372n_teardown,
  
-@@ -3500,18 +2623,18 @@ static const struct dsa_switch_ops rtl83
+@@ -3544,18 +2665,18 @@ static const struct dsa_switch_ops rtl83
  	.port_enable = rtl8372n_port_enable,
  	.port_disable = rtl8372n_port_disable,
  
@@ -1205,7 +1207,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	.port_fdb_add  = rtl8372n_port_fdb_add,
  	.port_fdb_del  = rtl8372n_port_fdb_del,
-@@ -3520,8 +2643,8 @@ static const struct dsa_switch_ops rtl83
+@@ -3564,8 +2685,8 @@ static const struct dsa_switch_ops rtl83
  	.port_mdb_del  = rtl8372n_port_mdb_del,
  	.port_fast_age = rtl8372n_port_fast_age,
  
@@ -1216,7 +1218,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	.support_eee		= dsa_supports_eee,
  	.set_mac_eee		= rtl8372n_set_mac_eee,
-@@ -3543,7 +2666,7 @@ static const struct rtl837x_ops rtl8372n
+@@ -3587,7 +2708,7 @@ static const struct rtl837x_ops rtl8372n
  const struct rtl837x_variant rtl8372n_variant = {
  	.ds_ops_mdio = &rtl8372n_switch_ops_mdio,
  	.ops = &rtl8372n_ops,
@@ -1269,7 +1271,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	priv->ds->ageing_time_min = 14000;
  	priv->ds->ageing_time_max = 800000;
  
-@@ -293,11 +297,6 @@ static void rtl837x_mdio_remove(struct m
+@@ -297,11 +301,6 @@ static void rtl837x_mdio_remove(struct m
  
  	rtl837x_debug_proc_deinit(priv);
  

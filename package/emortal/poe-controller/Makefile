@@ -1,8 +1,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=poe-controller
-PKG_VERSION:=20261208
-PKG_RELEASE:=6
+PKG_VERSION:=20261224
+PKG_RELEASE:=4
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -32,6 +32,7 @@ define Package/poe-controller/install
 	$(INSTALL_DIR) $(1)/usr/sbin
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/poe-controller $(1)/usr/sbin/
 	$(INSTALL_DIR) $(1)/usr/share/poe-controller/boards $(1)/lib/firmware/realtek
+	$(INSTALL_DATA) ./root/etc/config/poe-controller $(1)/usr/share/poe-controller/defaults
 	$(INSTALL_DATA) ./files/boards/* $(1)/usr/share/poe-controller/boards/
 	$(INSTALL_DATA) ./files/firmware/* $(1)/lib/firmware/realtek/
 endef

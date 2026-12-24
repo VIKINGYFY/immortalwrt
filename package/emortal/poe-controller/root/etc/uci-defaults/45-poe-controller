@@ -1,15 +1,38 @@
 #!/bin/sh
+. /lib/functions.sh
 
-old=/etc/config/tmi-poe
-new=/etc/config/poe-controller
+dir=/etc/config
+old=$dir/tmi-poe
+new=$dir/poe-controller
+[ ! -s /tmp/.uci/poe-controller ] && [ ! -s /tmp/.uci/tmi-poe ] || exit 1
+work="$(mktemp -d "$dir/.poe.XXXXXX")" || exit 1
+trap 'rm -rf "$work"' EXIT
+source=$new
+if [ -s "$old" ] && { [ ! -s "$new" ] || cmp -s "$new" /usr/share/poe-controller/defaults; }; then
+	source=$old
+fi
+cp -p "$source" "$work/poe-controller" || exit 1
+UCI_CONFIG_DIR=$work
+uci -q -c "$work" show poe-controller >/dev/null || exit 1
+config_load poe-controller || exit 1
+[ "$CONFIG_main_TYPE" = poe ] || exit 1
 
-[ -s "$old" ] || exit 0
-if [ ! -s "$new" ] || cmp -s "$new" /rom/etc/config/poe-controller; then
-	uci -q show tmi-poe >/dev/null || exit 1
-	cp -p "$old" "$new" || exit 1
+disable_port() {
+	case "$1" in lan[0-9]) ;; *) exit 1 ;; esac
+	# The previous policy disabled a listed port even if its flag was 1.
+	uci -c "$work" -t "$work/delta" set "poe-controller.main.port_$1=0" || exit 1
+}
+
+if [ -n "${CONFIG_main_disabled_ports+x}" ]; then
+	[ -n "$CONFIG_main_disabled_ports_LENGTH" ] || exit 1
+	mkdir "$work/delta" || exit 1
+	config_list_foreach main disabled_ports disable_port
+	uci -c "$work" -t "$work/delta" delete poe-controller.main.disabled_ports || exit 1
+	uci -c "$work" -t "$work/delta" commit poe-controller || exit 1
 fi
-if [ -x /etc/init.d/tmi-poe ]; then
-	/etc/init.d/tmi-poe stop
-	/etc/init.d/tmi-poe disable
+if [ -s "$old" ] && [ -x /etc/init.d/tmi-poe ]; then
+	/etc/init.d/tmi-poe stop || exit 1
+	/etc/init.d/tmi-poe disable || exit 1
 fi
+cmp -s "$new" "$work/poe-controller" || mv "$work/poe-controller" "$new" || exit 1
 exit 0

@@ -1,5 +1,5 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Wed, 09 Dec 2026 17:45:37 +0800
+Date: Thu, 24 Dec 2026 16:50:55 +0800
 Subject: [PATCH] rtl837x: initialize PHY banks and shared SerDes
 
 Apply the model-specific PHY masks and port capabilities. Configure
@@ -78,7 +78,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	RTL837X_PORT_FEATURE_INTERNAL = BIT(3),
  };
  
-@@ -469,10 +466,10 @@ static const struct rtl837x_chip_info rt
+@@ -470,10 +467,10 @@ static const struct rtl837x_chip_info rt
  		.chip_model_id = RTL8373_MODEL_ID,
  		.chip_model_char1 = 14,
  		.port_feature = {
@@ -93,7 +93,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			[4] = RTL837X_PORT_FEATURE_PORT | RTL837X_PORT_FEATURE_INTERNAL,
  			[5] = RTL837X_PORT_FEATURE_PORT | RTL837X_PORT_FEATURE_INTERNAL,
  			[6] = RTL837X_PORT_FEATURE_PORT | RTL837X_PORT_FEATURE_INTERNAL,
-@@ -489,7 +486,7 @@ static const struct rtl837x_chip_info rt
+@@ -490,7 +487,7 @@ static const struct rtl837x_chip_info rt
  			[0] = RTL837X_PORT_FEATURE_PORT,
  			[1] = RTL837X_PORT_FEATURE_PORT,
  			[2] = RTL837X_PORT_FEATURE_PORT,
@@ -102,7 +102,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			[4] = RTL837X_PORT_FEATURE_PORT | RTL837X_PORT_FEATURE_INTERNAL,
  			[5] = RTL837X_PORT_FEATURE_PORT | RTL837X_PORT_FEATURE_INTERNAL,
  			[6] = RTL837X_PORT_FEATURE_PORT | RTL837X_PORT_FEATURE_INTERNAL,
-@@ -935,26 +932,12 @@ static void rtl8372n_sds_pcs_get_state(s
+@@ -938,26 +935,12 @@ static void rtl8372n_sds_pcs_get_state(s
  	}
  }
  
@@ -132,16 +132,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	dev_dbg(priv->dev, "[%s]PCS config serdes(%d) mode(%s) neg_mode(0x%x)\n", __func__,
  		sds_idx,
  			  phy_modes(interface), neg_mode);
-@@ -978,6 +961,8 @@ static int rtl8372n_sds_pcs_config(struc
- 
- 	ret = rtl837x_serdes_set_autoneg(priv, sds_idx,
- 					 interface, advertising, neg_mode);
-+	if (ret)
-+		return ret;
- 
- 	ret = rtl837x_serdes_on(priv, sds_idx);
- 	if (ret)
-@@ -993,18 +978,34 @@ static int rtl8372n_sds_pcs_config(struc
+@@ -998,22 +981,34 @@ static int rtl8372n_sds_pcs_config(struc
  	msleep(50);
  
  	switch (interface) {
@@ -151,12 +142,16 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	case PHY_INTERFACE_MODE_USXGMII:
  	case PHY_INTERFACE_MODE_10GBASER:
  		dev_dbg(priv->dev, "[%s]Reset Serdes RX R\n", __func__);
--		rtl837x_serdes_reset_10G(priv, PORT_TO_SERDES_IDX(port));
+-		ret = rtl837x_serdes_reset_10G(priv, PORT_TO_SERDES_IDX(port));
+-		if (ret)
+-			return ret;
 -		break;
 +		return rtl837x_serdes_reset_10G(priv, sds_idx);
  	default:
  		dev_dbg(priv->dev, "[%s]Reset Serdes RX X\n", __func__);
--		rtl837x_serdes_reset_XSG(priv, PORT_TO_SERDES_IDX(port));
+-		ret = rtl837x_serdes_reset_XSG(priv, PORT_TO_SERDES_IDX(port));
+-		if (ret)
+-			return ret;
 -		break;
 +		return rtl837x_serdes_reset_XSG(priv, sds_idx);
  	}
@@ -181,7 +176,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  static void rtl8372n_sds_pcs_link_up(struct phylink_pcs *pcs, unsigned int neg_mode,
-@@ -1041,7 +1042,10 @@ static const struct phylink_pcs_ops rtl8
+@@ -1054,7 +1049,10 @@ static const struct phylink_pcs_ops rtl8
  static void rtl8372n_phylink_get_caps(struct dsa_switch *ds, int port,
  				      struct phylink_config *config)
  {
@@ -193,7 +188,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		/* TODO: check whether 100BASEX and USXGMII are really wired
  		 * up on the SerDes ports
  		 */
-@@ -1062,7 +1066,10 @@ static void rtl8372n_phylink_get_caps(st
+@@ -1075,7 +1073,10 @@ static void rtl8372n_phylink_get_caps(st
  					   MAC_100 | MAC_10 |
  					   MAC_SYM_PAUSE | MAC_ASYM_PAUSE;
  	} else {
@@ -205,7 +200,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		config->mac_capabilities = MAC_2500FD | MAC_1000 | MAC_100 | MAC_10 |
  				    MAC_SYM_PAUSE | MAC_ASYM_PAUSE;
  	}
-@@ -1092,7 +1099,7 @@ static void rtl8372n_phylink_mac_config(
+@@ -1105,7 +1106,7 @@ static void rtl8372n_phylink_mac_config(
  
  	priv = dp->ds->priv;
  
@@ -214,7 +209,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		return;
  	dev_dbg(priv->dev,
  		"[%s]: port:%d interface:%s speed:%s duplex:%s advertising:%*pb pause:0x%x\n",
-@@ -1112,7 +1119,7 @@ static void rtl8372n_phylink_mac_link_do
+@@ -1125,7 +1126,7 @@ static void rtl8372n_phylink_mac_link_do
  
  	priv = dp->ds->priv;
  
@@ -223,7 +218,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		return;
  
  	dev_dbg(priv->dev, "[%s]: port:%d interface:%s\n", __func__,
-@@ -1129,7 +1136,7 @@ static void rtl8372n_phylink_mac_link_up
+@@ -1142,7 +1143,7 @@ static void rtl8372n_phylink_mac_link_up
  
  	priv = dp->ds->priv;
  
@@ -232,7 +227,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		return;
  	dev_dbg(priv->dev,
  		"[%s]: port:%d mode:%s speed:%s duplex:%s tx_pause:%d rx_pause:%d\n", __func__,
-@@ -2648,8 +2655,9 @@ static int rtl8372n_mdiobus_map_ports(st
+@@ -2661,8 +2662,9 @@ static int rtl8372n_mdiobus_map_ports(st
  			phy_mdio_dn = NULL;
  		}
  
@@ -244,7 +239,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		    (!phy_dn || !phy_mdio_dn ||
  		     phy_mdio_dn != mdio_dn ||
  		     phy_addr != dp->index)) {
-@@ -2658,7 +2666,7 @@ static int rtl8372n_mdiobus_map_ports(st
+@@ -2671,7 +2673,7 @@ static int rtl8372n_mdiobus_map_ports(st
  			if (phy_mdio_dn)
  				of_node_put(phy_mdio_dn);
  			dev_err(priv->dev,
@@ -253,12 +248,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  				dp->index, phy_addr);
  			ret = -ENODEV;
  			goto out;
-@@ -2764,15 +2772,10 @@ static int rtl8372n_mdio_phy_write_c45(s
- static int rtl8372n_setup_mdio(struct realtek_priv *priv)
- {
- 	struct device_node *mdio_dn;
--	struct dsa_switch *ds = priv->ds;
- 	struct mii_bus *bus;
+@@ -2793,10 +2795,6 @@ static int rtl8372n_setup_mdio(struct re
  	static int idx;
  	int ret = 0;
  
@@ -269,17 +259,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	mdio_dn = of_get_child_by_name(priv->dev->of_node, "mdio");
  
  	if (!mdio_dn || !of_device_is_available(mdio_dn)) {
-@@ -2787,9 +2790,6 @@ static int rtl8372n_setup_mdio(struct re
- 		goto out;
- 	}
- 
--	if (!mdio_dn)
--		ds->user_mii_bus = bus;
--
- 	bus->priv = priv;
- 	bus->name = KBUILD_MODNAME "-mdio";
- 	snprintf(bus->id, MII_BUS_ID_SIZE, KBUILD_MODNAME "-%d", idx++);
-@@ -2927,6 +2927,9 @@ static int rtl8372n_setup_port(struct re
+@@ -2948,6 +2946,9 @@ static int rtl8372n_setup_port(struct re
  	if (chip_info->port_feature[port] == RTL837X_PORT_FEATURE_NONEXIST)
  		return 0;
  
@@ -289,7 +269,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (of_get_phy_mode(dn, &mode)) {
  		dev_warn(priv->dev,
  			 "Failed to get port(%d) phy-mode, Use PHY_INTERFACE_MODE_INTERNAL by default",
-@@ -2938,50 +2941,33 @@ static int rtl8372n_setup_port(struct re
+@@ -2959,50 +2960,33 @@ static int rtl8372n_setup_port(struct re
  	if (mode != PHY_INTERFACE_MODE_INTERNAL) {
  		if (chip_info->port_feature[port] & RTL837X_PORT_FEATURE_SERDES)
  			port_type = RTL837X_SMI_MAC_TYPE_SERDES;
@@ -356,7 +336,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	ret = regmap_clear_bits(priv->map, RTL837X_MAC_FORCE_MODE_REG(port),
  				RTL837X_MAC_FORCE_MODE_FORCE_LINK_MASK);
  	if (ret)
-@@ -3025,6 +3011,34 @@ static int rtl8372n_setup_port(struct re
+@@ -3046,6 +3030,34 @@ static int rtl8372n_setup_port(struct re
  	return 0;
  }
  
@@ -390,8 +370,8 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +
  static void rtl8372n_stats_update(struct realtek_priv *priv, int port)
  {
- 	static const int idx[] = {
-@@ -3143,22 +3157,66 @@ static void rtl8372n_teardown(struct dsa
+ 	struct rtnl_link_stats64 *stats;
+@@ -3175,19 +3187,66 @@ static void rtl8372n_teardown(struct dsa
  }
  
  // TODO: init chip based on rtl837x_chip_info
@@ -430,7 +410,6 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +
  static int rtl8372n_setup(struct dsa_switch *ds)
  {
--	struct rtl8372n *chip_data;
  	struct realtek_priv *priv = ds->priv;
 +	bool rtl8373n = rtl837x_is_rtl8373n(priv);
  	struct dsa_port *dp;
@@ -439,9 +418,8 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	int cpu_dp_cnt = 0;
  	int ret;
  
--	chip_data = priv->chip_data;
- 
 -	dsa_switch_for_each_port(dp, ds) {
++
 +	dsa_switch_for_each_available_port(dp, ds) {
  		if (dsa_port_is_dsa(dp)) {
  			dev_err(priv->dev, "Cascading (DSA link) not supported\n");
@@ -461,7 +439,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		if (dsa_port_is_cpu(dp)) {
  			cpu_dp_cnt++;
  			// TODO: multi CPU port support
-@@ -3223,6 +3281,30 @@ static int rtl8372n_setup(struct dsa_swi
+@@ -3252,6 +3311,30 @@ static int rtl8372n_setup(struct dsa_swi
  			return ret;
  	}
  
@@ -492,7 +470,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	ret = rtl8372n_setup_mdio(priv);
  	if (ret) {
  		dev_err(priv->dev, "rtl8372n_setup_mdio Fail, error:%d\n", ret);
-@@ -3334,6 +3416,8 @@ static const struct dsa_switch_ops rtl83
+@@ -3363,6 +3446,8 @@ static const struct dsa_switch_ops rtl83
  	.get_eth_phy_stats = rtl8372n_get_phy_stats,
  	.get_eth_mac_stats = rtl8372n_get_mac_stats,
  	.get_eth_ctrl_stats = rtl8372n_get_ctrl_stats,
@@ -693,16 +671,16 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +}
 --- a/src/rtl837x_serdes.c
 +++ b/src/rtl837x_serdes.c
-@@ -3,6 +3,8 @@
+@@ -2,6 +2,8 @@
+ /*
   * Copyright (C) 2025 StarField Xu <air_jinkela@163.com>
   */
- 
 +#include <linux/iopoll.h>
 +
  #include "rtl837x.h"
  #include "rtl837x_serdes.h"
  
-@@ -483,6 +485,68 @@ do_reset:
+@@ -478,6 +480,68 @@ do_reset:
  	return 0;
  }
  
@@ -771,7 +749,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  int rtl837x_serdes_reset_10G(struct realtek_priv *priv, u8 sds_idx)
  {
  	/* nsq: noise squelch, hi_ber: high bit error rate */
-@@ -548,39 +612,7 @@ int rtl837x_serdes_reset_10G(struct real
+@@ -543,39 +607,7 @@ int rtl837x_serdes_reset_10G(struct real
  	return 0;
  
  do_reset:

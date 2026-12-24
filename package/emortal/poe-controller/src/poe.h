@@ -24,7 +24,8 @@ struct poe_board {
 	uint8_t port_map[POE_MAX_PORTS]; /* LAN number -> one-based PSE channel */
 	unsigned int first_port;
 	const struct poe_backend *backend;
-	char led_mask_path[256];
+	char link_led[16];
+	char power_led[16];
 	char reset_chip[32];
 	char reset_line[32];
 	char firmware[256];

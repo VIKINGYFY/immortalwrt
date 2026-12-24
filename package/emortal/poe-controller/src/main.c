@@ -172,33 +172,12 @@ static int open_bus(const struct poe_board *board, struct poe_io *io)
 	return fd;
 }
 
-static int load_flag(struct uci_context *ctx, struct uci_section *section,
-		     const char *name, bool *value)
-{
-	const struct uci_option *option = uci_lookup_option(ctx, section, name);
-	const char *s;
-
-	if (!option)
-		return 0;
-	if (option->type != UCI_TYPE_STRING)
-		return -EINVAL;
-	s = option->v.string;
-	if (strcmp(s, "0") && strcmp(s, "1"))
-		return -EINVAL;
-	*value = *s == '1';
-	return 0;
-}
-
 static int load_policy(const struct poe_board *board, struct poe_policy *policy)
 {
 	struct uci_context *ctx = uci_alloc_context();
 	struct uci_package *package = NULL;
 	struct uci_section *section;
-	struct uci_option *disabled;
 	struct uci_element *element;
-	const char *s;
-	char port_option[24];
-	unsigned int port;
 	int ret = -EINVAL;
 
 	if (!ctx)
@@ -213,39 +192,35 @@ static int load_policy(const struct poe_board *board, struct poe_policy *policy)
 		.enabled = true,
 		.class4plus = true,
 	};
-	if (load_flag(ctx, section, "enabled", &policy->enabled) ||
-	    load_flag(ctx, section, "class4plus", &policy->class4plus) ||
-	    load_flag(ctx, section, "debug", &policy->debug))
-		goto out;
-	/* Per-LAN options are the LuCI-facing form. Missing options retain the
-	 * historical default of enabled, so existing UCI files migrate safely. */
-	for (port = 0; port < board->ports; port++) {
-		bool enabled = true;
+	uci_foreach_element(&section->options, element) {
+		const struct uci_option *option = uci_to_option(element);
+		const char *key = element->name;
+		unsigned int port;
+		bool enabled;
 
-		snprintf(port_option, sizeof(port_option), "port_lan%u", port + board->first_port);
-		if (load_flag(ctx, section, port_option, &enabled))
+		if (option->type != UCI_TYPE_STRING ||
+		    (strcmp(option->v.string, "0") && strcmp(option->v.string, "1")))
 			goto out;
-		if (!enabled)
-			policy->mask &= ~(1U << (board->port_map[port] - 1));
-	}
-	disabled = uci_lookup_option(ctx, section, "disabled_ports");
-	if (disabled) {
-		if (disabled->type != UCI_TYPE_LIST)
-			goto out;
-		uci_foreach_element(&disabled->v.list, element) {
-			s = element->name;
-			if (strlen(s) != 4 || memcmp(s, "lan", 3) ||
-			    s[3] < '0' + (int)board->first_port || s[3] > '9')
+		enabled = option->v.string[0] == '1';
+		if (!strcmp(key, "enabled"))
+			policy->enabled = enabled;
+		else if (!strcmp(key, "debug"))
+			policy->debug = enabled;
+		else if (!strcmp(key, "class4plus"))
+			policy->class4plus = enabled;
+		else {
+			if (strncmp(key, "port_lan", 8) || key[8] < '0' || key[8] > '9' || key[9])
 				goto out;
-			port = s[3] - '0' - board->first_port;
+			port = key[8] - '0' - board->first_port;
 			if (port >= board->ports)
 				goto out;
-			policy->mask &= ~(1U << (board->port_map[port] - 1));
+			if (!enabled)
+				policy->mask &= ~(1U << (board->port_map[port] - 1));
 		}
 	}
 	if (!policy->enabled)
 		policy->mask = 0;
-	ret = policy->mask & ~poe_board_mask(board) ? -EINVAL : 0;
+	ret = 0;
 out:
 	uci_free_context(ctx);
 	return ret;
@@ -584,21 +559,75 @@ static int reload_policy(struct poe_io *io, const struct poe_board *board,
 	return 0;
 }
 
-static int update_led_mask(const char *path, uint8_t mask)
-{
-	char value[8];
-	int fd, ret, len;
+enum port_led { LED_UNKNOWN, LED_LINK, LED_POWER, LED_FAILED };
 
-	if (!*path)
-		return 0;
+static int led_write(unsigned int port, const char *color, const char *attr,
+		     const char *value)
+{
+	char path[96];
+	size_t len = strlen(value);
+	ssize_t n;
+	int fd, ret;
+
+	snprintf(path, sizeof(path), "/sys/class/leds/lan%u:%s:lan-%u/%s",
+		 port, color, port, attr);
 	fd = open(path, O_WRONLY | O_CLOEXEC);
 	if (fd < 0)
 		return -errno;
-	len = snprintf(value, sizeof(value), "%u\n", mask);
-	ret = write(fd, value, len);
-	ret = ret == len ? 0 : ret < 0 ? -errno : -EIO;
+	n = write(fd, value, len);
+	ret = n < 0 ? -errno : (size_t)n == len ? 0 : -EIO;
 	close(fd);
 	return ret;
+}
+
+static int select_port_led(const struct poe_board *board, unsigned int port, bool powered)
+{
+	const char *active = powered ? board->power_led : board->link_led;
+	const char *inactive = powered ? board->link_led : board->power_led;
+	char device[16];
+	const struct {
+		const char *color, *attr, *value;
+	} settings[] = {
+		/* Zero brightness also detaches the old trigger. */
+		{ inactive, "brightness", "0" },
+		{ active, "trigger", "netdev" },
+		{ active, "device_name", device },
+		{ active, "link", "1" },
+		{ active, "rx", "1" },
+		{ active, "tx", "1" },
+	};
+
+	snprintf(device, sizeof(device), "lan%u", port);
+	for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); i++) {
+		int ret = led_write(port, settings[i].color, settings[i].attr, settings[i].value);
+
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static void update_port_leds(const struct poe_board *board, enum port_led *leds, uint8_t powered)
+{
+	if (!board->power_led[0])
+		return;
+
+	for (unsigned int i = 0; i < board->ports; i++) {
+		unsigned int port = board->first_port + i;
+		uint8_t bit = 1U << (board->port_map[i] - 1);
+		enum port_led next = powered & bit ? LED_POWER : LED_LINK;
+		int ret;
+
+		if (leds[i] == next)
+			continue;
+
+		ret = select_port_led(board, port, next == LED_POWER);
+		if (ret && leds[i] != LED_FAILED)
+			poe_log_message(LOG_WARNING, "LAN%u LED update failed: %s", port, strerror(-ret));
+		if (!ret && leds[i] == LED_FAILED)
+			poe_log_message(LOG_NOTICE, "LAN%u LED control restored", port);
+		leds[i] = ret ? LED_FAILED : next;
+	}
 }
 
 int main(int argc, char **argv)
@@ -620,7 +649,7 @@ int main(int argc, char **argv)
 	bool status_debug, status_json, configured = false, init_failed = false;
 	const char *status_error = NULL;
 	const char *phase = "initialization";
-	int led_mask = -1;
+	enum port_led leds[POE_MAX_PORTS] = { LED_UNKNOWN };
 	int owner = -1, lock = -1, ret = 0, cleanup = 0, errors = 0, last_ret = 0;
 
 	/* Log maintenance must not probe, reset or change the PoE controller. */
@@ -753,18 +782,12 @@ int main(int argc, char **argv)
 			if (errors)
 				poe_log_message(LOG_NOTICE, "status communication recovered after %d failed samples", errors);
 			errors = 0;
-			uint8_t next_mask = status.powered & status.good;
-			int led_ret;
 
 			backend->log_status(board, &log, &status, debug_logging);
 			ret = backend->check(&io, board, &policy, &status, &power);
 			if (ret)
 				goto out;
-			if (led_mask != next_mask) {
-				led_ret = update_led_mask(board->led_mask_path, next_mask);
-				if (!led_ret)
-					led_mask = next_mask;
-			}
+			update_port_leds(board, leds, status.powered & status.good);
 		}
 		if (!reloading && !stopping)
 			poll(NULL, 0, 2000);
@@ -790,7 +813,7 @@ out:
 			cleanup_io.stage = "shutdown-modes";
 			cleanup = backend->stop(&cleanup_io, board);
 		}
-		update_led_mask(board->led_mask_path, 0);
+		update_port_leds(board, leds, 0);
 		if (!cleanup && backend->ports_off) {
 			backend->ports_off(&io, board, &log, poe_board_mask(board),
 					  ret ? "controller-failure" : "service-stopped");
