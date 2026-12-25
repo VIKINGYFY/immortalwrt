@@ -1,0 +1,84 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Fri, 25 Dec 2026 09:39:35 +0800
+Subject: [PATCH] wifi: ath11k: program 6 GHz AP power spectral density
+
+A QCN9074 AP can report zero channel power after a country switch.
+The station TPC path uses the peer power envelope and does not run
+for APs. Send the indoor AP regulatory power table after vdev setup
+on firmware advertising extended TPC support.
+
+Use the current channel definition, the PSD of each enabled 20 MHz
+subchannel and the lowest applicable EIRP limit. Do not reuse station
+TPE state or replace the firmware power statistic.
+
+Reference: QSDK wlan-open 8268dda48c8ee79e2fca857b5f16f8c2d2fa642e
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -7671,6 +7671,55 @@ static void ath11k_mac_op_remove_chanctx
+ 	mutex_unlock(&ar->conf_mutex);
+ }
+ 
++static void ath11k_mac_set_ap_tpc(struct ath11k_vif *arvif,
++				  const struct cfg80211_chan_def *chandef)
++{
++	struct ath11k *ar = arvif->ar;
++	struct ath11k_reg_tpc_power_info tpc = {};
++	enum ieee80211_ap_reg_power type = arvif->vif->bss_conf.power_type;
++	struct ieee80211_channel *chan;
++	int width, freq, i, eirp;
++
++	if (arvif->vif->type != NL80211_IFTYPE_AP ||
++	    chandef->chan->band != NL80211_BAND_6GHZ ||
++	    !ath11k_wmi_supports_6ghz_cc_ext(ar) ||
++	    !test_bit(WMI_TLV_SERVICE_EXT_TPC_REG_SUPPORT, ar->ab->wmi_ab.svc_map))
++		return;
++
++	/* The AP regulatory domain uses the indoor rules. Only send a
++	 * complete PSD table for a contiguous channel in that domain.
++	 */
++	if ((type != IEEE80211_REG_UNSET_AP && type != IEEE80211_REG_LPI_AP) ||
++	    chandef->width == NL80211_CHAN_WIDTH_80P80)
++		return;
++
++	width = cfg80211_chandef_get_width(chandef);
++	if (width < 20 || width % 20 || width / 20 > ATH11K_NUM_PWR_LEVELS)
++		return;
++
++	tpc.is_psd_power = true;
++	tpc.ap_power_type = WMI_REG_INDOOR_AP;
++	tpc.num_pwr_levels = width / 20;
++	eirp = chandef->chan->max_power;
++	freq = chandef->center_freq1 - width / 2 + 10;
++	for (i = 0; i < tpc.num_pwr_levels; i++, freq += 20) {
++		chan = ieee80211_get_channel(ar->hw->wiphy, freq);
++		if (!chan || (chan->flags & IEEE80211_CHAN_DISABLED) ||
++		    !(chan->flags & IEEE80211_CHAN_PSD))
++			return;
++
++		eirp = min(eirp, min(chan->max_power, chan->max_reg_power));
++		tpc.chan_power_info[i].chan_cfreq = freq;
++		tpc.chan_power_info[i].tx_power = chan->psd;
++	}
++
++	if (eirp < 0 || eirp > S8_MAX)
++		return;
++
++	tpc.eirp_power = eirp;
++	ath11k_wmi_send_vdev_set_tpc_power(ar, arvif->vdev_id, &tpc);
++}
++
+ static int
+ ath11k_mac_vdev_start_restart(struct ath11k_vif *arvif,
+ 			      struct ieee80211_chanctx_conf *ctx,
+@@ -7762,6 +7811,8 @@ ath11k_mac_vdev_start_restart(struct ath
+ 		ath11k_mac_fill_reg_tpc_info(ar, arvif->vif, &arvif->chanctx);
+ 		ath11k_wmi_send_vdev_set_tpc_power(ar, arvif->vdev_id,
+ 						   &arvif->reg_tpc_info);
++	} else {
++		ath11k_mac_set_ap_tpc(arvif, chandef);
+ 	}
+ 
+ 	if (!restart)
