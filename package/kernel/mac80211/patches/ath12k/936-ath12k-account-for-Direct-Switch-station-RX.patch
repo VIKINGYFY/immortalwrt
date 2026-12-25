@@ -1,0 +1,96 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Fri, 25 Dec 2026 12:36:23 +0800
+Subject: [PATCH] wifi: ath12k: account for Direct Switch station RX
+
+Account for completed QCN9274 RX buffers before recycling them. Read
+the MSDU length, TID and rate from the DMA-synchronised descriptor.
+Match the source peer and Ethernet address under RCU so a stale
+completion cannot charge an unrelated station reusing the peer ID.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
+@@ -521,14 +521,68 @@
+ 		atomic64_add(recycled, &ds->rx_recycled);
+ }
+ 
++/* The PPE completion is the only CPU visit for a directly forwarded MSDU.
++ * Read the descriptor while the buffer is ours, before returning it to REO.
++ */
++static void ath12k_ds_rx_stats(struct ath12k_pdev_dp *pdev,
++			       struct ath12k_dp *owner, struct sk_buff *skb)
++{
++	struct ieee80211_rx_status status = {};
++	struct hal_rx_desc_data info = { .rx_status = &status };
++	struct hal_rx_desc *desc = (void *)skb->data;
++	struct ath12k_dp_link_peer *peer;
++	struct ieee80211_sta *sta;
++	dma_addr_t addr = ATH12K_SKB_RXCB(skb)->paddr;
++	unsigned int size = skb_end_pointer(skb) - skb->data;
++	unsigned int offset;
++	u16 peer_id;
++
++	if (size < owner->hal->hal_desc_sz)
++		return;
++
++	dma_sync_single_for_cpu(owner->dev, addr, size, DMA_BIDIRECTIONAL);
++	ath12k_dp_extract_rx_desc_data(owner->hal, &info, desc, desc);
++	offset = owner->hal->hal_desc_sz + info.l3_pad_bytes;
++	if (!info.msdu_done || info.err_bitmap || info.msdu_len < ETH_HLEN ||
++	    offset + info.msdu_len > size)
++		goto out;
++
++	/* MPDU_START need not be repeated on A-MSDU continuations. Use
++	 * MSDU_END and check the source address against peer ID reuse.
++	 */
++	if (ath12k_wifi7_ds_hw1_compat(owner->ab))
++		peer_id = le16_to_cpu(desc->u.qcn9274.msdu_end.sa_sw_peer_id);
++	else
++		peer_id = le16_to_cpu(desc->u.qcn9274_compact.msdu_end.sa_sw_peer_id);
++
++	peer = ath12k_dp_link_peer_find_by_peerid(pdev, peer_id);
++	if (!peer || peer->peer_id != peer_id || peer->mlo ||
++	    !READ_ONCE(peer->is_authorized) ||
++	    !ether_addr_equal_unaligned(peer->addr, skb->data + offset + ETH_ALEN))
++		goto out;
++
++	sta = READ_ONCE(peer->sta);
++	if (!sta)
++		goto out;
++
++	ath12k_dp_rx_h_ppdu(pdev, &info);
++	ieee80211_sta_rx_offload(sta, &status, info.msdu_len, info.tid);
++out:
++	dma_sync_single_for_device(owner->dev, addr, size, DMA_BIDIRECTIONAL);
++}
++
+ static void ath12k_ds_release(void *priv, const u64 *cookies, unsigned int count)
+ {
+ 	struct ath12k_ds *ds = priv;
+ 	struct ath12k_rx_desc_info *rx;
++	struct ath12k_pdev_dp *pdev;
+ 	struct ath12k_dp *owner;
+ 	unsigned long flags;
+ 	unsigned int i;
+ 
++	/* QCN9274 has one pdev per Direct Switch instance. */
++	rcu_read_lock();
++	pdev = ath12k_dp_to_pdev_dp(ds->dp, 0);
+ 	spin_lock_irqsave(&ds->rx_lock, flags);
+ 	for (i = 0; i < count; i++) {
+ 		rx = ath12k_ds_rx_cookie(ds, cookies[i], &owner);
+@@ -540,10 +594,13 @@
+ 			WRITE_ONCE(ds->faulted, true);
+ 			continue;
+ 		}
++		if (pdev)
++			ath12k_ds_rx_stats(pdev, owner, rx->skb);
+ 		rx->ds_pending = true;
+ 		list_add_tail(&rx->list, &ds->pending_rx[owner->ab->device_id]);
+ 	}
+ 	spin_unlock_irqrestore(&ds->rx_lock, flags);
++	rcu_read_unlock();
+ 	ath12k_ds_flush_rx(ds);
+ 	if (READ_ONCE(ds->faulted))
+ 		ath12k_ds_fault(ds);
