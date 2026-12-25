@@ -64,6 +64,12 @@ function get_channel_frequency(band, channel) {
 	}
 }
 
+function set_txpower(scope, name, power) {
+	let args = power == null ? [ 'auto' ] : [ 'fixed', '' + int(power) * 100 ];
+	if (system([ 'iw', scope, name, 'set', 'txpower', ...args ]))
+		log(`Failed to set transmit power on ${name}`);
+}
+
 function setup_phy(phy, config, data) {
 	set_default(config, 'rxantenna', 0xffffffff);
 	set_default(config, 'txantenna', 0xffffffff);
@@ -86,18 +92,14 @@ function setup_phy(phy, config, data) {
 		rxantenna: config.rxantenna
 	});
 
-	if (config.txpower != null)
-		config.txpower = 'fixed ' + config.txpower + '00';
-	else
-		config.txpower = 'auto';
-
 	log(`Configuring '${phy}' distance: ${config.distance}`);
 	if (antenna_changed) {
 		log(`Setting antenna for '${phy}' txantenna: ${config.txantenna}, rxantenna: ${config.rxantenna}`);
 		system(`iw phy ${phy} set antenna ${config.txantenna} ${config.rxantenna} >/dev/null 2>&1`);
 	}
 	system(`iw phy ${phy} set distance ${config.distance} >/dev/null 2>&1`);
-	system(`iw phy ${phy} set txpower ${config.txpower} >/dev/null 2>&1`);
+	if (config.radio == null || config.radio < 0)
+		set_txpower('phy', phy, config.txpower);
 
 	if (config.frag)
 		system(`iw phy ${phy} set frag ${config.frag}`);
@@ -380,6 +382,17 @@ function setup() {
 
 	if (length(supplicant_data) > 0)
 		supplicant.start(data);
+
+	// A phy-wide setting also changes the other radios on this wiphy.
+	// Apply each radio's limit once its interfaces have been created.
+	if (data.phy_suffix) {
+		let phy_path = fs.realpath(`/sys/class/ieee80211/${data.phy}`);
+		for (let _, vif in data.interfaces) {
+			for (let name in [ vif.config.ifname, vif.config.owe_transition_ifname ])
+				if (name && phy_path && fs.realpath(`/sys/class/net/${name}/phy80211`) == phy_path)
+					set_txpower('dev', name, config.txpower);
+		}
+	}
 
 	netifd.set_up();
 
