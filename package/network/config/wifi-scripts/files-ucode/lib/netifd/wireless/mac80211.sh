@@ -87,6 +87,7 @@ function setup_phy(phy, config, data) {
 	netifd.set_data({
 		phy,
 		radio: config.radio,
+		country: config.country_code,
 		channel_plan: config.channel_plan,
 		txantenna: config.txantenna,
 		rxantenna: config.rxantenna
@@ -217,6 +218,10 @@ function setup() {
 	let country = uc(config.country_code || '');
 	let effective = country ? wiphy_country(data.phy) : null;
 	let change_country = country && effective != country;
+	// Another radio may have switched the shared wiphy before this setup.
+	// A matching live domain alone does not validate the previous AP.
+	let retain_ap = !change_country && (!data.phy_suffix ||
+		(country && data.data?.country == country));
 	if (config.band == '6g' && has_ap && !match(country, /^[A-Z]{2}$/)) {
 		netifd.setup_failed('REGULATORY_COUNTRY_REQUIRED', true);
 		return 1;
@@ -247,8 +252,7 @@ function setup() {
 		phy = wiphy_info(data.phy);
 		let plan = ap_channel_plan(phy, wiphy_band(phy, config.band), config);
 		if (plan.error) {
-			// A different domain may have invalidated the previous AP channel.
-			netifd.setup_failed(plan.error, !change_country);
+			netifd.setup_failed(plan.error, retain_ap);
 			return 1;
 		}
 		if (dfs_idle_upgrade_allowed(config))
@@ -319,7 +323,7 @@ function setup() {
 	let ap = fs.access('/usr/sbin/hostapd', 'x') ? hostapd.prepare(data, phy) : { error: 'HOSTAPD_NOT_FOUND' };
 	let partial = ap.error == 'AP_NO_VALID_BSS' && !ap_only && !data.running;
 	if (has_ap && ap.error && !partial) {
-		netifd.setup_failed(ap.error, !change_country);
+		netifd.setup_failed(ap.error, retain_ap);
 		return 1;
 	}
 
