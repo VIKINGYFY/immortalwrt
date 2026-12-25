@@ -215,6 +215,26 @@ function invalid_wireless_plan(sid, pending) {
 	const live = ubus.call('network.wireless', 'status', {});
 	const radio_utils = import('wifi.utils');
 	const channels = import('wifi.channels');
+
+	// A regulatory request affects every radio on the same wiphy. Check
+	// the complete draft, including unchanged peers and fixed channels.
+	let domains = {};
+	for (let name, radio in config) {
+		if (radio['.type'] != 'wifi-device' || radio.type != 'mac80211' || +radio.disabled ||
+		    radio.radio == null || +radio.radio < 0)
+			continue;
+		let phy = live?.[name]?.phy || radio_utils.resolve_radio(radio).phy;
+		if (!phy)
+			continue;
+		domains[phy] ??= {};
+		domains[phy][name] = uc(radio.country || radio.country_code || '');
+	}
+	for (let phy, radios in domains) {
+		let names = keys(radios);
+		if (length(uniq(values(radios))) > 1 && length(filter(names, name => touched[name])))
+			return `${phy} (${join(', ', names)}): ${_('Select the same country code for all bands sharing this wireless device.')}`;
+	}
+
 	for (let name in keys(touched)) {
 		let radio = config?.[name];
 		if (radio?.['.type'] != 'wifi-device' || radio.type != 'mac80211' || +radio.disabled ||
