@@ -114,13 +114,32 @@ collect_zone_networks() {
 	[ "$name" = wan ] && zone="$1"
 }
 
+collect_dhcp_pool() {
+	local interface ignore
+	config_get interface "$1" interface
+	append pools "$interface"
+	[ "$1" = wan ] && [ "$interface" = wan ] || return 0
+	config_get ignore "$1" ignore
+	[ "$ignore" = 1 ] && echo "delete dhcp.wan"
+}
+
 wan_default_commands() {
-	local name interface ignore zone members assigned pools section uplinks="$*"
+	local name zone members count assigned pools uplinks="$*"
 	. /lib/functions.sh
 	if [ -s /etc/config/firewall ] && config_load firewall; then
 		config_foreach collect_zone_networks zone
 		if [ -n "$zone" ]; then
 			config_get members "$zone" network
+			config_get count "$zone" network_LENGTH
+			# del_list cannot remove individual names from a scalar option.
+			if [ -n "$members" ] && [ -z "$count" ]; then
+				echo "delete firewall.$zone.network"
+				for name in $members; do
+					case "$name" in wan|wan6) list_contains uplinks "$name" || continue;; esac
+					echo "add_list firewall.$zone.network='$name'"
+				done
+				members=
+			fi
 			for name in wan wan6; do
 				list_contains uplinks "$name" && continue
 				list_contains members "$name" && echo "del_list firewall.$zone.network=$name"
@@ -132,13 +151,7 @@ wan_default_commands() {
 	fi
 	[ -s /etc/config/dhcp ] || return 0
 	config_load dhcp || return 1
-	config_get interface wan interface
-	config_get ignore wan ignore
-	[ "$interface" = wan ] && [ "$ignore" = 1 ] && echo "delete dhcp.wan"
-	for section in $CONFIG_SECTIONS; do
-		config_get interface "$section" interface
-		[ -n "$interface" ] && append pools "$interface"
-	done
+	config_foreach collect_dhcp_pool dhcp
 	for name in "$@"; do
 		list_contains CONFIG_SECTIONS "$name" && continue
 		list_contains pools "$name" && continue
