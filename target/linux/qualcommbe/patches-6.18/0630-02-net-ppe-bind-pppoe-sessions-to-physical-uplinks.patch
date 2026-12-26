@@ -1,9 +1,12 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Thu, 24 Dec 2026 12:59:42 +0800
-Subject: [PATCH] net: ppe: bind PPPoE sessions to physical uplinks
+Date: Sat, 26 Dec 2026 22:59:19 +0800
+Subject: [PATCH] net: ppe: bind PPPoE sessions only on supported uplinks
 
-Keep session references valid for the associated physical port and
-retire stale mappings on disconnect.
+Bind PPPoE sessions to their physical port and retire stale mappings
+on disconnect. Global PPP notifications also reach this driver for
+software endpoints. Treat an unsupported forward path as a normal
+software fallback before acquiring any session resources. Preserve
+errors from session management and hardware teardown.
 
 Split from:
   0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
@@ -424,7 +427,8 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	ret = ppe_ft_pppoe_path(ppp_dev, &topo);
  	if (ret)
- 		return ret;
+-		return ret;
++		return ret == -EOPNOTSUPP ? 0 : ret;
  
  	mutex_lock(&ft->lock);
 -	if (topo.vid >= 0) {
