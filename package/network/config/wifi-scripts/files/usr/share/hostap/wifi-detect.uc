@@ -3,7 +3,7 @@
 import { readfile, writefile, realpath, glob, basename, unlink, open, rename } from "fs";
 import { is_equal } from "/usr/share/hostap/common.uc";
 import { freq_to_channel, freq_range_match, usable_channel_blocks, band_capabilities } from "wifi.channels";
-import { radio_layout } from 'wifi.utils';
+import { indexed_phy_path, radio_layout } from 'wifi.utils';
 let nl = require("nl80211");
 
 let base_file = "/etc/board-base.json";
@@ -28,14 +28,9 @@ function phy_path(name) {
 	devpath = replace(devpath, /^\/sys\/devices\//, "");
 	if (match(devpath, /^platform\/.*\/pci/))
 		devpath = replace(devpath, /^platform\//, "");
-	// An integrated device can expose its second pdev before the first.
 	let slots = board_data.wlan?.defaults?.radio_slots;
-	if (slots && index(slots, devpath + "+1") >= 0) {
-		let idx = readfile(`/sys/class/ieee80211/${name}/device_index`);
-		if (!idx || !match(trim(idx), /^[01]$/))
-			return null;
-		return +idx ? devpath + "+1" : devpath;
-	}
+	if (slots && index(slots, devpath + "+1") >= 0)
+		return indexed_phy_path(name, devpath, slots);
 
 	let dev_phys = map(glob(`/sys/class/ieee80211/${name}/device/ieee80211/*`), basename);
 	sort(dev_phys, (a, b) => phy_idx(a) - phy_idx(b));
