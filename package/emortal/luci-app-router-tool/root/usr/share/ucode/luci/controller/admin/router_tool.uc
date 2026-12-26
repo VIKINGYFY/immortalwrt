@@ -189,8 +189,8 @@ function routed_plan() {
 				return true;
 			}
 		};
-		const upstream4 = can_access(sid, 'network', 'read') ? wan_addresses(uci, ubus) : {};
-		synchronize(uci, json(readfile('/usr/share/router-tool/auto.json')), upstream4);
+		synchronize(uci, json(readfile('/usr/share/router-tool/auto.json')),
+			wans => can_access(sid, 'network', 'read') ? wan_addresses(uci, ubus, wans) : {}, before);
 		http.prepare_content('application/json; charset=UTF-8');
 		http.write_json(transaction(uci, before).edits);
 	}

@@ -73,11 +73,15 @@ A single argument containing several WAN ports still creates a bridge.
 
 The board description lists all physical WAN ports under `network.wan.ports`
 for the overview and names the logical networks in `network.wan.interfaces`.
-Each member carries `role=wan`. Both address
-families join the WAN firewall zone. The primary WAN determines the router
-preset and owns IPv6 relay service. Each uplink's first IPv4 lease participates
-in LAN conflict detection. Route metrics set preference. They do not perform
-health checks or load balancing.
+Each member carries `role=wan`. The port list contains each device once.
+Both families default to the WAN firewall zone. Existing zone assignments
+and DHCP pools bound to the interface are preserved. The first declared
+WAN selects the router preset and is the only automatic IPv6 relay master.
+A DHCP uplink still participates in LAN conflict detection when another
+uplink uses PPPoE. The first valid address on each eligible uplink triggers
+a check against all active subnets. Manual LAN changes stop these checks.
+Route metrics set preference. Health checks and load balancing need a
+separate policy.
 
 Disconnect redundant upstream cables before enabling AP mode. The AP bridge
 uses all declared Ethernet uplinks and could otherwise form a loop.

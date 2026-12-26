@@ -72,33 +72,17 @@ export function read_snapshot(text, mode) {
 
 // A persistent preset is an ownership record, not a lock on user settings.
 // Retyped sections invalidate identity; intentionally deleted sections stay deleted.
-export function check_snapshot(uci, state) {
+export function check_snapshot(uci, state, configs) {
 	let conflicts = [];
-	let configs = {};
-	function section(config, sid) {
-		if (!exists(configs, config)) configs[config] = uci.get_all(config) || {};
-		return configs[config][sid];
-	}
-	for (let o in state.options) {
-		let saved = section(o.config, o.sid);
-		if (saved && saved['.type'] != o.type)
-			push(conflicts, `${o.config}.${o.sid}`);
-	}
-	for (let s in state.created) {
-		let saved = section(s.config, s.sid);
+	configs ??= {};
+	for (let s in [ ...state.options, ...state.created ]) {
+		configs[s.config] ??= uci.get_all(s.config) || {};
+		let saved = configs[s.config][s.sid];
 		if (saved && saved['.type'] != s.type)
 			push(conflicts, `${s.config}.${s.sid}`);
 	}
-	if (length(conflicts)) die('Mode switch refused: user changed ' + join(', ', conflicts));
-}
-
-export function record_option(uci, state, config, sid, key) {
-	if (length(filter(state.created, s => s.config == config && s.sid == sid))) return null;
-	for (let option in state.options)
-		if (option.config == config && option.sid == sid && option.key == key) return option;
-	let option = { config, sid, key, type: uci.get_all(config, sid)?.['.type'] };
-	push(state.options, option);
-	return option;
+	if (length(conflicts)) die('Mode switch refused: user changed ' + join(', ', uniq(conflicts)));
+	return configs;
 }
 
 export function tracked_option(state, config, sid, key) {
@@ -110,31 +94,8 @@ export function tracked_option(state, config, sid, key) {
 	return null;
 }
 
-export function custom_option(uci, state, config, sid, key) {
-	let previous = tracked_option(state, config, sid, key);
-	return previous && (previous.custom || !option_equal(previous, uci.get(config, sid, key), previous.expected));
-}
-
 export function lan_context(uci) {
 	let result = {};
 	for (let key in [ 'proto', 'ipaddr', 'netmask' ]) result[key] = uci.get('network', 'lan', key);
 	return result;
-}
-
-export function finish_snapshot(uci, state, primary) {
-	for (let o in state.options) {
-		let value = uci.get(o.config, o.sid, o.key);
-		if (exists(o, 'expected') && !option_equal(o, value, o.expected)) o.custom = true;
-		o.expected = value;
-	}
-	for (let s in state.created) {
-		let section = uci.get_all(s.config, s.sid);
-		if (!section) continue;
-		for (let key, expected in section_values(section))
-			push(state.options, { config: s.config, sid: s.sid, type: section['.type'], key, expected });
-	}
-	state.created = [];
-	state.lan = lan_context(uci);
-	state.proto = uci.get('network', primary, 'proto');
-	return sprintf('%J', state);
 }

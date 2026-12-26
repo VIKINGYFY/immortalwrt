@@ -1,6 +1,6 @@
 // Shared preset data is also used by the LuCI post-parse save callback.
 import { readfile } from 'fs';
-import { read_snapshot, record_option, custom_option, tracked_option, lan_context, equal, finish_snapshot } from './snapshot.uc';
+import { read_snapshot, check_snapshot, lan_context, equal, option_equal } from './snapshot.uc';
 
 function sections(uci, config, type) {
 	let result = [];
@@ -23,196 +23,222 @@ export function wan6_name(name) {
 	return name == 'wan' ? 'wan6' : name + '_6';
 }
 
-export function wan_addresses(uci, bus) {
-	let addresses = {};
-	for (let name in wan_names()) {
-		let status = bus?.call('network.interface.' + name, 'status', {});
-		if (status?.up && status.proto == uci.get('network', name, 'proto') && length(status['ipv4-address'] || []))
-			addresses[name] = map(status['ipv4-address'], a => `${a.address}/${a.mask}`);
-	}
-	return addresses;
-}
-
-function wan6_device(uci, name) {
-	let proto = uci.get('network', name, 'proto');
-	let device = uci.get('network', name, 'device');
+function wan6_device(parent, name, child, tracked) {
+	if (!parent || parent.proto == 'none' || tracked?.custom) return null;
+	let device = parent.device;
+	// A separate, pre-existing IPv6 binding does not belong to this preset.
+	if (!tracked && child?.device && child.device != '@' + name && child.device != device) return null;
 	// PPP needs its negotiated L3 device. DHCPv6 on Ethernet can start
 	// before the matching IPv4 lease arrives.
-	return index([ 'dhcp', 'static' ], proto) >= 0 &&
+	return index([ 'dhcp', 'static' ], parent.proto) >= 0 &&
 		type(device) == 'string' && length(device) && !match(device, /\s/) ? device : '@' + name;
+}
+
+function ipv4(value) {
+	let bytes = iptoarr(value);
+	if (length(bytes) != 4) return null;
+	return (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
 }
 
 function subnet(value, netmask) {
 	let parts = split('' + value, '/');
-	if (length(parts) > 2) return null;
-	let octets = split(parts[0], '.');
-	if (length(octets) != 4 || length(filter(octets, n => !match(n, /^\d+$/) || int(n) > 255))) return null;
-	if (length(parts) > 1 && !match(parts[1], /^\d+$/)) return null;
-	let prefix = length(parts) > 1 ? int(parts[1]) : 32;
-	if (length(parts) < 2 && netmask) {
-		let masks = split(netmask, '.');
-		if (length(masks) != 4) return null;
-		let mask = 0;
-		for (let part in masks) {
-			if (!match(part, /^\d+$/) || int(part) > 255) return null;
-			mask = (mask << 8) | int(part);
-		}
-		prefix = 0;
-		while (prefix < 32 && (mask & (1 << (31 - prefix)))) prefix++;
-		if ((mask & 0xffffffff) != (prefix == 0 ? 0 : (0xffffffff << (32 - prefix)) & 0xffffffff)) return null;
+	let address = ipv4(parts[0]);
+	if (address == null || length(parts) > 2) return null;
+	let mask = 0xffffffff;
+	if (length(parts) == 2) {
+		if (!match(parts[1], /^\d+$/) || int(parts[1]) > 32) return null;
+		mask = (mask << (32 - int(parts[1]))) & 0xffffffff;
 	}
-	if (prefix == null || prefix < 0 || prefix > 32) return null;
-	let address = 0;
-	for (let part in octets) address = (address << 8) | int(part);
-	return { address: address & 0xffffffff, prefix };
+	else if (netmask) {
+		mask = ipv4(netmask);
+		if (mask == null) return null;
+		let host = ~mask & 0xffffffff;
+		if (host & (host + 1)) return null;
+	}
+	return { address, mask };
 }
 
 function overlaps(a, b) {
-	let prefix = min(a.prefix, b.prefix);
-	let mask = prefix == 0 ? 0 : (0xffffffff << (32 - prefix)) & 0xffffffff;
-	return (a.address & mask) == (b.address & mask);
+	return !((a.address ^ b.address) & a.mask & b.mask);
 }
 
-export function synchronize(uci, data, leases) {
+export function wan_addresses(uci, bus, names) {
+	let addresses = {};
+	for (let name in names) {
+		let status = bus?.call('network.interface.' + name, 'status', {});
+		if (!status?.up || status.proto != uci.get('network', name, 'proto')) continue;
+		// The LuCI draft may already point at a different Ethernet device.
+		let device = uci.get('network', name, 'device');
+		if (device && status.device && substr(device, 0, 1) != '@' && device != status.device) continue;
+		let addresses4 = map(status['ipv4-address'] || [], a => subnet(`${a.address}/${a.mask}`));
+		addresses4 = filter(addresses4, a => a != null);
+		if (length(addresses4)) addresses[name] = addresses4;
+	}
+	return addresses;
+}
+
+export function synchronize(uci, data, get_leases, before) {
 	let changed = {};
 	if (uci.get_all('router-tool', 'main')?.['.type'] != 'settings')
 		die('Invalid router-tool.main settings section');
-	let recorder = null;
-	let previous_state = null;
+	if (uci.get('router-tool', 'main', 'ap_mode') == '1') return [];
+	let wans = wan_names();
+	let primary = wans[0];
+	let interfaces = before?.network || uci.get_all('network') || {};
+	// A LAN-only board or a deleted uplink must not acquire a dummy WAN.
+	if (!length(filter(wans, name => interfaces[name] || interfaces[wan6_name(name)]))) return [];
+	let proto = interfaces[primary]?.proto;
+	let role = proto == 'pppoe' ? 'main' : 'sub';
+	let previous = uci.get('router-tool', 'main', 'auto_role');
+	let saved = uci.get('router-tool', 'main', 'state');
+	let lan = lan_context(uci);
+	let state = previous || saved ? read_snapshot(saved, previous) :
+		{ version: 2, options: [], created: [], manual_lan: length(array(lan.ipaddr)) > 1, checked_wans: [], lan };
+	let dirty = previous != role || state.proto != proto;
+	let original = check_snapshot(uci, state, before || { network: interfaces });
+	// Index the current snapshot once. Missing sections retain the bindings
+	// they had before deletion, even across multiple role changes.
+	let owned = {}, missing = {};
+	for (let o in state.options) {
+		let id = o.config + '/' + o.sid;
+		owned[id] ??= {};
+		owned[id][o.key] = o;
+		let section = original[o.config][o.sid];
+		if (!section) {
+			missing[id] = owned[id];
+			continue;
+		}
+		let value = section[o.key];
+		if (!option_equal(o, value, o.expected)) o.custom = true;
+		o.expected = value;
+	}
 	function ensure(config, type_name, sid) {
 		let section = uci.get_all(config, sid);
 		if (section && section['.type'] != type_name) die(`Mode switch refused: section type changed at ${config}.${sid}`);
 		if (!section) {
-			// Preserve an explicit deletion recorded by the ownership snapshot.
-			// Recreating an empty managed section loses both user intent and the
-			// preset values needed by the new role.
-			if (length(filter(previous_state?.options || [], o => o.config == config && o.sid == sid)))
-				return null;
+			if (missing[config + '/' + sid]) return null;
 			if (!uci.set(config, sid, type_name)) die(`Cannot create ${config}.${sid}`);
 			changed[config] = true;
-			if (recorder) push(recorder.created, { config, sid });
 		}
 		return sid;
 	}
-	function find_unique(config, type_name, predicate) {
-		let found = filter(sections(uci, config, type_name), predicate);
-		if (length(found) > 1) die(`Mode switch refused: ambiguous matching sections in ${config}.${type_name}`);
-		return found[0]?.['.name'];
-	}
-	function reserve(config, type_name, sid) {
-		if (uci.get_all(config, sid)) die(`Mode switch refused: reserved section already exists at ${config}.${sid}`);
-		return ensure(config, type_name, sid);
+	// Match by binding, even when a user has renamed the UCI section.
+	function managed_section(config, kind, sid, binding, create) {
+		let fields = keys(binding);
+		let matches = filter(sections(uci, config, kind), s => {
+			for (let k in fields) if (s[k] != binding[k]) return false;
+			return true;
+		});
+		if (length(matches) > 1) die(`Mode switch refused: ambiguous matching sections in ${config}.${kind}`);
+		if (length(matches)) return matches[0]['.name'];
+		if (!create) return null;
+		for (let _, options in missing) {
+			let first = options[fields[0]];
+			if (first?.config == config && first.type == kind &&
+			    !length(filter(fields, k => options[k]?.expected != binding[k]))) return null;
+		}
+		if (uci.get_all(config, sid)) {
+			if (config == 'dhcp') return null;
+			die(`Mode switch refused: reserved section already exists at ${config}.${sid}`);
+		}
+		return ensure(config, kind, sid);
 	}
 	function set(config, sid, values) {
 		if (sid == null) return;
+		let id = config + '/' + sid;
+		let kind = original[config]?.[sid]?.['.type'] ?? uci.get_all(config, sid)['.type'];
+		if (config != 'router-tool') owned[id] ??= {};
 		for (let key, value in values) {
-			if (recorder) {
-				let custom = custom_option(uci, previous_state, config, sid, key);
-				let option = record_option(uci, recorder, config, sid, key);
-				if (custom) {
-					if (option) option.custom = true;
-					continue;
-				}
-				if (option) option.expected = value;
-			}
 			let previous = uci.get(config, sid, key);
+			if (owned[id]) {
+				let option = owned[id][key];
+				if (option?.custom) continue;
+				if (!option) {
+					option = owned[id][key] = { config, sid, key, type: kind };
+					push(state.options, option);
+				}
+				option.expected = value;
+			}
 			if (equal(value, previous)) continue;
 			let ok = value == null ? uci.delete(config, sid, key) : uci.set(config, sid, key, value);
 			if (!ok) die(`Cannot set ${config}.${sid}.${key}`);
 			changed[config] = true;
 		}
 	}
-	let ap = uci.get('router-tool', 'main', 'ap_mode') == '1';
-	let wans = wan_names();
-	let primary = wans[0];
-	let role = uci.get('network', primary, 'proto') == 'pppoe' ? 'main' : 'sub';
-	let previous = uci.get('router-tool', 'main', 'auto_role');
-	let saved = uci.get('router-tool', 'main', 'state');
-	let state = previous || saved ? read_snapshot(saved, previous) : null;
-	if (ap) return [];
-	previous_state = state;
-	let dirty = previous != role;
-	let lan = lan_context(uci);
-	if (state && !state.manual_lan && !equal(state.lan, lan)) {
+	if (!state.manual_lan && !equal(state.lan, lan)) {
 		state.manual_lan = true;
 		dirty = true;
 	}
 	if (previous != role) {
+		state.mode = role;
+		state.checked_wans = [];
+		function apply(net, key, preset, parent) {
+			let options = config => ({ ...data.common[config][key], ...(preset[config]?.[key] || {}) });
+			let network = options('network');
+			if (parent) {
+				let v6 = interfaces[net];
+				if ((v6?.proto && v6.proto != 'dhcpv6') || v6?.disabled == '1' || v6?.auto == '0') return;
+				let device = wan6_device(interfaces[parent], parent, v6, owned['network/' + net]?.device);
+				if (device) network.device = device;
+			}
+			if (!ensure('network', 'interface', net)) return;
+			set('network', net, network);
+			let pool = managed_section('dhcp', 'dhcp', net, { interface: net }, true);
+			set('dhcp', pool, { ...options('dhcp'), interface: net });
+		}
+		apply('lan', 'lan', data.roles[role]);
 		let managed = [];
 		for (let name in wans) {
+			// Only the primary uplink can be the IPv6 relay master.
+			let preset = data.roles[name == primary ? role : 'main'];
+			if (interfaces[name]) {
+				push(managed, name);
+				apply(name, 'wan', preset);
+			}
 			let v6 = wan6_name(name);
-			if (name == 'wan' || uci.get_all('network', name)) push(managed, name);
-			if (name == 'wan' || uci.get_all('network', v6)) push(managed, v6);
-		}
-		// Carry missing managed sections forward as deletion markers across
-		// role changes, instead of recreating an explicitly removed section.
-		let deleted = map(filter(previous_state?.options || [], o => !uci.get_all(o.config, o.sid)), option => ({ ...option }));
-		state = { version: 2, mode: role, options: deleted, created: [], manual_lan: !!previous_state?.manual_lan,
-			checked_wans: [], lan };
-		recorder = state;
-		// The WAN keys in auto.json are templates. The primary uplink
-		// determines the router role and is the only IPv6 relay master.
-		for (let config in [ 'network', 'dhcp' ]) {
-			let type_name = config == 'network' ? 'interface' : 'dhcp';
-			for (let group in [ data.common, data.roles[role] ])
-				if (group[config]?.lan)
-					set(config, ensure(config, type_name, 'lan'), group[config].lan);
-			for (let name in wans) {
-				let v6 = wan6_name(name);
-				let preset = data.roles[name == primary ? role : 'main'];
-				for (let net in [ name, v6 ]) {
-					if (index(managed, net) < 0) continue;
-					let key = net == name ? 'wan' : 'wan6';
-					let options = { ...data.common[config][key], ...(preset[config]?.[key] || {}) };
-					if (config == 'dhcp') options.interface = net;
-					else if (net == v6) options.device = wan6_device(uci, name);
-					set(config, ensure(config, type_name, net), options);
-				}
+			if (interfaces[v6] || (name == 'wan' && !missing['network/' + v6])) {
+				push(managed, v6);
+				apply(v6, 'wan6', preset, name);
 			}
 		}
-		let zones = {};
+		// Keep user-assigned zones intact. Add only unassigned networks to
+		// their default zone, retaining any unrelated members and order.
+		let assigned = [];
+		for (let zone in sections(uci, 'firewall', 'zone')) push(assigned, ...array(zone.network));
 		for (let name in [ 'lan', 'wan' ]) {
-			let existing = find_unique('firewall', 'zone', section => section.name == name);
-			let deleted = length(filter(previous_state?.options || [], o => o.config == 'firewall' && o.key == 'name' && o.expected == name && !uci.get_all('firewall', o.sid)));
-			zones[name] = existing || (deleted ? null : reserve('firewall', 'zone', 'router_tool_' + name));
-			set('firewall', zones[name], { name, ...data.firewall.zones[name] });
-		}
-		for (let section in sections(uci, 'firewall', 'zone')) {
-			let networks = filter(array(uci.get('firewall', section['.name'], 'network')), name => name != 'lan' && index(managed, name) < 0);
-			if (section['.name'] == zones.lan) push(networks, 'lan');
-			if (section['.name'] == zones.wan) push(networks, ...managed);
-			set('firewall', section['.name'], { network: length(networks) ? networks : null });
+			let sid = managed_section('firewall', 'zone', 'router_tool_' + name, { name }, true);
+			if (!sid) continue;
+			let networks = array(uci.get('firewall', sid, 'network'));
+			for (let net in name == 'lan' ? [ 'lan' ] : managed)
+				if (index(assigned, net) < 0) push(networks, net);
+			set('firewall', sid, { name, ...data.firewall.zones[name], network: length(networks) ? networks : null });
 		}
 		for (let section in sections(uci, 'firewall', 'defaults')) set('firewall', section['.name'], { disable_ipv6: null });
-		let forward_existing = find_unique('firewall', 'forwarding', section => section.src == 'lan' && section.dest == 'wan');
-		let forward_deleted = length(filter(previous_state?.options || [], o => o.config == 'firewall' && o.key == 'src' && o.expected == 'lan' && !uci.get_all('firewall', o.sid) && length(filter(previous_state.options, p => p.config == 'firewall' && p.sid == o.sid && p.key == 'dest' && p.expected == 'wan'))));
-		let forward = forward_existing || (forward_deleted ? null : reserve('firewall', 'forwarding', 'router_tool_lan_wan'));
-		set('firewall', forward, { src: 'lan', dest: 'wan', enabled: '1', family: null });
+		let binding = { src: 'lan', dest: 'wan' };
+		let forward = managed_section('firewall', 'forwarding', 'router_tool_lan_wan', binding, true);
+		set('firewall', forward, { ...binding, enabled: '1', family: null });
 		for (let name, values in data.firewall.rules) {
-			let existing = find_unique('firewall', 'rule', section => section.name == name);
 			let enabled = name != 'Router-Tool-DHCPv6-Relay' || role == 'sub';
-			if (!enabled && !existing) continue;
-			let deleted = length(filter(previous_state?.options || [], o => o.config == 'firewall' && o.key == 'name' && o.expected == name && !uci.get_all('firewall', o.sid)));
-			let rule = existing || (deleted ? null : reserve('firewall', 'rule', 'router_tool_' + replace(lc(name), /-/g, '_')));
+			let rule = managed_section('firewall', 'rule', 'router_tool_' + replace(lc(name), /-/g, '_'), { name }, enabled);
 			set('firewall', rule, enabled ? { name, enabled: '1', src: 'wan', target: 'ACCEPT', src_ip: null, dest_ip: null, ...values } : { enabled: '0' });
 		}
-		recorder = null;
 		set('router-tool', 'main', { auto_role: role });
 	}
-	// Check each WAN's first lease, including links plugged in later.
-	let active = keys(leases || {});
+	// A PPPoE primary does not rule out a DHCP subnet on a second WAN.
 	let checked = state.checked_wans;
-	let unchecked = filter(active, name => index(checked, name) < 0);
-	if (role == 'sub' && !state.manual_lan && length(unchecked)) {
-		let upstream4 = [];
-		for (let name in active) push(upstream4, ...leases[name]);
-		recorder = state;
-		let upstream = filter(map(upstream4 || [], address => subnet(address)), address => address != null);
+	let active = filter(wans, name => interfaces[name]?.proto && interfaces[name].disabled != '1' &&
+		index([ 'pppoe', 'none' ], interfaces[name].proto) < 0);
+	let pending = filter(active, name => index(checked, name) < 0);
+	let leases = lan.proto == 'static' && !state.manual_lan && length(pending) && get_leases ? get_leases(active) : {};
+	let unchecked = filter(pending, name => length(leases[name]));
+	if (length(unchecked)) {
+		let upstream = [];
+		for (let _, addresses in leases) push(upstream, ...addresses);
 		let local = filter(map(array(lan.ipaddr), address => subnet(address, lan.netmask)), address => address != null);
-		if (lan.proto == 'static' && length(filter(local, a => length(filter(upstream, b => overlaps(a, b)))))) {
-			let occupied = [ ...upstream ];
-			for (let section in sections(uci, 'network', 'interface'))
-				if (section['.name'] != 'lan')
+		if (length(filter(local, a => length(filter(upstream, b => overlaps(a, b)))))) {
+			let occupied = upstream;
+			for (let name, section in interfaces)
+				if (name != 'lan' && section['.type'] == 'interface')
 					for (let address in array(section.ipaddr)) {
 						let parsed = subnet(address, section.netmask);
 						if (parsed) push(occupied, parsed);
@@ -220,33 +246,31 @@ export function synchronize(uci, data, leases) {
 			let address = null;
 			for (let i = 2; i < 255; i++) {
 				let candidate = `192.168.${i}.1/24`;
-				if (!length(filter(occupied, b => overlaps(subnet(candidate), b)))) { address = candidate; break; }
+				let parsed = subnet(candidate);
+				if (!length(filter(occupied, b => overlaps(parsed, b)))) { address = candidate; break; }
 			}
 			if (!address) die('No non-overlapping IPv4 LAN subnet found');
 			set('network', 'lan', { ipaddr: address, netmask: null });
 		}
-		recorder = null;
 		push(checked, ...unchecked);
 		dirty = true;
 	}
 	if (previous == role) {
 		for (let name in wans) {
 			let v6 = wan6_name(name);
-			let device = tracked_option(state, 'network', v6, 'device');
-			let expected = wan6_device(uci, name);
-			if (!device || device.custom || device.expected == expected ||
-			    !uci.get_all('network', v6) || custom_option(uci, state, 'network', v6, 'device')) continue;
-			recorder = state;
+			let device = owned['network/' + v6]?.device;
+			let child = interfaces[v6];
+			if (!device || child?.proto != 'dhcpv6' || child.disabled == '1' || child.auto == '0') continue;
+			let expected = wan6_device(interfaces[name], name, child, device);
+			if (!expected || device.expected == expected) continue;
 			set('network', v6, { device: expected });
-			recorder = null;
-			dirty = true;
-		}
-		if (state.proto != uci.get('network', primary, 'proto')) {
-			let protocol = tracked_option(state, 'network', primary, 'proto');
-			if (protocol) protocol.expected = uci.get('network', primary, 'proto');
 			dirty = true;
 		}
 	}
-	if (dirty) set('router-tool', 'main', { state: finish_snapshot(uci, state, primary) });
+	if (dirty) {
+		state.lan = lan_context(uci);
+		state.proto = proto;
+		set('router-tool', 'main', { state: sprintf('%J', state) });
+	}
 	return keys(changed);
 }

@@ -3,8 +3,8 @@
 import { cursor } from 'uci';
 import { readfile, open, mkdir, stat, writefile, unlink, glob } from 'fs';
 import { connect } from 'ubus';
-import { openlog, syslog, closelog, LOG_PID, LOG_DAEMON, LOG_DEBUG, LOG_INFO, LOG_NOTICE, LOG_WARNING, LOG_ERR } from 'log';
-import { synchronize, wan_addresses, wan_names } from '/usr/share/router-tool/auto.uc';
+import { openlog, syslog, closelog, LOG_PID, LOG_DAEMON, LOG_INFO, LOG_NOTICE, LOG_WARNING, LOG_ERR } from 'log';
+import { synchronize, wan_addresses } from '/usr/share/router-tool/auto.uc';
 import { read_snapshot, check_snapshot } from '/usr/share/router-tool/snapshot.uc';
 import { configuration, transaction, save_transaction, commit_transaction } from '/usr/share/router-tool/transaction.uc';
 
@@ -71,7 +71,6 @@ try {
 		exit(0);
 	}
 	let before = configuration(uci, [ 'network', 'dhcp', 'firewall', 'router-tool' ]);
-	let changed = [];
 	let ap = uci.get('router-tool', 'main', 'ap_mode') == '1';
 	if (ap && !uci.get('router-tool', 'main', 'ap_state')) {
 		let marker = '/var/run/router-tool-ap-warning';
@@ -86,16 +85,17 @@ try {
 	if (!ap && uci.get('router-tool', 'main', 'ap_state'))
 		die('Mode switch refused: an AP snapshot exists while AP mode is disabled; restore AP mode and use LuCI to switch back');
 	if (ap) check_snapshot(uci, read_snapshot(uci.get('router-tool', 'main', 'ap_state'), 'ap'));
-	let upstream = {};
-	if (!ap) {
+	function leases(wans) {
 		try {
 			let bus = connect();
-			upstream = wan_addresses(uci, bus);
+			let upstream = wan_addresses(uci, bus, wans);
 			bus?.disconnect();
 			unlink('/var/run/router-tool-log-wan');
+			return upstream;
 		}
 		catch (e) {
 			log_once(LOG_WARNING, 'wan', 'WAN status query failed; LAN subnet check deferred: ' + e.message);
+			return {};
 		}
 	}
 	stage = 'preset loading';
@@ -103,21 +103,18 @@ try {
 	if (!data) die('Cannot read router tool presets');
 	stage = 'preset synchronization';
 	let previous_lan = uci.get('network', 'lan', 'ipaddr');
-	for (let config in synchronize(uci, data, upstream))
-		if (index(changed, config) < 0) push(changed, config);
+	let changed = synchronize(uci, data, leases, before);
 	if (length(changed)) {
 		log_once(LOG_INFO, 'update', 'Applying configuration updates: ' + join(' ', changed));
 		let next_lan = uci.get('network', 'lan', 'ipaddr');
 		if (sprintf('%J', previous_lan) != sprintf('%J', next_lan))
 			log_once(LOG_NOTICE, 'lan', sprintf('LAN subnet overlaps WAN; changing %s to %s', format_addresses(previous_lan), format_addresses(next_lan)));
-	}
-	if (length(changed)) {
 		stage = 'transaction persistence';
 		let pending = transaction(uci, before);
 		save_transaction(transaction_path, pending);
 		changed = commit(pending);
 	}
-	let mode = ap ? 'ap' : uci.get('network', wan_names()[0], 'proto') == 'pppoe' ? 'main' : 'sub';
+	let mode = ap ? 'ap' : uci.get('router-tool', 'main', 'auto_role') || 'unmanaged';
 	let status = sprintf('%J', { mode,
 		lan_proto: uci.get('network', 'lan', 'proto'), lan_address: uci.get('network', 'lan', 'ipaddr') });
 	if (readfile('/var/run/router-tool-status') != status) {
