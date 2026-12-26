@@ -246,6 +246,11 @@ function uplinkNames(wans) {
 	return wans.flatMap(name => [ name, wan6Name(name) ]);
 }
 
+function wanZoneNetworks() {
+	return uci.sections('firewall', 'zone').filter(s => s.name == 'wan')
+		.flatMap(s => L.toArray(uci.get('firewall', s['.name'], 'network')));
+}
+
 function retainedOptions(map, enabled, wans) {
 	const state = readSnapshot(enabled ? 'ap_state' : 'state', enabled ? 'ap' : uci.get('router-tool', 'main', 'auto_role'));
 	const options = (state?.options || []).concat((state?.created || []).flatMap(s =>
@@ -260,7 +265,7 @@ function retainedOptions(map, enabled, wans) {
 	});
 	// LuCI hides the old protocol's fields before parsing the switch. Keep
 	// common interface settings which also apply to the new protocol.
-	for (const name of [ 'lan', ...uplinkNames(wans) ]) {
+	for (const name of new Set([ 'lan', ...uplinkNames(wans), ...wanZoneNetworks() ])) {
 		const protocol = map.lookupOption?.('proto', name, 'network')?.[0];
 		const selected = protocol?.formvalue(name);
 		if (typeof selected != 'string' || selected == uci.get('network', name, 'proto')) continue;
@@ -284,13 +289,20 @@ function topology(context) {
 	const bridgeId = findUnique('network', 'device', s => s.name == device && s.type == 'bridge');
 	const bridge = bridgeId ? uci.get('network', bridgeId) : null;
 	const bridgeName = bridge ? device : 'br-lan';
-	const names = wanNames(context.board);
-	const devices = names.map(name => uci.get('network', name, 'device'));
-	const uplinks = uplinkNames(names);
-	const ports = bridge ? L.toArray(uci.get('network', bridge['.name'], 'ports')) :
-		boardPorts(context.board, 'lan').concat(device != bridgeName ? [ device ] : []);
-	const physical = [ 'lan', ...names ].flatMap(name => boardPorts(context.board, name));
-	return { bridge, bridgeName, devices, uplinks, ports: Array.from(new Set(ports.concat(physical, devices))) };
+	const lan = boardPorts(context.board, 'lan');
+	const ports = bridge ? L.toArray(uci.get('network', bridgeId, 'ports')) : lan.concat(device != bridgeName ? [ device ] : []);
+	const declared = wanNames(context.board);
+	const names = new Set(declared);
+	const members = wanZoneNetworks();
+	for (const name of members) {
+		const net = uci.get('network', name);
+		if (name != 'lan' && net?.['.type'] == 'interface' && [ 'dhcp', 'static', 'pppoe' ].includes(net.proto) &&
+			lan.includes(net.device) && !ports.includes(net.device)) names.add(name);
+	}
+	const devices = Array.from(names, name => uci.get('network', name, 'device'));
+	const physical = declared.flatMap(name => boardPorts(context.board, name));
+	return { bridge, bridgeName, devices, names, uplinks: uplinkNames([...names]),
+		ports: Array.from(new Set(ports.concat(physical, devices))) };
 }
 
 function validateAp(topo, context) {
@@ -306,7 +318,7 @@ function validateAp(topo, context) {
 		if (type && type != 'interface')
 			refuse(_('Mode switch refused: section type changed at') + ' network.' + name);
 	}
-	for (const name of wanNames(context.board)) {
+	for (const name of topo.names) {
 		const v6 = wan6Name(name);
 		const device = uci.get('network', v6, 'device');
 		if (device && device != '@' + name && device != uci.get('network', name, 'device'))
@@ -315,7 +327,8 @@ function validateAp(topo, context) {
 	const vlanOnManagedDevice = name => typeof name == 'string' && managed.some(port => name.startsWith(port + '.'));
 	const networks = uci.sections('network', 'interface');
 	const dependent = networks.find(s => L.toArray(uci.get('network', s['.name'], 'device')).some(device =>
-		vlanOnManagedDevice(device) || !interfaces.includes(s['.name']) && interfaces.some(n => device == '@' + n)));
+		vlanOnManagedDevice(device) || !interfaces.includes(s['.name']) &&
+			(managed.includes(device) || interfaces.some(n => device == '@' + n))));
 	const child = devices.find(s => [ s.ifname, s.device ].flatMap(v => L.toArray(v))
 		.some(device => managed.includes(device) || vlanOnManagedDevice(device)));
 	if (dependent || child)
@@ -386,14 +399,6 @@ function enableAp(context) {
 			if (name != management6 && uci.get('network', name))
 				setOptions('network', name, { proto: 'none', device: null, disabled: '1', auto: '0' });
 		const managed = new Set([ 'lan', ...topo.uplinks ]);
-		for (const section of uci.sections('network', 'interface')) {
-			const name = section['.name'];
-			const devices = L.toArray(uci.get('network', name, 'device'));
-			if (!managed.has(name) && devices.some(device => topo.ports.includes(device))) {
-				setOptions('network', name, { disabled: '1', auto: '0' });
-				managed.add(name);
-			}
-		}
 		setOptions('network', 'lan', { device: topo.bridgeName, proto: 'dhcp', ipaddr: null, netmask: null, gateway: null, dns: null,
 			ip6addr: null, ip6gw: null, ip6assign: null, ip6class: null, ip6ifaceid: null, ipv6: '0', delegate: '0', disabled: null, peerdns: '1', defaultroute: '1', auto: '1' });
 		setOptions('network', management6, { proto: 'dhcpv6', device: topo.bridgeName, reqaddress: 'try', reqprefix: 'no', delegate: '0',
@@ -419,8 +424,19 @@ function enableAp(context) {
 function disableAp(wans) {
 	const state = readSnapshot('ap_state', 'ap');
 	checkSnapshot(state);
-	const uplinks = uplinkNames(wans);
-	const managed = new Set([ 'lan', ...uplinks ]);
+	// AP mode has cleared the WAN zone. Use the saved device bindings to
+	// recover user-added uplinks as well as the board's original interfaces.
+	const managed = new Set([ 'lan', ...uplinkNames(wans) ]);
+	const zones = new Set();
+	for (const o of state.options) {
+		if (o.config == 'network' && o.type == 'interface' && o.key == 'device') managed.add(o.sid);
+		if (o.config == 'firewall' && o.type == 'zone' && o.key == 'network') zones.add(o.sid);
+	}
+	for (const s of state.created)
+		if (s.config == 'firewall' && s.type == 'zone') zones.add(s.sid);
+	for (const s of uci.sections('firewall', 'zone'))
+		if (!zones.has(s['.name']) && L.toArray(s.network).some(name => managed.has(name)))
+			refuse(_('Mode switch refused: user changed related options:') + ' firewall.' + s['.name'] + '.network');
 	for (const option of state.options.slice().reverse()) {
 		const { config, sid, key, value, expected } = option;
 		if (!uci.get(config, sid, '.type')) continue;
@@ -442,13 +458,14 @@ function disableAp(wans) {
 		if (!current) continue;
 		if (equal(current, section.values)) uci.remove(section.config, section.sid);
 		else if (section.config == 'firewall' && section.type == 'zone' &&
-			L.toArray(current.network).some(name => uplinks.includes(name)))
+			L.toArray(current.network).some(name => managed.has(name)))
 			refuse(_('Mode switch refused: user changed related options:') + ' firewall.' + section.sid + '.network');
 	}
 	const lan = uci.get('network', 'lan', 'device');
 	const bridge = findUnique('network', 'device', s => s.name == lan && s.type == 'bridge');
 	const lanDevices = [ lan, '@lan', ...L.toArray(uci.get('network', bridge, 'ports')) ];
-	for (const name of uplinks) {
+	for (const name of managed) {
+		if (name == 'lan') continue;
 		const wan = uci.get('network', name, 'device');
 		if (wan && uci.get('network', name, 'disabled') != '1' && ![ null, 'none' ].includes(uci.get('network', name, 'proto')) &&
 			lanDevices.includes(wan))
@@ -724,7 +741,7 @@ return baseclass.extend({
 
 	addGlobal(section) {
 		const o = section.option(form.Flag, 'router_tool_ap', _('Relay AP mode'),
-			_('Disconnect redundant uplinks before enabling AP mode. All Ethernet ports join the bridge and the upstream router assigns IPv4 and IPv6 addresses. Disabling AP mode restores the previous settings. The first WAN selects main-router mode for PPPoE and sub-router mode otherwise.') + ' ' +
+			_('Disconnect redundant uplinks before enabling AP mode. LAN and WAN ports join the bridge and the upstream router assigns IPv4 and IPv6 addresses. Disabling AP mode restores the previous settings. The first WAN selects main-router mode for PPPoE and sub-router mode otherwise.') + ' ' +
 			_('Manual changes are preserved. Concurrent edits to the same settings or incompatible device assignments stop the switch.') + ' ' +
 			_('The upstream router may assign a new management address. With checked apply, LuCI rolls back if it cannot confirm the change before the timer expires.'));
 		o.default = '0';

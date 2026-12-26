@@ -83,5 +83,20 @@ a check against all active subnets. Manual LAN changes stop these checks.
 Route metrics set preference. Health checks and load balancing need a
 separate policy.
 
+## Using a LAN port as a second WAN
+
+In LuCI, remove the port from the LAN bridge and assign it to a new interface
+in the WAN zone. Set a different route metric for each uplink. To use a
+separate DHCPv6 client, name it after its parent with the suffix `_6` (for
+example, `wan1` and `wan1_6`) and put both in the WAN zone. Bind the client to
+the same port or to `@wan1`. Router Tool keeps this pair together when switching
+between DHCP and PPPoE. With a separate client, use manual PPP IPv6 negotiation
+to avoid a second dynamic client with the same name.
+
+Repurposed Ethernet ports participate in subnet checks. They keep their own
+DHCP and firewall settings and never select the router preset. VLANs, tunnels
+and unrelated IPv6 devices keep their own bindings.
+
 Disconnect redundant upstream cables before enabling AP mode. The AP bridge
-uses all declared Ethernet uplinks and could otherwise form a loop.
+includes the LAN and Ethernet uplinks and could otherwise form a loop.
+Ports removed from the bridge for other networks stay separate.

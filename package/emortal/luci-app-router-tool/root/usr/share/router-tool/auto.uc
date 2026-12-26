@@ -12,15 +12,41 @@ function array(value) {
 	return type(value) == 'array' ? value : value == null ? [] : split(value, /\s+/);
 }
 
-// Only board-declared uplinks belong to the factory preset. User-created
-// tunnels, VLANs and interfaces with similar names keep their own policy.
-export function wan_names() {
-	let names = json(readfile('/etc/board.json') || '{}')?.network?.wan?.interfaces;
+function board_network() {
+	return json(readfile('/etc/board.json') || '{}')?.network;
+}
+
+export function wan_names(board) {
+	let names = (board ?? board_network())?.wan?.interfaces;
 	return type(names) == 'array' && length(names) ? names : [ 'wan' ];
 }
 
 export function wan6_name(name) {
 	return name == 'wan' ? 'wan6' : name + '_6';
+}
+
+// A repurposed LAN port must be outside all bridges and explicitly assigned
+// to the WAN zone. It never selects the router role or gets factory defaults.
+export function uplinks(config) {
+	let board = board_network();
+	let declared = wan_names(board);
+	let ports = array(board?.lan?.ports || board?.lan?.device);
+	let members = [], bridged = [];
+	for (let _, zone in config.firewall)
+		if (zone['.type'] == 'zone' && zone.name == 'wan') push(members, ...array(zone.network));
+	for (let _, device in config.network)
+		if (device['.type'] == 'device' && device.type == 'bridge') push(bridged, ...array(device.ports));
+	let extra = filter(uniq(members), name => {
+		let net = config.network[name];
+		return name != 'lan' && index(declared, name) < 0 && net?.['.type'] == 'interface' &&
+			index([ 'dhcp', 'static', 'pppoe' ], net.proto) >= 0 &&
+			index(ports, net.device) >= 0 && index(bridged, net.device) < 0;
+	});
+	return { declared, extra, members };
+}
+
+function managed_v6(child) {
+	return child?.proto == 'dhcpv6' && child.disabled != '1' && child.auto != '0';
 }
 
 function wan6_device(parent, name, child, tracked) {
@@ -82,9 +108,10 @@ export function synchronize(uci, data, get_leases, before) {
 	if (uci.get_all('router-tool', 'main')?.['.type'] != 'settings')
 		die('Invalid router-tool.main settings section');
 	if (uci.get('router-tool', 'main', 'ap_mode') == '1') return [];
-	let wans = wan_names();
-	let primary = wans[0];
 	let interfaces = before?.network || uci.get_all('network') || {};
+	let layout = uplinks(before || { network: interfaces, firewall: uci.get_all('firewall') });
+	let wans = layout.declared;
+	let primary = wans[0];
 	// A LAN-only board or a deleted uplink must not acquire a dummy WAN.
 	if (!length(filter(wans, name => interfaces[name] || interfaces[wan6_name(name)]))) return [];
 	let proto = interfaces[primary]?.proto;
@@ -109,8 +136,11 @@ export function synchronize(uci, data, get_leases, before) {
 			continue;
 		}
 		let value = section[o.key];
-		if (!option_equal(o, value, o.expected)) o.custom = true;
-		o.expected = value;
+		if (!option_equal(o, value, o.expected)) {
+			o.custom = true;
+			o.expected = value;
+			dirty = true;
+		}
 	}
 	function ensure(config, type_name, sid) {
 		let section = uci.get_all(config, sid);
@@ -143,13 +173,18 @@ export function synchronize(uci, data, get_leases, before) {
 		}
 		return ensure(config, kind, sid);
 	}
+	function write(config, sid, key, value) {
+		if (equal(value, uci.get(config, sid, key))) return;
+		let ok = value == null ? uci.delete(config, sid, key) : uci.set(config, sid, key, value);
+		if (!ok) die(`Cannot set ${config}.${sid}.${key}`);
+		changed[config] = true;
+	}
 	function set(config, sid, values) {
 		if (sid == null) return;
 		let id = config + '/' + sid;
 		let kind = original[config]?.[sid]?.['.type'] ?? uci.get_all(config, sid)['.type'];
 		if (config != 'router-tool') owned[id] ??= {};
 		for (let key, value in values) {
-			let previous = uci.get(config, sid, key);
 			if (owned[id]) {
 				let option = owned[id][key];
 				if (option?.custom) continue;
@@ -159,10 +194,7 @@ export function synchronize(uci, data, get_leases, before) {
 				}
 				option.expected = value;
 			}
-			if (equal(value, previous)) continue;
-			let ok = value == null ? uci.delete(config, sid, key) : uci.set(config, sid, key, value);
-			if (!ok) die(`Cannot set ${config}.${sid}.${key}`);
-			changed[config] = true;
+			write(config, sid, key, value);
 		}
 	}
 	if (!state.manual_lan && !equal(state.lan, lan)) {
@@ -177,7 +209,7 @@ export function synchronize(uci, data, get_leases, before) {
 			let network = options('network');
 			if (parent) {
 				let v6 = interfaces[net];
-				if ((v6?.proto && v6.proto != 'dhcpv6') || v6?.disabled == '1' || v6?.auto == '0') return;
+				if (v6 && !managed_v6(v6)) return;
 				let device = wan6_device(interfaces[parent], parent, v6, owned['network/' + net]?.device);
 				if (device) network.device = device;
 			}
@@ -224,9 +256,33 @@ export function synchronize(uci, data, get_leases, before) {
 		}
 		set('router-tool', 'main', { auto_role: role });
 	}
+	// A role change already applied the board presets above. Otherwise
+	// follow a protocol switch only for an owned or explicitly paired client.
+	for (let name in previous == role ? [ ...wans, ...layout.extra ] : layout.extra) {
+		let parent = interfaces[name], v6 = wan6_name(name);
+		let child = interfaces[v6];
+		if (!managed_v6(child)) continue;
+		let tracked = owned['network/' + v6]?.device;
+		let manual = index(layout.extra, name) >= 0;
+		if (manual ? (child['.type'] != 'interface' || !child.device || index(layout.members, v6) < 0 ||
+		    parent.disabled == '1' || parent.ipv6 == '0') : !tracked) continue;
+		let device = wan6_device(parent, name, child, tracked);
+		if (!device) continue;
+		if (manual) {
+			// Automatic PPP IPv6 would create a dynamic interface with the
+			// same name as the explicitly configured DHCPv6 client.
+			if (parent.proto == 'pppoe' && parent.ipv6 == null)
+				write('network', name, 'ipv6', '1');
+			write('network', v6, 'device', device);
+		}
+		else if (device != tracked.expected) {
+			set('network', v6, { device });
+			dirty = true;
+		}
+	}
 	// A PPPoE primary does not rule out a DHCP subnet on a second WAN.
 	let checked = state.checked_wans;
-	let active = filter(wans, name => interfaces[name]?.proto && interfaces[name].disabled != '1' &&
+	let active = filter([ ...wans, ...layout.extra ], name => interfaces[name]?.proto && interfaces[name].disabled != '1' &&
 		index([ 'pppoe', 'none' ], interfaces[name].proto) < 0);
 	let pending = filter(active, name => index(checked, name) < 0);
 	let leases = lan.proto == 'static' && !state.manual_lan && length(pending) && get_leases ? get_leases(active) : {};
@@ -254,18 +310,6 @@ export function synchronize(uci, data, get_leases, before) {
 		}
 		push(checked, ...unchecked);
 		dirty = true;
-	}
-	if (previous == role) {
-		for (let name in wans) {
-			let v6 = wan6_name(name);
-			let device = owned['network/' + v6]?.device;
-			let child = interfaces[v6];
-			if (!device || child?.proto != 'dhcpv6' || child.disabled == '1' || child.auto == '0') continue;
-			let expected = wan6_device(interfaces[name], name, child, device);
-			if (!expected || device.expected == expected) continue;
-			set('network', v6, { device: expected });
-			dirty = true;
-		}
 	}
 	if (dirty) {
 		state.lan = lan_context(uci);
