@@ -106,52 +106,58 @@ generate_static_network() {
 	fi
 }
 
-add_wan_to_zone() {
-	local zone="$1" name networks
-	shift
-	config_get name "$zone" name
-	[ "$name" = wan ] || return 0
-	config_get networks "$zone" network
-	for name in wan wan6; do
-		list_contains networks "$name" && uci -q del_list "firewall.$zone.network=$name"
-	done
-	for name in "$@"; do
-		list_contains networks "$name" ||
-			uci add_list "firewall.$zone.network=$name"
-	done
+collect_zone_networks() {
+	local name members
+	config_get name "$1" name
+	config_get members "$1" network
+	append assigned "$members"
+	[ "$name" = wan ] && zone="$1"
 }
 
-generate_wan_defaults() (
+wan_default_commands() {
+	local name interface ignore zone members assigned pools section uplinks="$*"
 	. /lib/functions.sh
-	if [ -s /etc/config/firewall ]; then
-		config_load firewall
-		config_foreach add_wan_to_zone zone "$@"
+	if [ -s /etc/config/firewall ] && config_load firewall; then
+		config_foreach collect_zone_networks zone
+		if [ -n "$zone" ]; then
+			config_get members "$zone" network
+			for name in wan wan6; do
+				list_contains uplinks "$name" && continue
+				list_contains members "$name" && echo "del_list firewall.$zone.network=$name"
+			done
+			for name in "$@"; do
+				list_contains assigned "$name" || echo "add_list firewall.$zone.network=$name"
+			done
+		fi
 	fi
 	[ -s /etc/config/dhcp ] || return 0
-	local name
-	if [ "$(uci -q get dhcp.wan.interface)" = wan ] && [ "$(uci -q get dhcp.wan.ignore)" = 1 ]; then
-		uci -q delete dhcp.wan
-	fi
-	for name in "$@"; do
-		uci -q get "dhcp.$name" >/dev/null && continue
-		uci -q batch <<-EOF
-			set dhcp.$name=dhcp
-			set dhcp.$name.interface='$name'
-			set dhcp.$name.ignore='1'
-		EOF
+	config_load dhcp || return 1
+	config_get interface wan interface
+	config_get ignore wan ignore
+	[ "$interface" = wan ] && [ "$ignore" = 1 ] && echo "delete dhcp.wan"
+	for section in $CONFIG_SECTIONS; do
+		config_get interface "$section" interface
+		[ -n "$interface" ] && append pools "$interface"
 	done
-)
+	for name in "$@"; do
+		list_contains CONFIG_SECTIONS "$name" && continue
+		list_contains pools "$name" && continue
+		echo "set dhcp.$name=dhcp"
+		echo "set dhcp.$name.interface=$name"
+		echo "set dhcp.$name.ignore=1"
+	done
+}
 
 addr_offset=2
 generate_network() {
 	local ports device macaddr metric protocol type ipaddr netmask vlan role interfaces
-	local bridge=$2 v6="${1}6"
+	local bridge=$2 v6="${1}6" v6_device="" v6_metric="" ppp_ipv6=""
 
 	json_select network
 		json_select "$1"
 			json_get_vars device macaddr metric protocol ipaddr netmask vlan role
 			json_get_values ports ports
-			json_get_values interfaces interfaces
+			[ "$1" = wan ] && json_get_values interfaces interfaces
 		json_select ..
 	json_select ..
 
@@ -160,6 +166,7 @@ generate_network() {
 
 	if [ "$role" = wan ]; then
 		v6="${1}_6"
+		v6_metric="$metric"
 		wan_networks="$wan_networks $1"
 	fi
 
@@ -243,14 +250,7 @@ generate_network() {
 			[ "$type" = "bridge" ] && device="br-$1"
 
 			uci set network.$1.proto='dhcp'
-			[ -e /proc/sys/net/ipv6 ] && {
-				uci -q batch <<-EOF
-					delete network.$v6
-					set network.$v6='interface'
-					set network.$v6.device='$device'
-					set network.$v6.proto='dhcpv6'
-				EOF
-			}
+			v6_device="$device"
 		;;
 
 		pppoe)
@@ -259,15 +259,8 @@ generate_network() {
 				set network.$1.username='username'
 				set network.$1.password='password'
 			EOF
-			[ -e /proc/sys/net/ipv6 ] && {
-				uci -q batch <<-EOF
-					set network.$1.ipv6='1'
-					delete network.$v6
-					set network.$v6='interface'
-					set network.$v6.device='@${1}'
-					set network.$v6.proto='dhcpv6'
-				EOF
-			}
+			v6_device="@$1"
+			ppp_ipv6="set network.$1.ipv6=1"
 		;;
 
 		ncm|\
@@ -280,9 +273,18 @@ generate_network() {
 		;;
 	esac
 
-	if [ "$role" = wan ] && [ -e /proc/sys/net/ipv6 ] && [ "$(uci -q get "network.$v6.proto")" = dhcpv6 ]; then
-		[ -z "$metric" ] || uci set "network.$v6.metric=$metric"
-		wan_networks="$wan_networks $v6"
+	if [ -n "$v6_device" ] && [ -e /proc/sys/net/ipv6 ]; then
+		uci -q batch <<-EOF
+			$ppp_ipv6
+			delete network.$v6
+			set network.$v6='interface'
+			set network.$v6.device='$v6_device'
+			set network.$v6.proto='dhcpv6'
+			${v6_metric:+set network.$v6.metric='$v6_metric'}
+		EOF
+		if [ "$role" = wan ]; then
+			wan_networks="$wan_networks $v6"
+		fi
 	fi
 }
 
@@ -615,7 +617,7 @@ if [ ! -s /etc/config/network ]; then
 	json_get_keys keys network
 	wan_networks=
 	for key in $keys; do generate_network "$key" "$bridge_name"; done
-	[ -z "$wan_networks" ] || generate_wan_defaults $wan_networks
+	[ -z "$wan_networks" ] || wan_default_commands $wan_networks | uci -q batch
 
 	json_get_keys keys switch
 	for key in $keys; do generate_switch $key; done

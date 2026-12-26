@@ -58,21 +58,23 @@ ucidef_set_interface() {
 		esac
 	fi
 
-	json_get_var device device
+	[ "$role" = wan ] && json_get_var device device
 	json_select ..
-	# Keep a port inventory for rpcd and LuCI. Its interfaces list
-	# distinguishes independent uplinks from a ports-only WAN bridge.
+	# Logical uplinks can share a port. Only the physical inventory
+	# exposed to rpcd and LuCI should collapse those devices.
 	if [ "$role" = wan ] && [ "$network" != wan ] && [ -n "$device" ]; then
 		json_select_object wan
 		json_get_values names interfaces
-		json_get_values ports ports
-		if ! list_contains names "$network" && ! list_contains ports "$device"; then
+		if ! list_contains names "$network"; then
 			json_select_array interfaces
 			json_add_string "" "$network"
 			json_close_array
-			json_select_array ports
-			json_add_string "" "$device"
-			json_close_array
+			json_get_values ports ports
+			if ! list_contains ports "$device"; then
+				json_select_array ports
+				json_add_string "" "$device"
+				json_close_array
+			fi
 		fi
 		json_select ..
 	fi
