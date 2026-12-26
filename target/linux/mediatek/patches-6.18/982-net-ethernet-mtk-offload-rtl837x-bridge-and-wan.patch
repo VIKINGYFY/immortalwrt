@@ -1,10 +1,13 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Tue, 15 Dec 2026 22:35:55 +0800
-Subject: [PATCH] net: ethernet: mtk: classify RTL837x bridge and WAN flows
+Date: Sat, 26 Dec 2026 20:41:17 +0800
+Subject: [PATCH] net: ethernet: mtk: offload routed PPPoE on RTL837x
 
-Resolve the ingress and egress ports for bridged and routed flows on
-NETSYS v3. Allow a single WAN VLAN and keep stacked VLANs and PPPoE in
-software.
+Resolve both RTL837x ports and the ingress PPE on NETSYS v3. Permit
+plain IP or a single PPPoE session on a standalone WAN with an
+optional 802.1Q tag. Check the flowtable ingress SID and
+inner protocol before binding. Apply the existing PPPoE push action
+after programming the egress service and customer VLAN tags.
+Keep stacked customer VLANs and bridged PPPoE in software.
 
 Split from:
 - 981-net-ethernet-mtk-offload-rtl837x-untagged-bridge.patch
@@ -22,7 +25,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
 +++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
-@@ -3,6 +3,7 @@
+@@ -3,10 +3,12 @@
   *  Copyright (C) 2020 Felix Fietkau <nbd@nbd.name>
   */
  
@@ -30,7 +33,21 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #include <linux/if_ether.h>
  #include <linux/rhashtable.h>
  #include <linux/ip.h>
-@@ -177,10 +178,10 @@ mtk_flow_mangle_ipv4(const struct flow_a
+ #include <linux/ipv6.h>
++#include <linux/ppp_defs.h>
+ #include <net/flow_offload.h>
+ #include <net/pkt_cls.h>
+ #include <net/dsa.h>
+@@ -34,6 +36,8 @@ struct mtk_flow_data {
+ 	__be16 dst_port;
+ 
+ 	u16 vlan_in;
++	u8 ingress_dmac[ETH_ALEN];
++	bool wan_ingress;
+ 
+ 	struct {
+ 		struct {
+@@ -177,10 +181,10 @@ mtk_flow_mangle_ipv4(const struct flow_a
   * Inspect *dev as a DSA user netdev.  On success, substitute *dev with
   * the conduit netdev, return the DSA user port's dp->index, and in
   * *push_vid hand back either 0 (native MTK tag; the PPE injects its
@@ -43,7 +60,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
   * VLAN-shaped YT922x four-byte port tag.
   *
   * push_vid may be NULL for callers that only want the idev->conduit
-@@ -207,6 +208,7 @@ mtk_flow_get_dsa_port(struct net_device
+@@ -207,6 +211,7 @@ mtk_flow_get_dsa_port(struct net_device
  			*push_vid = 0;
  		break;
  	case DSA_TAG_PROTO_MXL862_8021Q:
@@ -51,7 +68,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		if (push_vid)
  			*push_vid = dsa_tag_8021q_standalone_vid(dp);
  		break;
-@@ -236,7 +238,8 @@ mtk_flow_get_dsa_port(struct net_device
+@@ -236,7 +241,8 @@ mtk_flow_get_dsa_port(struct net_device
  static int
  mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
  			   struct net_device *dev, const u8 *dest_mac,
@@ -61,7 +78,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  {
  	struct mtk_wdma_info info = {};
  	struct mtk_mac *mac;
-@@ -280,7 +283,9 @@ mtk_flow_set_output_device(struct mtk_et
+@@ -280,7 +286,9 @@ mtk_flow_set_output_device(struct mtk_et
  		return -EOPNOTSUPP;
  
  	if (dsa_port >= 0) {
@@ -72,7 +89,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			/* Reserve one of the PPE's two VLAN slots for the CPU tag.
  			 * Preserve the full TCI: YT9224 port 7 uses bit 12 (DEI).
  			 */
-@@ -327,17 +332,118 @@ mtk_flow_is_valid_idev(const struct mtk_
+@@ -327,17 +335,157 @@ mtk_flow_is_valid_idev(const struct mtk_
  	return false;
  }
  
@@ -83,7 +100,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +static int
 +mtk_flow_rtl837x_svid(struct mtk_eth *eth, struct net_device *idev,
 +		      struct net_device *in, struct net_device *odev,
-+		      const struct ethhdr *eh, bool l2, u8 *ingress_dmac)
++		      struct mtk_flow_data *data, bool l2)
 +{
 +#if IS_ENABLED(CONFIG_NET_DSA)
 +	struct net_device *out, *br, *ibr;
@@ -112,7 +129,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	if (l2 && idev == in) {
 +		if (!br)
 +			return -EOPNOTSUPP;
-+		idev = br_fdb_find_port(br, eh->h_source, 0);
++		idev = br_fdb_find_port(br, data->eth.h_source, 0);
 +	}
 +	if (!idev)
 +		return -EOPNOTSUPP;
@@ -124,7 +141,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	if (ibr && (!netif_is_bridge_master(ibr) || br_vlan_enabled(ibr)))
 +		return -EOPNOTSUPP;
 +	if (br && br == ibr) {
-+		if (l2 && br_fdb_find_port(br, eh->h_dest, 0) != odev)
++		if (l2 && br_fdb_find_port(br, data->eth.h_dest, 0) != odev)
 +			return -EOPNOTSUPP;
 +	} else {
 +		/* Route only between a standalone WAN port and an
@@ -132,8 +149,9 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +		 */
 +		if (l2 || !!ibr == !!br)
 +			return -EOPNOTSUPP;
-+		ether_addr_copy(ingress_dmac, ibr ? ibr->dev_addr : idev->dev_addr);
-+		if (!is_valid_ether_addr(ingress_dmac))
++		data->wan_ingress = !ibr;
++		ether_addr_copy(data->ingress_dmac, ibr ? ibr->dev_addr : idev->dev_addr);
++		if (!is_valid_ether_addr(data->ingress_dmac))
 +			return -EOPNOTSUPP;
 +	}
 +
@@ -145,8 +163,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +
 +static int
 +mtk_flow_get_ingress(struct mtk_eth *eth, int ifindex, struct net_device *odev,
-+		     const struct ethhdr *eh, bool l2, int *ppe_index,
-+		     u8 *ingress_dmac)
++		     struct mtk_flow_data *data, bool l2, int *ppe_index)
 +{
 +	struct net_device *idev, *conduit;
 +	int svid;
@@ -162,14 +179,53 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +
 +		*ppe_index = mac->ppe_idx;
 +	}
-+	svid = mtk_flow_rtl837x_svid(eth, idev, conduit, odev, eh, l2,
-+				     ingress_dmac);
++	svid = mtk_flow_rtl837x_svid(eth, idev, conduit, odev, data, l2);
 +	rcu_read_unlock();
 +
 +	if (WARN_ON(*ppe_index >= eth->soc->ppe_num))
 +		return -EINVAL;
 +
 +	return svid;
++}
++
++/* Only the standalone WAN may terminate a session. The service VID
++ * and optional customer VID use the VLAN slots, the SID has its own
++ * field. Do not combine a WAN session with a VLAN on the LAN side.
++ */
++static int
++mtk_flow_rtl837x_pppoe(struct flow_rule *rule, const struct mtk_flow_data *data,
++		       u16 addr_type, u8 l4proto, __be16 *ingress_sid)
++{
++	bool pop = flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PPPOE);
++	struct flow_match_pppoe match;
++	__be16 proto;
++
++	if (!pop && !data->pppoe.num)
++		return 0;
++	if ((l4proto != IPPROTO_TCP && l4proto != IPPROTO_UDP) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS) ||
++	    is_zero_ether_addr(data->ingress_dmac) ||
++	    pop != data->wan_ingress || (pop && data->pppoe.num) ||
++	    (pop ? data->vlan.num : data->vlan_in))
++		return -EOPNOTSUPP;
++
++	if (!pop)
++		return data->pppoe.sid && data->pppoe.sid != 0xffff ?
++			0 : -EOPNOTSUPP;
++
++	flow_rule_match_pppoe(rule, &match);
++	proto = addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS ?
++		htons(PPP_IP) : htons(PPP_IPV6);
++	if (match.mask->type != htons(0xffff) ||
++	    match.mask->session_id != htons(0xffff) ||
++	    match.mask->ppp_proto != htons(0xffff) ||
++	    match.key->type != htons(ETH_P_PPP_SES) ||
++	    match.key->ppp_proto != proto ||
++	    !match.key->session_id || match.key->session_id == htons(0xffff))
++		return -EOPNOTSUPP;
++
++	*ingress_sid = match.key->session_id;
++	return 0;
 +}
 +
  static int
@@ -186,13 +242,13 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	struct mtk_flow_entry *entry;
  	int offload_type = 0;
 +	int ingress_svid;
-+	u8 ingress_dmac[ETH_ALEN] = {};
++	__be16 ingress_sid = 0;
 +	bool vlan_pop = false, routed;
 +	u16 cvid = 0;
  	int wed_index = -1;
  	u16 addr_type = 0;
  	u16 wcid = 0;
-@@ -349,35 +455,10 @@ mtk_flow_offload_replace(struct mtk_eth
+@@ -349,35 +497,10 @@ mtk_flow_offload_replace(struct mtk_eth
  				   mtk_flow_ht_params))
  		return -EEXIST;
  
@@ -231,7 +287,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
  		struct flow_match_control match;
-@@ -459,6 +540,7 @@ mtk_flow_offload_replace(struct mtk_eth
+@@ -459,6 +582,7 @@ mtk_flow_offload_replace(struct mtk_eth
  			data.vlan.num++;
  			break;
  		case FLOW_ACTION_VLAN_POP:
@@ -239,7 +295,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			break;
  		case FLOW_ACTION_PPPOE_PUSH:
  			if (data.pppoe.num == 1 ||
-@@ -477,6 +559,39 @@ mtk_flow_offload_replace(struct mtk_eth
+@@ -477,6 +601,43 @@ mtk_flow_offload_replace(struct mtk_eth
  	    !is_valid_ether_addr(data.eth.h_dest))
  		return -EINVAL;
  
@@ -247,15 +303,14 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +		return -EOPNOTSUPP;
 +
 +	ingress_svid = mtk_flow_get_ingress(eth, meta.key->ingress_ifindex,
-+					   odev, &data.eth,
-+					   offload_type == MTK_PPE_PKT_TYPE_BRIDGE,
-+					   &ppe_index, ingress_dmac);
++					    odev, &data,
++					    offload_type == MTK_PPE_PKT_TYPE_BRIDGE,
++					    &ppe_index);
 +	if (ingress_svid < 0)
 +		return ingress_svid;
-+	routed = !is_zero_ether_addr(ingress_dmac);
++	routed = !is_zero_ether_addr(data.ingress_dmac);
 +	if (ingress_svid) {
-+		if (data.pppoe.num || data.vlan.num > 1 ||
-+		    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PPPOE) ||
++		if (data.vlan.num > 1 ||
 +		    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN))
 +			return -EOPNOTSUPP;
 +		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
@@ -274,12 +329,17 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +			if (!routed || !cvid || vlan_pop)
 +				return -EOPNOTSUPP;
 +		}
++
++		err = mtk_flow_rtl837x_pppoe(rule, &data, addr_type, l4proto,
++					     &ingress_sid);
++		if (err)
++			return err;
 +	}
 +
  	err = mtk_foe_entry_prepare(eth, &foe, offload_type, l4proto, 0,
  				    data.eth.h_source, data.eth.h_dest);
  	if (err)
-@@ -524,6 +639,10 @@ mtk_flow_offload_replace(struct mtk_eth
+@@ -524,6 +685,10 @@ mtk_flow_offload_replace(struct mtk_eth
  		if (offload_type == MTK_PPE_PKT_TYPE_BRIDGE)
  			return -EOPNOTSUPP;
  
@@ -290,7 +350,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		switch (act->mangle.htype) {
  		case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
  		case FLOW_ACT_MANGLE_HDR_TYPE_UDP:
-@@ -551,18 +670,22 @@ mtk_flow_offload_replace(struct mtk_eth
+@@ -551,18 +716,22 @@ mtk_flow_offload_replace(struct mtk_eth
  
  	err = mtk_flow_set_output_device(eth, &foe, odev, data.eth.h_dest,
  					 &wed_index, &wcid,
@@ -317,13 +377,14 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	if (data.pppoe.num == 1)
  		mtk_foe_entry_set_pppoe(eth, &foe, data.pppoe.sid);
-@@ -577,6 +700,9 @@ mtk_flow_offload_replace(struct mtk_eth
+@@ -577,6 +746,10 @@ mtk_flow_offload_replace(struct mtk_eth
  	entry->rx_wed_index = -1;
  	entry->ppe_index = ppe_index;
  	entry->wcid = wcid;
 +	entry->ingress_svid = ingress_svid;
 +	entry->ingress_cvid = data.vlan_in;
-+	ether_addr_copy(entry->ingress_dmac, ingress_dmac);
++	entry->ingress_pppoe_sid = ingress_sid;
++	ether_addr_copy(entry->ingress_dmac, data.ingress_dmac);
  
  	err = mtk_foe_entry_commit(eth->ppe[entry->ppe_index], entry);
  	if (err < 0)

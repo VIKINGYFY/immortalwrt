@@ -1,10 +1,12 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Tue, 15 Dec 2026 22:35:55 +0800
-Subject: [PATCH] net: ethernet: mtk: encode RTL837x tags in PPE entries
+Date: Sat, 26 Dec 2026 20:41:17 +0800
+Subject: [PATCH] net: ethernet: mtk: validate RTL837x PPPoE binds
 
-Represent the destination service VID, optional customer VLAN and routed
-hop count in hardware entries. Validate source service tags and MAC
-addresses before binding.
+Encode the egress service tag and optional customer VLAN. Preserve TTL
+on bridged traffic. Match the source port, customer VID and destination
+MAC before binding a routed flow. Only accept IP session frames with
+the exact PPPoE SID and FOE address family. Never create a bridge
+subflow from a PPPoE miss.
 
 Split from:
 - 981-net-ethernet-mtk-offload-rtl837x-untagged-bridge.patch
@@ -22,7 +24,15 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/ethernet/mediatek/mtk_ppe.c
 +++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
-@@ -427,6 +427,24 @@ int mtk_foe_entry_set_vlan(struct mtk_et
+@@ -9,6 +9,7 @@
+ #include <linux/if_ether.h>
+ #include <linux/if_vlan.h>
+ #include <linux/if_pppox.h>
++#include <linux/ip.h>
+ #include <linux/ppp_defs.h>
+ 
+ #include <net/cfg80211.h>
+@@ -427,6 +428,24 @@ int mtk_foe_entry_set_vlan(struct mtk_et
  	}
  }
  
@@ -47,7 +57,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  int mtk_foe_entry_set_pppoe(struct mtk_eth *eth, struct mtk_foe_entry *entry,
  			    int sid)
  {
-@@ -1015,6 +1033,7 @@ mtk_foe_entry_commit_subflow(struct mtk_
+@@ -1015,6 +1034,7 @@ mtk_foe_entry_commit_subflow(struct mtk_
  	flow_info->hash = hash;
  	flow_info->wed_index = entry->wed_index;
  	flow_info->wcid = entry->wcid;
@@ -55,10 +65,47 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	/* all subflows of a bridge entry come from one station */
  	entry->rx_wed_index = rx_wed_index;
-@@ -1049,6 +1068,18 @@ mtk_foe_entry_commit_subflow(struct mtk_
+@@ -1049,6 +1069,55 @@ mtk_foe_entry_commit_subflow(struct mtk_
  	__mtk_foe_entry_commit(ppe, &flow_info->data, hash);
  }
  
++#if IS_ENABLED(CONFIG_NET_DSA)
++/* skb->data points at the RTL837x service tag. Only a session carrying
++ * uncompressed IPv4 or IPv6 may seed a routed PPE entry.
++ */
++static int mtk_ppe_rtl837x_pppoe(const struct sk_buff *skb, int off,
++				 __be16 *sid)
++{
++	const struct pppoe_hdr *ph;
++	u8 buf[PPPOE_SES_HLEN];
++	const u8 *p;
++	u16 len;
++
++	p = skb_header_pointer(skb, off, sizeof(buf), buf);
++	if (!p)
++		return -EINVAL;
++
++	ph = (const struct pppoe_hdr *)p;
++	len = ntohs(ph->length);
++	if (ph->ver != 1 || ph->type != 1 || ph->code ||
++	    !ph->sid || ph->sid == htons(0xffff) ||
++	    len > skb->len - off - sizeof(*ph))
++		return -EINVAL;
++
++	*sid = ph->sid;
++	switch (get_unaligned_be16(p + sizeof(*ph))) {
++	case PPP_IP:
++		return len >= sizeof(__be16) + sizeof(struct iphdr) ?
++			MTK_PPE_PKT_TYPE_IPV4_HNAPT : -EINVAL;
++	case PPP_IPV6:
++		return len >= sizeof(__be16) + sizeof(struct ipv6hdr) ?
++			MTK_PPE_PKT_TYPE_IPV6_ROUTE_5T : -EINVAL;
++	default:
++		return -EINVAL;
++	}
++}
++#endif
++
 +static bool
 +mtk_ppe_rtl837x_mac_match(struct mtk_eth *eth, struct mtk_foe_entry *entry,
 +			  const struct ethhdr *eh)
@@ -74,7 +121,13 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash,
  			 int rx_wed_index, u16 rx_wcid)
  {
-@@ -1065,7 +1096,37 @@ void __mtk_ppe_check_skb(struct mtk_ppe
+@@ -1061,11 +1130,50 @@ void __mtk_ppe_check_skb(struct mtk_ppe
+ 	struct hlist_node *n;
+ 	struct ethhdr *eh;
+ 	bool found = false;
++	__be16 pppoe_sid = 0;
++	int pppoe_type = 0;
+ 	int entry_len;
  	int dscp;
  	u8 *tag;
  
@@ -104,15 +157,31 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +			if (!key.vlan)
 +				return;
 +		}
-+		if (sh->h_vlan_encapsulated_proto != htons(ETH_P_IP) &&
-+		    sh->h_vlan_encapsulated_proto != htons(ETH_P_IPV6))
++		if (sh->h_vlan_encapsulated_proto == htons(ETH_P_PPP_SES)) {
++			int off = key.vlan ? 2 * VLAN_HLEN : VLAN_HLEN;
++
++			pppoe_type = mtk_ppe_rtl837x_pppoe(skb, off, &pppoe_sid);
++			if (pppoe_type < 0)
++				return;
++		} else if (sh->h_vlan_encapsulated_proto != htons(ETH_P_IP) &&
++			   sh->h_vlan_encapsulated_proto != htons(ETH_P_IPV6)) {
 +			return;
++		}
 +	}
 +
  	/* An untagged access frame does not expose its bridge PVID to PPE.
  	 * Do not bind it using a MAC-only key shared by distinct VLANs.
  	 */
-@@ -1090,6 +1151,22 @@ void __mtk_ppe_check_skb(struct mtk_ppe
+@@ -1084,12 +1192,35 @@ void __mtk_ppe_check_skb(struct mtk_ppe
+ 	if (FIELD_GET(MTK_FOE_IB1_STATE, hwe->ib1) == MTK_FOE_STATE_BIND)
+ 		goto out;
+ 
++	if (pppoe_sid && mtk_get_ib1_pkt_type(ppe->eth, hwe->ib1) != pppoe_type)
++		goto out;
++
+ 	entry_len = mtk_flow_entry_match_len(ppe->eth, hwe);
+ 	memcpy(&foe, hwe, entry_len);
+ 
  	dscp = mtk_ppe_skb_dscp(skb);
  
  	hlist_for_each_entry_safe(entry, n, head, list) {
@@ -120,7 +189,11 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +			continue;
 +
 +		if (key.svid) {
-+			if (entry->ingress_cvid != key.vlan)
++			if (entry->ingress_cvid != key.vlan ||
++			    entry->ingress_pppoe_sid != pppoe_sid)
++				continue;
++			if (pppoe_sid &&
++			    mtk_get_ib1_pkt_type(ppe->eth, entry->data.ib1) != pppoe_type)
 +				continue;
 +			/* Routed entries contain the rewritten output MACs. */
 +			if (!is_zero_ether_addr(entry->ingress_dmac)) {
@@ -135,8 +208,13 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		if (found ||
  		    !mtk_flow_entry_match(ppe->eth, entry, &foe, entry_len)) {
  			if (entry->hash == hash)
-@@ -1112,11 +1189,9 @@ void __mtk_ppe_check_skb(struct mtk_ppe
- 	if (found)
+@@ -1109,14 +1240,13 @@ void __mtk_ppe_check_skb(struct mtk_ppe
+ 		__mtk_foe_entry_commit(ppe, &entry->data, hash);
+ 	}
+ 
+-	if (found)
++	/* A PPPoE miss must never fall back to a MAC-only bridge rule. */
++	if (found || pppoe_sid)
  		goto out;
  
 -	eh = eth_hdr(skb);
@@ -147,7 +225,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	switch (skb->protocol) {
  #if IS_ENABLED(CONFIG_NET_DSA)
  	case htons(ETH_P_XDSA):
-@@ -1124,6 +1199,8 @@ void __mtk_ppe_check_skb(struct mtk_ppe
+@@ -1124,6 +1254,8 @@ void __mtk_ppe_check_skb(struct mtk_ppe
  			goto out;
  
  		switch (skb->dev->dsa_ptr->tag_ops->proto) {
@@ -166,17 +244,18 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	struct {} key_end;
  
-@@ -320,6 +321,9 @@ struct mtk_flow_entry {
+@@ -320,6 +321,10 @@ struct mtk_flow_entry {
  	u16 hash;
  	u16 wcid;
  	u16 rx_wcid;
 +	u16 ingress_svid;
 +	u16 ingress_cvid;
++	__be16 ingress_pppoe_sid;
 +	u8 ingress_dmac[ETH_ALEN];
  	struct mtk_foe_entry data;
  	struct rhash_head node;
  	unsigned long cookie;
-@@ -413,6 +417,9 @@ int mtk_foe_entry_set_dsa(struct mtk_eth
+@@ -413,6 +418,9 @@ int mtk_foe_entry_set_dsa(struct mtk_eth
  			  int port);
  int mtk_foe_entry_set_vlan(struct mtk_eth *eth, struct mtk_foe_entry *entry,
  			   int vid);
