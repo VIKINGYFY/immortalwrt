@@ -16,10 +16,9 @@ int ppe_xlt_idx_alloc(struct qca_ppe_priv *priv)
 	/* The upper rows carry routed VLAN selectors. Bridge/DSA rules must
 	 * never consume them: their source-info action is a separate resource
 	 * class and is selected by the routed allocator below. */
-	idx = find_next_zero_bit(priv->xlt_bitmap,
-				 PPE_XLT_TBL_NUM - QCA_PPE_ROUTED_XLT_SLOTS,
+	idx = find_next_zero_bit(priv->xlt_bitmap, PPE_XLT_ROUTED_START,
 				 QCA_PPE_DSA_SERVICE_MAX);
-	if (idx >= PPE_XLT_TBL_NUM - QCA_PPE_ROUTED_XLT_SLOTS)
+	if (idx >= PPE_XLT_ROUTED_START)
 		return -ENOSPC;
 
 	set_bit(idx, priv->xlt_bitmap);
@@ -31,9 +30,9 @@ int ppe_routed_xlt_idx_alloc(struct qca_ppe_priv *priv)
 	int idx;
 
 	lockdep_assert_held(&priv->vlan_lock);
-	idx = find_next_zero_bit(priv->xlt_bitmap, PPE_XLT_TBL_NUM,
-				 PPE_XLT_TBL_NUM - QCA_PPE_ROUTED_XLT_SLOTS);
-	if (idx >= PPE_XLT_TBL_NUM)
+	idx = find_next_zero_bit(priv->xlt_bitmap, PPE_XLT_NO_VLAN,
+				 PPE_XLT_ROUTED_START);
+	if (idx >= PPE_XLT_NO_VLAN)
 		return -ENOSPC;
 
 	set_bit(idx, priv->xlt_bitmap);
@@ -104,6 +103,21 @@ void ppe_xlt_idx_free(struct qca_ppe_priv *priv, int *idx)
 	ppe_xlt_clear(priv, *idx);
 	clear_bit(*idx, priv->xlt_bitmap);
 	*idx = -1;
+}
+
+/* The trap for link-local frames comes after the translation, so none may be
+ * dropped here. The lowest matching index wins: the last rule gets what no
+ * VLAN's rule takes, and only the trap lets a frame out of a VSI that has no
+ * members.
+ */
+static void ppe_xlt_no_vlan_set(struct qca_ppe_priv *priv, u32 ports)
+{
+	regmap_write(priv->regmap, PPE_XLT_RULE_TBL(PPE_XLT_NO_VLAN),
+		     PPE_XLT_VALID | FIELD_PREP(PPE_XLT_PORT_BMP, ports) |
+		     PPE_XLT_SKEY_FMT | PPE_XLT_CKEY_FMT_0);
+	regmap_write(priv->regmap, PPE_XLT_RULE_W1(PPE_XLT_NO_VLAN),
+		     PPE_XLT_CKEY_FMT_1);
+	regmap_write(priv->regmap, PPE_XLT_RULE_TBL(PPE_XLT_NO_VLAN) + 8, 0);
 }
 
 static void ppe_eg_vsi_tag_port_set(struct qca_ppe_priv *priv,
@@ -235,6 +249,14 @@ int qca_ppe_vlan_setup(struct dsa_switch *ds)
 	regmap_update_bits(priv->regmap, PPE_EG_BRIDGE_CONFIG,
 			   PPE_EG_L2_EDIT_EN, 0);
 
+	/* An entry nobody has written holds every port as a member. */
+	set_bit(PPE_VSI_NO_VLAN, priv->vsi_bitmap);
+	regmap_write(priv->regmap, PPE_VSI_TBL(PPE_VSI_NO_VLAN), 0);
+	regmap_write(priv->regmap, PPE_VSI_TBL(PPE_VSI_NO_VLAN) + 4, 0);
+
+	set_bit(PPE_XLT_NO_VLAN, priv->xlt_bitmap);
+	ppe_xlt_action_set(priv, PPE_XLT_NO_VLAN, PPE_VSI_NO_VLAN, 0);
+
 	return 0;
 }
 
@@ -254,9 +276,7 @@ int qca_ppe_port_vlan_filtering(struct dsa_switch *ds, int port,
 			   PPE_PORT_EG_VSI_TAG_EN,
 			   vlan_filtering ? PPE_PORT_EG_VSI_TAG_EN : 0);
 
-	/* Every VLAN the port is a member of has a rule naming the port, and
-	 * so does its PVID, so a miss is a frame the bridge would drop.
-	 */
+	/* Keep miss-drop enabled while the final translation is updated. */
 	regmap_update_bits(priv->regmap, PPE_PORT_VLAN_CFG(port),
 			   PPE_VLAN_XLT_MISS_FWD,
 			   vlan_filtering ?
@@ -267,6 +287,7 @@ int qca_ppe_port_vlan_filtering(struct dsa_switch *ds, int port,
 	else
 		priv->vlan_filtering &= ~BIT(port);
 
+	ppe_xlt_no_vlan_set(priv, priv->vlan_filtering);
 	ppe_port_def_cvid_set(priv, port, priv->port_pvid[port],
 			      vlan_filtering && priv->port_pvid[port]);
 

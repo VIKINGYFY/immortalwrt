@@ -362,14 +362,14 @@ void ppe_vsi_member_set(struct qca_ppe_priv *priv, u32 vsi,
 }
 
 /* VSI 0 is skipped: it carries the ports no bridge has claimed, whose flood set
- * is the host alone whatever their flags say.
+ * is the host alone whatever their flags say. The miss VSI stays empty.
  */
 static void ppe_vsi_flood_refresh(struct qca_ppe_priv *priv)
 {
 	int vsi;
 
 	for_each_set_bit(vsi, priv->vsi_bitmap, PPE_VSI_MAX)
-		if (vsi && !test_bit(vsi, priv->vsi_retired))
+		if (vsi && vsi != PPE_VSI_NO_VLAN && !test_bit(vsi, priv->vsi_retired))
 			ppe_vsi_member_set(priv, vsi, priv->vsi_member[vsi]);
 }
 
