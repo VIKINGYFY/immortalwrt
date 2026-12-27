@@ -1,5 +1,5 @@
 From: Julius Bairaktaris <julius@bairaktaris.de>
-Date: Sun, 15 Nov 2026 09:40:51 +0800
+Date: Sun, 27 Dec 2026 23:05:04 +0800
 Subject: [PATCH] ath11k: send a QoS null frame over WMI when the NSS firmware owns transmit
 
 The NSS firmware returns no transmit status, so the QoS null frame of
@@ -15,12 +15,14 @@ Assisted-by: Claude:claude-opus-5-5
 Place the QoS-null helper before the shared TX function so the NSS
 management exception remains available on the local host-path layout.
 
+Place the null-frame helper after Ethernet header conversion.
+
 Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/wireless/ath/ath11k/mac.c
 +++ b/drivers/net/wireless/ath/ath11k/mac.c
-@@ -6380,8 +6380,11 @@ static int ath11k_mac_mgmt_tx_wmi(struct
+@@ -6370,8 +6370,11 @@ static int ath11k_mac_mgmt_tx_wmi(struct
  	if (peer_in_unassoc_pool)
  		ath11k_cfr_update_unassoc_pool_entry(ar, hdr->addr1);
  
@@ -34,8 +36,8 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (ret) {
  		ath11k_warn(ar->ab, "failed to send mgmt frame: %d\n", ret);
  		goto err_unmap_buf;
-@@ -6646,6 +6649,19 @@ static int ath11k_mac_mgmt_tx(struct ath
- 	return 0;
+@@ -6690,6 +6693,19 @@ static void ath11k_mac_tx_to_ethernet(st
+ 	info->flags |= IEEE80211_TX_CTL_HW_80211_ENCAP;
  }
  
 +/* The NSS firmware returns no transmit status, so a QoS null frame that asks
@@ -54,7 +56,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static int ath11k_mac_tx(struct ieee80211_hw *hw,
  			 struct ieee80211_tx_control *control,
  			 struct sk_buff *skb, int held_ring)
-@@ -6672,7 +6688,8 @@ static int ath11k_mac_tx(struct ieee8021
+@@ -6719,7 +6735,8 @@ static int ath11k_mac_tx(struct ieee8021
  
  	if (info_flags & IEEE80211_TX_CTL_HW_80211_ENCAP) {
  		skb_cb->flags |= ATH11K_SKB_HW_80211_ENCAP;
@@ -66,7 +68,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		if (ret) {
 --- a/drivers/net/wireless/ath/ath11k/wmi.c
 +++ b/drivers/net/wireless/ath/ath11k/wmi.c
-@@ -729,6 +729,49 @@ int ath11k_wmi_mgmt_send(struct ath11k *
+@@ -741,6 +741,49 @@ int ath11k_wmi_mgmt_send(struct ath11k *
  	return ret;
  }
  
@@ -116,7 +118,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  int ath11k_wmi_vdev_create(struct ath11k *ar, u8 *macaddr,
  			   struct vdev_create_params *param)
  {
-@@ -6080,7 +6123,7 @@ static int wmi_process_mgmt_tx_comp(stru
+@@ -6092,7 +6135,7 @@ static int wmi_process_mgmt_tx_comp(stru
  }
  
  static int ath11k_pull_mgmt_tx_compl_param_tlv(struct ath11k_base *ab,
@@ -125,7 +127,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  					       struct wmi_mgmt_tx_compl_event *param)
  {
  	const void **tb;
-@@ -6094,7 +6137,7 @@ static int ath11k_pull_mgmt_tx_compl_par
+@@ -6106,7 +6149,7 @@ static int ath11k_pull_mgmt_tx_compl_par
  		return ret;
  	}
  
@@ -134,7 +136,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (!ev) {
  		ath11k_warn(ab, "failed to fetch mgmt tx compl ev");
  		kfree(tb);
-@@ -7767,12 +7810,13 @@ exit:
+@@ -7779,12 +7822,13 @@ exit:
  	rcu_read_unlock();
  }
  
@@ -150,7 +152,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		ath11k_warn(ab, "failed to extract mgmt tx compl event");
  		return;
  	}
-@@ -9002,7 +9046,10 @@ static void ath11k_wmi_tlv_op_rx(struct
+@@ -9014,7 +9058,10 @@ static void ath11k_wmi_tlv_op_rx(struct
  		/* mgmt_rx_event() owns the skb now! */
  		return;
  	case WMI_MGMT_TX_COMPLETION_EVENTID:

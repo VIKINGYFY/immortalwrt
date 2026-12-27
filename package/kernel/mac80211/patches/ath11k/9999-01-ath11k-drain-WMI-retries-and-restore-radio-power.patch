@@ -1,0 +1,148 @@
+From: Julius Bairaktaris <julius@bairaktaris.de>
+Date: Sun, 27 Dec 2026 23:05:04 +0800
+Subject: [PATCH] wifi: ath11k: drain WMI retries and restore radio power on restart
+
+Test recovery on each WMI send attempt, including after a credit
+or CE descriptor wait. Drain in-flight attempts before ring teardown
+and wake both kinds of waiter. Publish rebuilt rings with release
+ordering and invalidate cached pdev power limits on each start.
+
+Merged from:
+  9564-wifi-ath11k-clear-CRASH_FLUSH-only-after-recovery-rebuilds-the-rings.patch - [PATCH ath-next v6 04/15] wifi: ath11k: clear CRASH_FLUSH only after recovery rebuilds the rings
+  9565-wifi-ath11k-hold-back-WMI-commands-while-the-firmware-restarts.patch - [PATCH ath-next v6 05/15] wifi: ath11k: hold back WMI commands while the firmware restarts
+  99284-wifi-ath11k-keep-the-TX-power-over-a-restart.patch - [PATCH] wifi: ath11k: keep the TX power over a restart
+
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath11k/wmi.c
++++ b/drivers/net/wireless/ath/ath11k/wmi.c
+@@ -303,6 +303,22 @@ err_pull:
+ 	return ret;
+ }
+ 
++static int ath11k_wmi_cmd_try_send(struct ath11k_pdev_wmi *wmi, struct sk_buff *skb,
++				   u32 cmd_id)
++{
++	struct ath11k_base *ab = wmi->wmi_ab->ab;
++
++	/* Pairs with synchronize_rcu() in ath11k_core_reconfigure_on_crash() */
++	guard(rcu)();
++
++	/* While the firmware restarts, only the restart work talks to it */
++	if (test_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags) &&
++	    current_work() != &ab->restart_work)
++		return -ESHUTDOWN;
++
++	return ath11k_wmi_cmd_send_nowait(wmi, skb, cmd_id);
++}
++
+ int ath11k_wmi_cmd_send(struct ath11k_pdev_wmi *wmi, struct sk_buff *skb,
+ 			u32 cmd_id)
+ {
+@@ -312,13 +328,9 @@ int ath11k_wmi_cmd_send(struct ath11k_pd
+ 
+ 	might_sleep();
+ 
+-	if (test_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags) &&
+-	    current_work() != &ab->restart_work)
+-		return -ESHUTDOWN;
+-
+ 	if (ab->hw_params.credit_flow) {
+ 		wait_event_timeout(wmi_ab->tx_credits_wq, ({
+-			ret = ath11k_wmi_cmd_send_nowait(wmi, skb, cmd_id);
++			ret = ath11k_wmi_cmd_try_send(wmi, skb, cmd_id);
+ 
+ 			if (ret && test_bit(ATH11K_FLAG_CRASH_FLUSH,
+ 					    &wmi_ab->ab->dev_flags))
+@@ -328,7 +340,7 @@ int ath11k_wmi_cmd_send(struct ath11k_pd
+ 			}), WMI_SEND_TIMEOUT_HZ);
+ 	} else {
+ 		wait_event_timeout(wmi->tx_ce_desc_wq, ({
+-			ret = ath11k_wmi_cmd_send_nowait(wmi, skb, cmd_id);
++			ret = ath11k_wmi_cmd_try_send(wmi, skb, cmd_id);
+ 
+ 			if (ret && test_bit(ATH11K_FLAG_CRASH_FLUSH,
+ 					    &wmi_ab->ab->dev_flags))
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -2439,7 +2439,8 @@ int ath11k_core_qmi_firmware_ready(struc
+ 		goto err_firmware_stop;
+ 	}
+ 
+-	clear_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
++	/* Publish rebuilt rings before the datapath can use them. */
++	clear_bit_unlock(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+ 
+ 	if (ath11k_frame_mode == ATH11K_HW_TXRX_RAW)
+ 		set_bit(ATH11K_FLAG_RAW_MODE, &ab->dev_flags);
+@@ -2479,6 +2480,9 @@ static int ath11k_core_reconfigure_on_cr
+ {
+ 	int ret, i;
+ 
++	/* Drain WMI attempts that entered before the recovery flag. */
++	synchronize_rcu();
++
+ 	mutex_lock(&ab->core_lock);
+ 	ath11k_hif_irq_disable(ab);
+ 	ath11k_hif_ce_irq_disable(ab);
+@@ -2611,6 +2615,8 @@ void ath11k_core_pre_reconfigure_recover
+ 	}
+ 
+ 	wake_up(&ab->wmi_ab.tx_credits_wq);
++	for (i = 0; i < ARRAY_SIZE(ab->wmi_ab.wmi); i++)
++		wake_up(&ab->wmi_ab.wmi[i].tx_ce_desc_wq);
+ 	wake_up(&ab->peer_mapping_wq);
+ 
+ 	reinit_completion(&ab->driver_recovery);
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -729,8 +729,6 @@ static void ath11k_pdev_caps_update(stru
+ 	 */
+ 	ar->min_tx_power = 0;
+ 
+-	ar->txpower_limit_2g = ar->max_tx_power;
+-	ar->txpower_limit_5g = ar->max_tx_power;
+ 	ar->txpower_scale = WMI_HOST_TP_SCALE_MAX;
+ }
+ 
+@@ -6810,6 +6808,8 @@ static int ath11k_mac_op_start(struct ie
+ 
+ 	ath11k_reg_update_chan_list(ar, false);
+ 
++	ar->txpower_limit_2g = 0;
++	ar->txpower_limit_5g = 0;
+ 	ar->num_started_vdevs = 0;
+ 	ar->num_created_vdevs = 0;
+ 	ar->num_peers = 0;
+--- a/drivers/net/wireless/ath/ath11k/dp_tx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_tx.c
+@@ -168,7 +168,7 @@ int ath11k_dp_tx(struct ath11k *ar, stru
+ 	u8 ring_map = 0;
+ 	bool tcl_ring_retry;
+ 
+-	if (unlikely(test_bit(ATH11K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags)))
++	if (unlikely(test_bit_acquire(ATH11K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags)))
+ 		return -ESHUTDOWN;
+ 
+ 	if (unlikely(!(info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
+@@ -961,7 +961,7 @@ int ath11k_dp_tx_send_reo_cmd(struct ath
+ 	struct hal_srng *cmd_ring;
+ 	int cmd_num;
+ 
+-	if (test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags))
++	if (test_bit_acquire(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags))
+ 		return -ESHUTDOWN;
+ 
+ 	cmd_ring = &ab->hal.srng_list[dp->reo_cmd_ring.ring_id];
+--- a/drivers/net/wireless/ath/ath11k/ce.c
++++ b/drivers/net/wireless/ath/ath11k/ce.c
+@@ -726,7 +726,7 @@ int ath11k_ce_send(struct ath11k_base *a
+ 	u8 byte_swap_data = 0;
+ 	int num_used;
+ 
+-	if (test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags))
++	if (test_bit_acquire(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags))
+ 		return -ESHUTDOWN;
+ 
+ 	/* Check if some entries could be regained by handling tx completion if

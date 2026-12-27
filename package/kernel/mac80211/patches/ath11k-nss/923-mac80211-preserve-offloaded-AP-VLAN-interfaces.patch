@@ -1,5 +1,5 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Sun, 29 Nov 2026 23:46:53 +0800
+Date: Sun, 27 Dec 2026 23:05:04 +0800
 Subject: [PATCH] wifi: mac80211: preserve offloaded AP VLAN interfaces
 
 Add an opt-in AP VLAN offload contract, preserve VLAN identity through all
@@ -7,6 +7,12 @@ transmit paths, and notify the authenticator once for authorized 4addr RX.
 Recreate VLANs and bind their peers after security is restored. Restore
 station 4addr capability when the firmware peer is recreated.
 Drivers which do not opt in retain the existing AP VLAN behavior.
+
+Rebind WDS after both parent and VLAN keys have been restored.
+Notify host drivers when leaving four-address mode too.
+
+Previous merged from:
+  612-wifi-mac80211-tell-the-driver-when-a-station-leaves-4-address-mode.patch - wifi: mac80211: tell the driver when a station leaves 4-address mode
 
 Merged from:
   QSDK R50 0063-003-ath11k-add-AP_VLAN-vif-support-for-WDS-offload-in-NSS-offload.patch
@@ -42,7 +48,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	IEEE80211_HW_SUPPORTS_TX_ENCAP_OFFLOAD,
  	IEEE80211_HW_SUPPORTS_RX_DECAP_OFFLOAD,
  	IEEE80211_HW_SUPPORTS_CONC_MON_RX_DECAP,
-@@ -5748,6 +5752,16 @@ static inline int ieee80211_sta_ps_trans
+@@ -5762,6 +5766,16 @@ static inline int ieee80211_sta_ps_trans
   * and possibly ieee80211_sta_uapsd_trigger(); calls to all three must
   * be serialized.
   */
@@ -72,13 +78,14 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	return 0;
  }
-@@ -3001,8 +3003,11 @@ static int ieee80211_change_station(stru
+@@ -3001,8 +3003,12 @@ static int ieee80211_change_station(stru
  		}
  
  		if (sta->sdata->vif.type == NL80211_IFTYPE_AP_VLAN &&
 -		    sta->sdata->u.vlan.sta)
 +		    sta->sdata->u.vlan.sta) {
-+			if (ieee80211_hw_check(&local->hw, SUPPORTS_AP_VLAN_OFFLOAD))
++			if (ieee80211_hw_check(&local->hw, SUPPORTS_AP_VLAN_OFFLOAD) ||
++			    !params->vlan->ieee80211_ptr->use_4addr)
 +				drv_sta_set_4addr(local, sta->sdata, &sta->sta, false);
  			RCU_INIT_POINTER(sta->sdata->u.vlan.sta, NULL);
 +		}
@@ -146,7 +153,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		break;
  	case NL80211_IFTYPE_MONITOR:
  		if (local->virt_monitors == 0)
-@@ -1509,6 +1510,11 @@ int ieee80211_do_open(struct wireless_de
+@@ -1514,6 +1515,11 @@ int ieee80211_do_open(struct wireless_de
  				ieee80211_link_vlan_copy_chanctx(link);
  			}
  
@@ -273,7 +280,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static int
  ieee80211_reconfig_nan_offload_de(struct ieee80211_sub_if_data *sdata)
  {
-@@ -2009,7 +2034,8 @@ int ieee80211_reconfig(struct ieee80211_
+@@ -2025,7 +2050,8 @@ int ieee80211_reconfig(struct ieee80211_
  		/* These vifs can't be added before NAN was started */
  		if (sdata->vif.type == NL80211_IFTYPE_NAN_DATA)
  			continue;
@@ -283,7 +290,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		    ieee80211_sdata_running(sdata)) {
  			res = drv_add_interface(local, sdata);
  			if (WARN_ON(res))
-@@ -2028,7 +2054,8 @@ int ieee80211_reconfig(struct ieee80211_
+@@ -2044,7 +2070,8 @@ int ieee80211_reconfig(struct ieee80211_
  				continue;
  			if (sdata->vif.type == NL80211_IFTYPE_NAN_DATA)
  				continue;
@@ -293,12 +300,11 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			    ieee80211_sdata_running(sdata))
  				drv_remove_interface(local, sdata);
  		}
-@@ -2270,6 +2297,8 @@ int ieee80211_reconfig(struct ieee80211_
- 	list_for_each_entry(sdata, &local->interfaces, list)
- 		ieee80211_reenable_keys(sdata);
+@@ -2283,6 +2310,7 @@ int ieee80211_reconfig(struct ieee80211_
+ 	}
  
+ 	ieee80211_reconfig_keys(local);
 +	ieee80211_reconfig_ap_vlan_4addr(local);
-+
+ 
  	/* re-enable multi-link for client interfaces */
  	list_for_each_entry(sdata, &local->interfaces, list) {
- 		if (sdata->restart_active_links)

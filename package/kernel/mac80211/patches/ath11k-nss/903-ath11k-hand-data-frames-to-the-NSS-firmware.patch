@@ -1,5 +1,5 @@
 From: Julius Bairaktaris <julius@bairaktaris.de>
-Date: Fri, 27 Nov 2026 13:57:57 +0800
+Date: Sun, 27 Dec 2026 23:05:04 +0800
 Subject: [PATCH] ath11k: hand data frames to the NSS firmware
 
 The firmware owns the transmit ring, so this driver cannot put a frame on
@@ -49,7 +49,12 @@ repairs listed below are integrated without intermediate replacements.
 Choose host raw and software group crypto per bus before configuring the
 data path.
 
+Check the first MSDU before restoring a decapsulated key exchange.
+Use the actual last-MSDU bit to locate its LLC header. Leave Retry
+and sequence checking to mac80211 for reconstructed EAPOL only.
+
 Merged from:
+  4c9b3d431524785d26278f9586684f33dd952e53 - mac80211: ath11k: drop an EAPOL frame behind the first MSDU of an A-MSDU
   903-ath11k-hand-data-frames-to-the-NSS-firmware.patch - ath11k: hand data frames to the NSS firmware
   925-ath11k-scope-AP-VLAN-host-mode-to-the-selected-buses.patch - wifi: ath11k: scope AP VLAN host mode to the selected buses
 
@@ -100,7 +105,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		return -EINVAL;
  	}
  
-@@ -2812,7 +2823,8 @@ static int ath11k_init_hw_params(struct
+@@ -2818,7 +2829,8 @@ static int ath11k_init_hw_params(struct
  	 * it receives; left unreplenished the ring runs dry and the radio
  	 * stops receiving, so a station's frames go unacknowledged.
  	 */
@@ -130,7 +135,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	struct ath11k *ar;
  	struct ieee80211_vif *vif;
  
-@@ -563,6 +567,8 @@ struct ath11k_sta {
+@@ -562,6 +566,8 @@ struct ath11k_sta {
  	struct rate_info txrate;
  	u32 peer_nss;
  	struct rate_info last_txrate;
@@ -139,7 +144,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	u64 rx_duration;
  	u64 tx_duration;
  	u32 tx_retries;
-@@ -1032,6 +1038,7 @@ struct ath11k_base {
+@@ -1033,6 +1039,7 @@ struct ath11k_base {
  	struct ath11k_hw_ring_mask nss_ring_mask;
  	/* ath11k_nss_offload, for a radio the NSS firmware drives */
  	bool nss_offload;
@@ -159,7 +164,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		ath11k_nss_wifi_ring(&soc->tcl[i], ab,
 --- a/drivers/net/wireless/ath/ath11k/dp_rx.c
 +++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
-@@ -2708,6 +2708,65 @@ static void ath11k_dp_rx_deliver_msdu(st
+@@ -2708,6 +2708,95 @@ static void ath11k_dp_rx_deliver_msdu(st
  	ieee80211_rx_napi(ar->hw, pubsta, msdu, napi);
  }
  
@@ -177,10 +182,40 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	rxcb->is_first_msdu = true;
 +	rxcb->is_last_msdu = true;
 +
++	/* Only the first Ethernet MSDU has the original 802.11 header.
++	 * Later descriptors hold a subframe header in its place.
++	 */
++	if (ath11k_dp_rx_h_msdu_start_decap_type(ar->ab, rxcb->rx_desc) ==
++	    DP_RX_DECAP_TYPE_ETHERNET2_DIX) {
++		if (unlikely(skb_headlen(msdu) < ETH_HLEN ||
++			     !ath11k_dp_rx_h_msdu_end_first_msdu(ar->ab, rxcb->rx_desc))) {
++			dev_kfree_skb_any(msdu);
++			return;
++		}
++		rxcb->peer_id = ath11k_dp_rx_h_mpdu_start_peer_id(ar->ab, rxcb->rx_desc);
++		rxcb->is_last_msdu = ath11k_dp_rx_h_msdu_end_last_msdu(ar->ab,
++								     rxcb->rx_desc);
++	}
++
 +	ath11k_dp_rx_h_ppdu(ar, rxcb->rx_desc, &rx_status);
 +	ath11k_dp_rx_h_mpdu(ar, msdu, rxcb->rx_desc, &rx_status);
 +
-+	rx_status.flag |= RX_FLAG_SKIP_MONITOR | RX_FLAG_DUP_VALIDATED;
++	/* The restored frame contains one MSDU, even if it was the
++	 * first member of an aggregate on air.
++	 */
++	if (rxcb->is_eapol && !rxcb->is_last_msdu) {
++		struct ieee80211_hdr *hdr = (void *)msdu->data;
++
++		if (ieee80211_is_data_qos(hdr->frame_control))
++			*ieee80211_get_qos_ctl(hdr) &= ~IEEE80211_QOS_CTL_A_MSDU_PRESENT;
++	}
++
++	rx_status.flag |= RX_FLAG_SKIP_MONITOR;
++	/* Let mac80211 check Retry and sequence control on the restored
++	 * EAPOL frame. Keep the usual offload contract for other frames.
++	 */
++	if (!rxcb->is_eapol)
++		rx_status.flag |= RX_FLAG_DUP_VALIDATED;
 +
 +	ath11k_dp_rx_deliver_msdu(ar, napi, msdu, &rx_status);
 +}
@@ -225,7 +260,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static bool ath11k_dp_rx_check_nwifi_hdr_len_valid(struct ath11k_base *ab,
  						   struct hal_rx_desc *rx_desc,
  						   struct sk_buff *msdu)
-@@ -2984,6 +3043,68 @@ exit:
+@@ -2984,6 +3073,68 @@ exit:
  	return total_msdu_reaped;
  }
  
@@ -294,7 +329,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static void ath11k_dp_rx_update_peer_stats(struct ath11k_sta *arsta,
  					   struct hal_rx_mon_ppdu_info *ppdu_info)
  {
-@@ -5529,6 +5650,8 @@ int ath11k_dp_rx_process_mon_status(stru
+@@ -5529,6 +5680,8 @@ int ath11k_dp_rx_process_mon_status(stru
  		}
  
  		arsta = ath11k_sta_to_arsta(peer->sta);
@@ -338,7 +373,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #include <net/cfg80211.h>
  #include <linux/etherdevice.h>
  #include <linux/bitfield.h>
-@@ -6641,9 +6642,57 @@ static int ath11k_mac_tx(struct ieee8021
+@@ -6688,9 +6689,57 @@ static int ath11k_mac_tx(struct ieee8021
  		return ret;
  	}
  
@@ -399,7 +434,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		return 0;
  	}
  
-@@ -6984,6 +7033,61 @@ static int ath11k_mac_setup_vdev_create_
+@@ -7033,6 +7082,61 @@ static int ath11k_mac_setup_vdev_create_
  	return 0;
  }
  
@@ -461,7 +496,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static void ath11k_mac_op_update_vif_offload(struct ieee80211_hw *hw,
  					     struct ieee80211_vif *vif)
  {
-@@ -6994,7 +7098,7 @@ static void ath11k_mac_op_update_vif_off
+@@ -7043,7 +7147,7 @@ static void ath11k_mac_op_update_vif_off
  	int ret;
  
  	param_id = WMI_VDEV_PARAM_TX_ENCAP_TYPE;
@@ -470,7 +505,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	    (vif->type != NL80211_IFTYPE_STATION &&
  	     vif->type != NL80211_IFTYPE_AP))
  		vif->offload_flags &= ~(IEEE80211_OFFLOAD_ENCAP_ENABLED |
-@@ -7231,6 +7335,7 @@ static int ath11k_mac_op_add_interface(s
+@@ -7288,6 +7392,7 @@ static int ath11k_mac_op_add_interface(s
  
  	arvif->ar = ar;
  	arvif->vif = vif;
@@ -478,7 +513,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	INIT_LIST_HEAD(&arvif->list);
  	INIT_WORK(&arvif->bcn_tx_work, ath11k_mac_bcn_tx_work);
-@@ -7316,6 +7421,12 @@ static int ath11k_mac_op_add_interface(s
+@@ -7373,6 +7478,12 @@ static int ath11k_mac_op_add_interface(s
  
  	ath11k_mac_op_update_vif_offload(hw, vif);
  
@@ -491,7 +526,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	nss = get_num_chains(ar->cfg_tx_chainmask) ? : 1;
  	ret = ath11k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,
  					    WMI_VDEV_PARAM_NSS, nss);
-@@ -7503,6 +7614,17 @@ static void ath11k_mac_op_remove_interfa
+@@ -7560,6 +7671,17 @@ static void ath11k_mac_op_remove_interfa
  				    arvif->vdev_id, ret);
  	}
  
@@ -509,7 +544,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	ret = ath11k_mac_vdev_delete(ar, arvif);
  	if (ret) {
  		ath11k_warn(ab, "failed to delete vdev %d: %d\n",
-@@ -9579,6 +9701,11 @@ static void ath11k_mac_op_sta_statistics
+@@ -9687,6 +9809,11 @@ static void ath11k_mac_op_sta_statistics
  		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
  	}
  
@@ -521,7 +556,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	ath11k_mac_put_chain_rssi(sinfo, arsta, "ppdu", false);
  
  	mutex_lock(&ar->conf_mutex);
-@@ -10364,6 +10491,14 @@ static void ath11k_mac_op_wake_tx_queue(
+@@ -10475,6 +10602,14 @@ static void ath11k_mac_op_wake_tx_queue(
  	if (unlikely(test_bit(ATH11K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags)))
  		return;
  
@@ -536,7 +571,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	set_bit(txq->ac, &ar->txq_woken);
  	queue_work(system_bh_wq, &ar->txq_work);
  }
-@@ -10890,7 +11025,7 @@ static int __ath11k_mac_register(struct
+@@ -11001,7 +11136,7 @@ static int __ath11k_mac_register(struct
  	ieee80211_hw_set(ar->hw, SUPPORTS_TX_FRAG);
  	ieee80211_hw_set(ar->hw, REPORTS_LOW_ACK);
  
@@ -545,7 +580,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		ieee80211_hw_set(ar->hw, SUPPORTS_TX_ENCAP_OFFLOAD);
  		ieee80211_hw_set(ar->hw, SUPPORTS_RX_DECAP_OFFLOAD);
  	}
-@@ -10974,9 +11109,14 @@ static int __ath11k_mac_register(struct
+@@ -11085,9 +11220,14 @@ static int __ath11k_mac_register(struct
  	ar->hw->sta_data_size = sizeof(struct ath11k_sta);
  
  	wiphy_ext_feature_set(ar->hw->wiphy, NL80211_EXT_FEATURE_CQM_RSSI_LIST);
@@ -563,7 +598,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	wiphy_ext_feature_set(ar->hw->wiphy, NL80211_EXT_FEATURE_STA_TX_PWR);
  	if (!test_bit(ATH11K_FLAG_RAW_MODE, &ar->ab->dev_flags) &&
  	    !test_bit(ATH11K_FLAG_HW_CRYPTO_DISABLED, &ar->ab->dev_flags))
-@@ -11025,6 +11165,18 @@ static int __ath11k_mac_register(struct
+@@ -11136,6 +11276,18 @@ static int __ath11k_mac_register(struct
  	    ab->hw_params.bios_sar_capa)
  		ar->hw->wiphy->sar_capa = ab->hw_params.bios_sar_capa;
  

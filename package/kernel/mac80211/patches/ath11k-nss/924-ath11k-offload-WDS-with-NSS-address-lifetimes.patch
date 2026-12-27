@@ -1,5 +1,5 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Fri, 27 Nov 2026 13:57:57 +0800
+Date: Sun, 27 Dec 2026 23:05:04 +0800
 Subject: [PATCH] wifi: ath11k: offload NSS WDS and recover its sessions
 
 Adapt the R50 WDS/ext-vdev and MCBC contracts to the local NSS driver.
@@ -11,6 +11,10 @@ Keep AP VLANs separate from WLAN vdevs, restore 4addr Ethernet conversion,
 and require the versioned private registration API. Rejoin NSS stations
 and notify userspace to renew encrypted AP sessions after firmware recovery.
 Finish station cleanup when a crashed NSS WLAN cannot accept deletion.
+
+Keep the NSS VLAN registration path separate from synchronous
+peer configuration. Preserve the receive descriptor checks for
+multicast exceptions.
 
 Previous merged from (924-ath11k-offload-WDS-with-NSS-address-lifetimes.patch):
   QSDK R50 0044-001-ath11k-add-WDS-offload-changes-to-NSS-driver-interface.patch
@@ -73,7 +77,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	    pcic.o \
 --- a/drivers/net/wireless/ath/ath11k/core.c
 +++ b/drivers/net/wireless/ath/ath11k/core.c
-@@ -3014,6 +3014,7 @@ EXPORT_SYMBOL(ath11k_core_deinit);
+@@ -3020,6 +3020,7 @@ EXPORT_SYMBOL(ath11k_core_deinit);
  
  void ath11k_core_free(struct ath11k_base *ab)
  {
@@ -81,7 +85,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	destroy_workqueue(ab->workqueue_aux);
  	destroy_workqueue(ab->workqueue);
  
-@@ -3067,6 +3068,7 @@ struct ath11k_base *ath11k_core_alloc(st
+@@ -3073,6 +3074,7 @@ struct ath11k_base *ath11k_core_alloc(st
  	init_completion(&ab->restart_completed);
  
  	ab->dev = dev;
@@ -111,7 +115,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	int nss_ifnum;
  
  	struct ath11k *ar;
-@@ -749,6 +755,7 @@ struct ath11k {
+@@ -750,6 +756,7 @@ struct ath11k {
  	unsigned long txq_woken;
  	struct work_struct txq_work;
  
@@ -119,7 +123,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	struct list_head arvifs;
  	/* should never be NULL; needed for regular htt rx */
  	struct ieee80211_channel *rx_channel;
-@@ -971,6 +978,8 @@ struct ath11k_base {
+@@ -972,6 +979,8 @@ struct ath11k_base {
  	struct completion fw_ready;
  	int num_radios;
  	/* The NSS firmware's instance for these radios, or negative. */
@@ -225,9 +229,9 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	rxcb->is_last_msdu = true;
 +	rxcb->is_mcbc = mcbc;
  
- 	ath11k_dp_rx_h_ppdu(ar, rxcb->rx_desc, &rx_status);
- 	ath11k_dp_rx_h_mpdu(ar, msdu, rxcb->rx_desc, &rx_status);
-@@ -2751,6 +2770,12 @@ void ath11k_dp_rx_from_nss(struct ath11k
+ 	/* Only the first Ethernet MSDU has the original 802.11 header.
+ 	 * Later descriptors hold a subframe header in its place.
+@@ -2781,6 +2800,12 @@ void ath11k_dp_rx_from_nss(struct ath11k
  	ath11k_dp_rx_deliver_msdu(ar, napi, msdu, &rx_status);
  }
  
@@ -240,7 +244,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  /* The NSS firmware hands up a frame the hardware did not decapsulate, such
   * as a block ack request, on the same path as ethernet. It goes to mac80211
   * as on the host's own receive path.
-@@ -2761,11 +2786,27 @@ void ath11k_dp_rx_from_nss(struct ath11k
+@@ -2791,11 +2816,27 @@ void ath11k_dp_rx_from_nss(struct ath11k
   * over the control port rather than to the network device.
   */
  bool ath11k_dp_rx_nss_80211(void *priv, struct net_device *dev,
@@ -252,7 +256,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	struct ieee80211_vif *vif;
 +	struct ath11k_vif *arvif;
 +
-+	if (msdu->len < ETH_HLEN || !dev->ieee80211_ptr)
++	if (skb_headlen(msdu) < ETH_HLEN || !dev->ieee80211_ptr)
 +		goto drop;
 +	vif = wdev_to_ieee80211_vif(dev->ieee80211_ptr);
 +	if (!vif)
@@ -269,7 +273,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	switch (ath11k_dp_rx_h_msdu_start_decap_type(priv, desc)) {
  	case DP_RX_DECAP_TYPE_RAW:
-@@ -2779,11 +2820,10 @@ bool ath11k_dp_rx_nss_80211(void *priv,
+@@ -2809,11 +2850,10 @@ bool ath11k_dp_rx_nss_80211(void *priv,
  		return false;
  	}
  
@@ -297,18 +301,18 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #endif /* ATH11K_DP_RX_H */
 --- a/drivers/net/wireless/ath/ath11k/mac.c
 +++ b/drivers/net/wireless/ath/ath11k/mac.c
-@@ -5337,6 +5337,8 @@ err_rc_bw_changed:
- 	mutex_unlock(&ar->conf_mutex);
+@@ -5431,6 +5431,8 @@ out:
+ 	return ret;
  }
  
 +static void ath11k_nss_vdev_unregister(struct ath11k_vif *arvif);
 +
- static void ath11k_sta_set_4addr_wk(struct work_struct *wk)
- {
- 	struct ath11k *ar;
-@@ -5465,6 +5467,28 @@ static void ath11k_mac_op_sta_set_4addr(
- 	struct ath11k *ar = hw->priv;
+ static void ath11k_mac_op_sta_set_4addr(struct ieee80211_hw *hw,
+ 					struct ieee80211_vif *vif,
+ 					struct ieee80211_sta *sta, bool enabled)
+@@ -5440,6 +5442,29 @@ static void ath11k_mac_op_sta_set_4addr(
  	struct ath11k_sta *arsta = ath11k_sta_to_arsta(sta);
+ 	int ret;
  
 +	if (ar->ab->nss_offload && vif->type == NL80211_IFTYPE_AP_VLAN) {
 +		struct ath11k_vif *vlan = ath11k_vif_to_arvif(vif);
@@ -332,10 +336,11 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +		ieee80211_queue_work(ar->hw, &vlan->nss_wds_work);
 +		return;
 +	}
- 	if (enabled && !arsta->use_4addr_set) {
- 		ieee80211_queue_work(ar->hw, &arsta->set_4addr_wk);
- 		arsta->use_4addr_set = true;
-@@ -6781,6 +6805,7 @@ static int ath11k_mac_tx(struct ieee8021
++
+ 	mutex_lock(&ar->conf_mutex);
+ 
+ 	if (arsta->use_4addr_set == enabled)
+@@ -6828,6 +6853,7 @@ static int ath11k_mac_tx(struct ieee8021
  
  		if (!(info_flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
  		    ieee80211_data_to_8023(skb, hdr->addr1,
@@ -343,7 +348,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  					   vif->type == NL80211_IFTYPE_STATION ?
  					   NL80211_IFTYPE_AP :
  					   NL80211_IFTYPE_STATION)) {
-@@ -6788,6 +6813,8 @@ static int ath11k_mac_tx(struct ieee8021
+@@ -6835,6 +6861,8 @@ static int ath11k_mac_tx(struct ieee8021
  			return 0;
  		}
  
@@ -352,7 +357,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		/* The firmware returns a frame without saying whether it was
  		 * acknowledged, and the control block holding the status
  		 * request is overwritten on the way down. A frame that asks
-@@ -7495,6 +7522,25 @@ static int ath11k_mac_op_add_interface(s
+@@ -7552,6 +7580,25 @@ static int ath11k_mac_op_add_interface(s
  
  	mutex_lock(&ar->conf_mutex);
  
@@ -378,7 +383,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (vif->type == NL80211_IFTYPE_AP &&
  	    ar->num_peers > (ar->max_num_peers - 1)) {
  		ath11k_warn(ab, "failed to create vdev due to insufficient peer entry resource in firmware\n");
-@@ -7515,6 +7561,9 @@ static int ath11k_mac_op_add_interface(s
+@@ -7572,6 +7619,9 @@ static int ath11k_mac_op_add_interface(s
  	arvif->vif = vif;
  	arvif->nss_ifnum = -1;
  
@@ -388,7 +393,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	INIT_LIST_HEAD(&arvif->list);
  	INIT_WORK(&arvif->bcn_tx_work, ath11k_mac_bcn_tx_work);
  	INIT_DELAYED_WORK(&arvif->connection_loss_work,
-@@ -7771,6 +7820,16 @@ static void ath11k_mac_op_remove_interfa
+@@ -7828,6 +7878,16 @@ static void ath11k_mac_op_remove_interfa
  	int ret;
  	int i;
  
@@ -405,7 +410,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	cancel_delayed_work_sync(&arvif->connection_loss_work);
  	cancel_work_sync(&arvif->bcn_tx_work);
  
-@@ -9678,6 +9737,26 @@ ath11k_mac_op_set_bitrate_mask(struct ie
+@@ -9786,6 +9846,26 @@ ath11k_mac_op_set_bitrate_mask(struct ie
  	return ret;
  }
  
@@ -432,7 +437,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static void
  ath11k_mac_op_reconfig_complete(struct ieee80211_hw *hw,
  				enum ieee80211_reconfig_type reconfig_type)
-@@ -9717,12 +9796,16 @@ ath11k_mac_op_reconfig_complete(struct i
+@@ -9825,12 +9905,16 @@ ath11k_mac_op_reconfig_complete(struct i
  				ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset success\n");
  			}
  		}
@@ -450,7 +455,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	}
  
  	mutex_unlock(&ar->conf_mutex);
-@@ -10360,6 +10443,8 @@ static int ath11k_mac_station_remove(str
+@@ -10468,6 +10552,8 @@ static int ath11k_mac_station_remove(str
  
  	if (ab->hw_params.vdev_start_delay &&
  	    arvif->is_started &&
@@ -459,7 +464,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	    arvif->vdev_type != WMI_VDEV_TYPE_AP) {
  		ret = ath11k_mac_stop_vdev_early(ar->hw, vif);
  		if (ret) {
-@@ -10371,6 +10456,12 @@ static int ath11k_mac_station_remove(str
+@@ -10479,6 +10565,12 @@ static int ath11k_mac_station_remove(str
  	ath11k_dp_peer_cleanup(ar, arvif->vdev_id, sta->addr);
  
  	ret = ath11k_peer_delete(ar, arvif->vdev_id, sta->addr);
@@ -472,7 +477,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (ret)
  		ath11k_warn(ab, "Failed to delete peer: %pM for VDEV: %d\n",
  			    sta->addr, arvif->vdev_id);
-@@ -11322,6 +11413,9 @@ static int __ath11k_mac_register(struct
+@@ -11433,6 +11525,9 @@ static int __ath11k_mac_register(struct
  		ieee80211_hw_set(ar->hw, SUPPORTS_ONLY_HE_MULTI_BSSID);
  	}
  
@@ -482,7 +487,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	ieee80211_hw_set(ar->hw, SIGNAL_DBM);
  	ieee80211_hw_set(ar->hw, SUPPORTS_PS);
  	ieee80211_hw_set(ar->hw, SUPPORTS_DYNAMIC_PS);
-@@ -11646,7 +11740,8 @@ int ath11k_mac_allocate(struct ath11k_ba
+@@ -11757,7 +11852,8 @@ int ath11k_mac_allocate(struct ath11k_ba
  		for (j = 0; j < IEEE80211_NUM_ACS; j++)
  			spin_lock_init(&ar->txq_lock[j]);
  		INIT_WORK(&ar->txq_work, ath11k_mac_txq_work);
@@ -1171,7 +1176,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	/* protected by ab->data_lock */
 --- a/drivers/net/wireless/ath/ath11k/wmi.c
 +++ b/drivers/net/wireless/ath/ath11k/wmi.c
-@@ -1134,6 +1134,52 @@ int ath11k_wmi_vdev_up(struct ath11k *ar
+@@ -1146,6 +1146,52 @@ int ath11k_wmi_vdev_up(struct ath11k *ar
  	return ret;
  }
  
