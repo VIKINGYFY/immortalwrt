@@ -519,7 +519,7 @@ function wirelessAdjustmentReasons(data, ap, automatic) {
 	const selected = configuredBandwidth(data.planned_htmode);
 	const moved = channel > 0 && +data.channel > 0 && channel != +data.channel;
 	const outside = channel > 0 && automatic && data.candidates?.length && !data.candidates.includes(String(channel));
-	const narrowed = requested && actual && actual != requested;
+	const widthChanged = requested && actual && actual != requested;
 	const runtimeWidthChanged = (selected || requested) && actual && actual != (selected || requested);
 	const explanations = {
 		dfs_radar: _('Channel or bandwidth changed after radar detection'),
@@ -528,27 +528,26 @@ function wirelessAdjustmentReasons(data, ap, automatic) {
 		dfs_idle_upgrade: _('Restored 160 MHz while the radio was idle'),
 		dfs_upgrade_failed: _('160 MHz recovery failed'),
 		sta_follow: _('Following the station uplink channel'),
-		ht_coexistence: _('Adjusted channel or bandwidth for 20/40 MHz coexistence'),
-		ht_scan_failed: _('Using 20 MHz because the coexistence scan failed'),
+		ht_scan_failed: actual == '20' ? _('Coexistence scan failed') : null,
 		channel_blocks: _('Bandwidth selected from available channel blocks'),
 		channel_switch: _('Applied a channel switch request'),
 	};
 	const runtime = data.channel_reason;
-	if (explanations[runtime] && (moved || outside || runtimeWidthChanged ||
+	if (moved)
+		reasons.push(_('Primary channel %d → %d').format(+data.channel, channel));
+	else if (outside)
+		reasons.push(_('Channel %d outside the candidate list').format(channel));
+
+	if (runtime == 'ht_coexistence' && runtimeWidthChanged && actual == '20')
+		reasons.push(_('Limited by channel coexistence'));
+	else if (explanations[runtime] && (moved || outside || runtimeWidthChanged ||
 	    [ 'dfs_radar', 'dfs_idle_upgrade', 'dfs_upgrade_failed' ].includes(runtime)))
 		reasons.push(explanations[runtime]);
 	const plan = data.plan_reason;
 	if (actual && actual == selected && !outside && runtime != 'dfs_idle_upgrade' &&
-	    explanations[plan] && (narrowed || plan == 'dfs_nop') && plan != runtime)
+	    explanations[plan] && (widthChanged || plan == 'dfs_nop') && plan != runtime)
 		reasons.push(explanations[plan]);
-	if (reasons.length)
-		return reasons;
-
-	if (outside)
-		reasons.push(_('Operating channel outside the candidate list'));
-	else if (moved)
-		reasons.push(_('Operating channel %d differs from the configured channel').format(channel));
-	if (narrowed && actual == selected)
+	if (!reasons.length && widthChanged && actual == selected)
 		reasons.push(_('Bandwidth selected from available channel blocks'));
 	return reasons;
 }
@@ -596,17 +595,26 @@ return baseclass.extend({
 			}
 		}
 
+		const showMode = data.htmode && !(data.chanbw > 0) && operating?.width;
 		const fields = [];
 		if (shared)
 			fields.push(shared);
-		else if (status == 'ENABLED')
-			fields.push(operating?.width ? _('Operating bandwidth') + ' ' + operating.width + ' MHz' : _('AP enabled'));
-		else if (!radio.isUp() && !details.size)
+		else if (status == 'ENABLED') {
+			if (!operating?.width)
+				fields.push(_('AP enabled'));
+			else if (showMode) {
+				const label = configuredBandwidth(data.htmode) == operating.width
+					? _('%s MHz (%s)') : _('%s MHz (configured %s)');
+				fields.push(label.format(operating.width, data.htmode));
+			} else
+				fields.push(_('Operating bandwidth') + ' ' + operating.width + ' MHz');
+		} else if (!radio.isUp() && !details.size)
 			fields.push(_('Device is not active'));
 		if (data.htmode) {
-			fields.push(_('Configured bandwidth') + ' ' + data.htmode);
+			if (!showMode)
+				fields.push(_('Configured bandwidth') + ' ' + data.htmode);
 			if (data.planned_htmode && data.planned_htmode != data.htmode &&
-			    data.channel_reason != 'dfs_idle_upgrade')
+			    configuredBandwidth(data.planned_htmode) != operating?.width && data.channel_reason != 'dfs_idle_upgrade')
 				fields.push(_('Selected bandwidth') + ' ' + data.planned_htmode);
 		}
 		const automatic = data.channel == 'auto' || data.channel == '0';
