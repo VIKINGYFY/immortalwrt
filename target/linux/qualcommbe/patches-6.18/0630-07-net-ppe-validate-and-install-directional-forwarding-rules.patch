@@ -1,9 +1,14 @@
 From: Akshay Kakatkar <me@kakatkarakshay.dev>
-Date: Thu, 24 Dec 2026 12:59:42 +0800
-Subject: [PATCH] net: ppe: validate and install directional forwarding rules
+Date: Sun, 27 Dec 2026 11:19:22 +0800
+Subject: [PATCH] net: ppe: validate directional rules and skip bridge PVIDs on standalone ports
 
 Validate rule actions and transport paths before committing hardware
 entries. Preserve existing owners and unwind failed transactions.
+
+RTL837x needs VLAN filtering even on standalone ports. Use the same
+master snapshot as the ingress MAC to avoid requiring a bridge PVID
+for untagged routed IP on those ports. Preserve the locked PVID checks
+for enslaved ports and the existing QCA4B virtual port rules.
 
 Split from:
   0530-net-ethernet-qualcomm-ppe-keep-dsa-tag-on-punted-frames.patch - [PATCH] net: ethernet: qualcomm: ppe: keep the DSA tag on punted frames
@@ -391,15 +396,28 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	reject_reason = PPE_FT_REJECT_INGRESS_DEVICE;
  	/* Resolve the ingress identity. Tagged physical ingress needs a VLAN
  	 * uplink. Wireless ingress takes its own VP reference so the mapping
-@@ -3565,7 +3667,6 @@
+@@ -3565,8 +3667,8 @@
  	 */
  	if (data.ingress_ifindex) {
  		struct net_device *idev;
 -		struct dsa_port *dp;
  		struct net_device *master;
++		bool has_master;
  		int vp_ret = 0;
  
-@@ -3584,35 +3685,73 @@
+ 		idev = dev_get_by_index(dev_net(odev), data.ingress_ifindex);
+@@ -3575,44 +3677,81 @@
+ 			goto err_prelock_ivp;
+ 		}
+ 
+-		/* A station sends routed traffic to the bridge MAC, not to the
+-		 * VAP's own address.  Preserve that ingress identity for the
+-		 * virtual-port L3 interface programmed below.
+-		 */
++		/* Use the master MAC for routed ingress when enslaved. */
+ 		rcu_read_lock();
+ 		master = netdev_master_upper_dev_get_rcu(idev);
++		has_master = !!master;
  		ether_addr_copy(data.eth.ingress,
  				master ? master->dev_addr : idev->dev_addr);
  		rcu_read_unlock();
@@ -445,12 +463,13 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 -			ipriv = netdev_priv(conduit);
 -			iport = ipriv->ppe_port->port_id;
 -			data.ingress_vid = dsa_ivid;
-+			/* RTL837x inserts the PVID below its service tag
-+			 * on the CPU link. Recover it only for ingress.
-+			 * QCA4B identifies the port through the VP instead.
++			/* Standalone RTL837x ports also filter VLANs, but
++			 * only a bridge can add an implicit customer PVID
++			 * below the service tag. Keep the PVID check under
++			 * RTNL for enslaved ports. QCA4B uses the VP instead.
 +			 */
 +			if (dsa.qca4b_pvid ||
-+			    (dsa.rx_proto == htons(ETH_P_8021AD) &&
++			    (has_master && dsa.rx_proto == htons(ETH_P_8021AD) &&
 +			     dsa_port_is_vlan_filtering(dsa.dp) && routed_ip &&
 +			     data.ingress_cvid < 0)) {
 +				vp_ret = -EOPNOTSUPP;
