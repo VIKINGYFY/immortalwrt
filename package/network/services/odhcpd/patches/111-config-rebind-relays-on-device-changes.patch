@@ -1,0 +1,157 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Mon, 28 Dec 2026 00:40:29 +0800
+Subject: [PATCH] config: rebind relays on device changes
+
+Moving a logical network to a VLAN can leave the old link up. The
+cached ifindex then keeps DHCPv6 and NDP on the old device, and the
+RA socket remains bound there even across a configuration reload.
+
+Resolve the current index on reload. Retire the old RA socket and
+proxy state before changing devices, then read addresses on the new
+link. The DHCP socket reuse checks already compare interface indices.
+If netifd has no replacement yet, drop a vanished device and
+unregister its NDP event before releasing the interface.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/src/config.c
++++ b/src/config.c
+@@ -1191,17 +1191,45 @@
+ 	if (!iface->ifname && !ifname)
+ 		goto err;
+ 
++	/* While the replacement link is pending, netifd may report no
++	 * L3 device. Never keep a relay on a deleted interface.
++	 */
++	if (!ifname && (int)if_nametoindex(iface->ifname) != iface->ifindex) {
++		router_close_socket(iface);
++		goto err;
++	}
++
+ 	if (ifname) {
++		int ifindex = if_nametoindex(ifname);
++
++		if (!ifindex)
++			goto err;
++
++		/* netifd may move an interface between two live devices.
++		 * No link event for the old name will rebind our sockets.
++		 */
++		if (iface->ifindex && iface->ifindex != ifindex) {
++			router_close_socket(iface);
++			if (iface->ndp_event.uloop.fd >= 0)
++				ndp_setup_interface(iface, false);
++
++			free(iface->oaddrs4);
++			iface->oaddrs4 = NULL;
++			iface->oaddrs4_cnt = 0;
++			free(iface->addr6);
++			iface->addr6 = NULL;
++			iface->addr6_len = 0;
++			iface->addr6_db_check = true;
++			get_addrs = true;
++		}
++
++		iface->ifindex = ifindex;
+ 		free(iface->ifname);
+ 		iface->ifname = strdup(ifname);
+ 
+ 		if (!iface->ifname)
+ 			goto err;
+ 
+-		if (!iface->ifindex &&
+-			(iface->ifindex = if_nametoindex(iface->ifname)) <= 0)
+-			goto err;
+-
+ 		if ((iface->ifflags = odhcpd_get_flags(iface)) < 0)
+ 			goto err;
+ 	}
+--- a/src/ndp.c
++++ b/src/ndp.c
+@@ -290,6 +290,8 @@
+  out:
+ 	if (ret < 0) {
+ 		if (iface->ndp_event.uloop.fd >= 0) {
++			if (iface->ndp_event.uloop.registered)
++				uloop_fd_delete(&iface->ndp_event.uloop);
+ 			close(iface->ndp_event.uloop.fd);
+ 			iface->ndp_event.uloop.fd = -1;
+ 		}
+--- a/src/odhcpd.h
++++ b/src/odhcpd.h
+@@ -802,6 +802,7 @@
+ }
+ #endif /* DHCPV4_SUPPORT */
+ 
++void router_close_socket(struct interface *iface);
+ int router_setup_interface(struct interface *iface, bool enable);
+ int dhcpv6_setup_interface(struct interface *iface, bool enable);
+ size_t dhcpv6_get_server_duid(const struct interface *iface, uint8_t duid[DUID_MAX_LEN]);
+--- a/src/router.c
++++ b/src/router.c
+@@ -61,6 +61,22 @@
+ }
+ 
+ 
++void router_close_socket(struct interface *iface)
++{
++	uloop_timeout_cancel(&iface->timer_rs);
++	iface->timer_rs.cb = NULL;
++
++	if (iface->router_event.uloop.fd < 0)
++		return;
++
++	if (iface->router_event.uloop.registered)
++		uloop_fd_delete(&iface->router_event.uloop);
++
++	close(iface->router_event.uloop.fd);
++	iface->router_event.uloop.fd = -1;
++}
++
++
+ int router_setup_interface(struct interface *iface, bool enable)
+ {
+ 	int ret = 0;
+@@ -76,9 +92,7 @@
+ 			trigger_router_advert(&iface->timer_rs);
+ 		}
+ 
+-		uloop_fd_delete(&iface->router_event.uloop);
+-		close(iface->router_event.uloop.fd);
+-		iface->router_event.uloop.fd = -1;
++		router_close_socket(iface);
+ 	} else if (enable) {
+ 		struct icmp6_filter filt;
+ 		struct ipv6_mreq mreq;
+@@ -199,13 +213,8 @@
+ 		}
+ 	}
+ out:
+-	if (ret < 0 && iface->router_event.uloop.fd >= 0) {
+-		if (iface->router_event.uloop.registered)
+-			uloop_fd_delete(&iface->router_event.uloop);
+-
+-		close(iface->router_event.uloop.fd);
+-		iface->router_event.uloop.fd = -1;
+-	}
++	if (ret < 0)
++		router_close_socket(iface);
+ 
+ 	return ret;
+ }
+@@ -218,13 +227,8 @@
+ 	switch (event) {
+ 	case NETEV_IFINDEX_CHANGE:
+ 		iface = info->iface;
+-		if (iface && iface->router_event.uloop.fd >= 0) {
+-			if (iface->router_event.uloop.registered)
+-				uloop_fd_delete(&iface->router_event.uloop);
+-
+-			close(iface->router_event.uloop.fd);
+-			iface->router_event.uloop.fd = -1;
+-		}
++		if (iface)
++			router_close_socket(iface);
+ 		break;
+ 	case NETEV_ROUTE6_ADD:
+ 	case NETEV_ROUTE6_DEL:
