@@ -84,7 +84,7 @@ static inline bool nss_dev_is_wifi(const struct net_device *dev)
 #define NSS_H2N_FLAG_BUFFER_REUSABLE	0x8000
 
 unsigned int nss_pool_ceiling(void);
-unsigned int nss_wifili_expected(void);
+unsigned int nss_wifili_expected(unsigned int *radios);
 bool nss_low_mem(void);
 unsigned int nss_connections_per_family(void);
 

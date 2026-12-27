@@ -97,15 +97,22 @@ boot `Memory: ... / ... available` message. Reserved memory does not turn a
 | Connections per IPv4 / IPv6 family | 1024 | 4096 |
 | Combined connection capacity | 2048 | 8192 |
 | Packet descriptor memory | 8 MiB | 32 MiB |
-| WLAN payload floor / ceiling | 12288 / 16384 | 24576 / 32768 |
+| Dual-radio WLAN payload floor / ceiling | 12288 / 18432 | 24576 / 32768 |
 | Non-WLAN payload floor / ceiling | 4096 / 8192 | 8192 / 16384 |
 | WLAN / non-WLAN refill threshold | 2048 / 1024 | 4352 / 4096 |
 | WLAN payload share / radio buffer budget | 4096 / 4096 | 8192 / 8192 |
 | Transmit descriptors per radio and descriptor kind | 4096 | 8192 |
 
+NSS boots before ath11k registers its receive descriptors. The initial
+loan table reserves 4096 RXDMA entries per enabled radio, counting two
+per integrated target and one per PCI target. The WLAN ceiling leaves
+at least 10240 buffers beyond those rings and the idle floor leaves
+at least 4096. On a three-radio system below 1 GiB this gives an idle
+floor of 16384 and a ceiling of 22528.
+
 The small profile targets low everyday load and moderate bursts. Its WLAN
 pool retains room for two radios and full native connection tables at the
-ceiling, then releases 16 MiB after idle demand permits the lower watermark.
+ceiling, then releases up to 24 MiB after idle demand permits the lower watermark.
 The large profile targets moderate everyday load and high-load bursts. Its
 WLAN floor covers three radios and everyday connection demand; its ceiling
 leaves refill reserve at the full 8192-connection capacity. An idle reduction

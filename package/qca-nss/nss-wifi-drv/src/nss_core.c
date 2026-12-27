@@ -580,6 +580,7 @@ unsigned int nss_pool_ceiling(void)
  */
 static void nss_pool_defaults(void)
 {
+	unsigned int radios, floor;
 	bool wlan, small;
 
 	if (nss_pool_size && nss_pool_low)
@@ -592,14 +593,25 @@ static void nss_pool_defaults(void)
 	small = nss_low_mem();
 	if (!nss_pbuf_bytes)
 		nss_pbuf_bytes = (small ? 8 : 32) * SZ_1M;
-	wlan = nss_wifili_expected();
+	wlan = nss_wifili_expected(&radios);
 	if (!nss_pool_size)
 		nss_pool_size = small ? (wlan ? 16384 : 8192) :
 					(wlan ? 32768 : 16384);
 	if (!nss_pool_low)
 		nss_pool_low = small ? (wlan ? 2048 : 1024) :
 				       (wlan ? 4352 : 4096);
-	nss_pool_shrink = small ? 4096 : 8192;
+	/* NSS boots before ath11k publishes RXDMA descriptors. Budget one
+	 * DP_RXDMA_BUF_RING_SIZE (4096) per enabled radio before allocating
+	 * the loan table. Keep the existing RAM tiers as lower bounds.
+	 */
+	floor = nss_pool_size - (small ? 4096 : 8192);
+	if (wlan) {
+		unsigned int entries = radios * 4096;
+
+		nss_pool_size = max(nss_pool_size, entries + 10240U);
+		floor = max(floor, entries + 4096U);
+	}
+	nss_pool_shrink = nss_pool_size - floor;
 	if (nss_pool_low < NSS_RING_ENTRIES)
 		nss_pool_low = NSS_RING_ENTRIES;
 	if (nss_pool_size < 2 * nss_pool_low)
@@ -1335,7 +1347,7 @@ static int nss_boot_set(void *data, u64 val)
 	 * so it must instead tear down WLAN modules or reboot. Fault recovery
 	 * and driver removal use their own coordinated lifetime paths.
 	 */
-	if (!val && nss_wifili_expected())
+	if (!val && nss_wifili_expected(NULL))
 		return -EBUSY;
 
 	WRITE_ONCE(core->up, val);

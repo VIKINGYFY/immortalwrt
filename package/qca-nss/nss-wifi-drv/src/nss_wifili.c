@@ -3332,7 +3332,7 @@ void nss_wifili_resume(struct nss_core *core)
 /* Count enabled physical targets on the selected buses, including a PCI
  * target that has not probed yet. No WLAN is a valid standalone NSS mode.
  */
-unsigned int nss_wifili_expected(void)
+unsigned int nss_wifili_expected(unsigned int *radios)
 {
 	static const struct of_device_id ahb[] = {
 		{ .compatible = "qcom,ipq8074-wifi" },
@@ -3341,16 +3341,20 @@ unsigned int nss_wifili_expected(void)
 	};
 	struct pci_dev *pdev = NULL;
 	struct device_node *np;
-	unsigned int expected = 0;
+	unsigned int expected = 0, integrated;
 
 	if (nss_wlan & NSS_WLAN_AHB)
 		for_each_matching_node(np, ahb)
 			if (of_device_is_available(np))
 				expected++;
+	integrated = expected;
 	if (nss_wlan & NSS_WLAN_PCI)
 		while ((pdev = pci_get_device(0x17cb, 0x1104, pdev)))
 			if (pci_resource_start(pdev, 0) <= U32_MAX)
 				expected++;
+	/* Each integrated target drives two radios, each PCI target one. */
+	if (radios)
+		*radios = expected + integrated;
 	return expected;
 }
 
@@ -3365,7 +3369,7 @@ ssize_t nss_wifili_state(struct nss_core *core, char *buf)
 
 	guard(mutex)(&nss_wifili_lock);
 	guard(mutex)(&core->lock);
-	expected = nss_wifili_expected();
+	expected = nss_wifili_expected(NULL);
 	for (i = 0; i < ARRAY_SIZE(nss_wifili_socs); i++) {
 		soc = &nss_wifili_socs[i];
 		registered += soc->used;
