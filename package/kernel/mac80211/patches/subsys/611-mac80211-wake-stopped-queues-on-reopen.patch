@@ -1,0 +1,45 @@
+From: Felix Fietkau <nbd@nbd.name>
+Date: Mon, 28 Dec 2026 21:52:32 +0800
+Subject: [PATCH] wifi: mac80211: wake suspended queues when reopening the device
+
+Keep TX stopped during failure shutdown. Clear the suspend reason
+when the first interface reopens the device, leaving a pending
+hardware reconfiguration responsible for waking its own queues.
+
+Upstream: JuliusBairaktaris/openwrt-ppe-nss subsys/548-wifi-mac80211-wake-the-queues-when-the-device-starts.patch
+Fixes: c8fff3dc7281 ("mac80211: handle drv_add_interface failures properly during reconfig")
+Fixes: eecc48000afe ("mac80211: add basic support for WoWLAN")
+Fixes: 220bf000530f ("wifi: mac80211: wake the queues in case of failure in resume")
+
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/net/mac80211/iface.c
++++ b/net/mac80211/iface.c
+@@ -1484,6 +1484,14 @@ int ieee80211_do_open(struct wireless_de
+ 	if (local->open_count == 0) {
+ 		/* here we can consider everything in good order (again) */
+ 		local->reconfig_failure = false;
++		/* a failed reconfig keeps the queues stopped for the shutdown,
++		 * and the reconfig of a pending restart wakes them itself
++		 */
++		if (!local->in_reconfig)
++			ieee80211_wake_queues_by_reason(&local->hw,
++							IEEE80211_MAX_QUEUE_MAP,
++							IEEE80211_QUEUE_STOP_REASON_SUSPEND,
++							false);
+ 
+ 		res = drv_start(local);
+ 		if (res) {
+--- a/net/mac80211/util.c
++++ b/net/mac80211/util.c
+@@ -1976,9 +1976,6 @@ int ieee80211_reconfig(struct ieee80211_
+ 			WARN(1, "Hardware became unavailable upon resume. This could be a software issue prior to suspend or a hardware issue.\n");
+ 		else
+ 			WARN(1, "Hardware became unavailable during restart.\n");
+-		ieee80211_wake_queues_by_reason(hw, IEEE80211_MAX_QUEUE_MAP,
+-						IEEE80211_QUEUE_STOP_REASON_SUSPEND,
+-						false);
+ 		ieee80211_handle_reconfig_failure(local);
+ 		return res;
+ 	}
