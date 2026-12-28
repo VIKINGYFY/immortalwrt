@@ -9,7 +9,7 @@ arista,c-200|arista,c-230|arista,c-260|arista,c-360|arista,c-460) ;;
 esac
 
 led_for_phy() {
-	local phy=$1 device=$2 info
+	local phy="$1" device="$2" info
 	case "$board:$device" in
 	arista,c-200:*/c000000.wifi|arista,c-230:*/c000000.wifi|\
 	arista,c-260:*/c000000.wifi|arista,c-360:*/c000000.wifi)
@@ -26,23 +26,56 @@ led_for_phy() {
 	esac
 }
 
+ap_for_phy() {
+	local phy="$1" path iface first=
+	for path in /sys/class/net/*; do
+		[ -e "$path/phy80211" ] || continue
+		[ "$path/phy80211" -ef "/sys/class/ieee80211/$phy" ] || continue
+		iface=${path##*/}
+		iw dev "$iface" info 2>/dev/null | grep -q '^[[:space:]]*type AP$' || continue
+		if [ "$iface" = "$phy-ap0" ]; then
+			echo "$iface"
+			return
+		fi
+		[ -n "$first" ] || first=$iface
+	done
+	echo "$first"
+}
+
 bind_phy() {
-	local phy=$1 device led available trigger
+	local phy="$1" device led available trigger iface
 	case "$phy" in phy*) ;; *) return 1 ;; esac
 	case "${phy#phy}" in ''|*[!0-9]*) return 1 ;; esac
 	[ -d "/sys/class/ieee80211/$phy" ] || return 0
 	device=$(readlink -f "/sys/class/ieee80211/$phy/device") || return 1
 	led=$(led_for_phy "$phy" "$device") || return 1
 	[ -n "$led" ] || return 0
-	[ -e "/sys/class/leds/$led/trigger" ] || return 0
+	led=/sys/class/leds/$led
+	[ -e "$led/trigger" ] || return 0
+	available=$(cat "$led/trigger") || return 1
+	# A late radio trigger misses the initial up event. netdev samples
+	# current carrier and follows subsequent changes, including DFS CAC.
+	case " $available " in
+	*" [netdev] "*|*" netdev "*)
+		iface=$(ap_for_phy "$phy")
+		if [ -n "$iface" ]; then
+			case " $available " in
+			*" [netdev] "*) ;;
+			*) echo netdev > "$led/trigger" || return 1 ;;
+			esac
+			printf '%s' "$iface" > "$led/device_name" || return 1
+			echo 1 > "$led/link"
+			return
+		fi
+		;;
+	esac
 	trigger=${phy}radio
-	available=$(cat "/sys/class/leds/$led/trigger") || return 1
 	case " $available " in
 	*" [$trigger] "*) return 0 ;;
 	*" $trigger "*) ;;
 	*) return 1 ;;
 	esac
-	echo "$trigger" > "/sys/class/leds/$led/trigger"
+	echo "$trigger" > "$led/trigger"
 }
 
 if [ -n "$1" ]; then

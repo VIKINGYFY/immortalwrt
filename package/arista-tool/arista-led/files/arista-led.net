@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# APs can appear after the PHY hotplug event and the startup scan.
+case "$ACTION" in
+add|move|up)
+	[ -n "$INTERFACE" ] || exit 0
+	# NETDEV_REGISTER may still be creating the wiphy symlink.
+	if [ "$DEVTYPE" = wlan ] && [ ! -e "/sys/class/net/$INTERFACE/phy80211" ]; then
+		sleep 1
+	fi
+	phy=$(readlink "/sys/class/net/$INTERFACE/phy80211") || exit 0
+	phy=${phy##*/}
+	;;
+remove)
+	# Only rescan if the disappearing interface was driving a WLAN LED.
+	[ -n "$INTERFACE" ] || exit 0
+	grep -Fqx -e "$INTERFACE" /sys/class/leds/green:wlan*/device_name 2>/dev/null || exit 0
+	phy=
+	;;
+*) exit 0 ;;
+esac
+
+[ -x /usr/libexec/arista-led ] || exit 0
+/etc/init.d/arista-led enabled || exit 0
+/usr/libexec/arista-led "$phy"
