@@ -35,7 +35,7 @@ Kernel patches use the generic kernel stack. LuCI integration patches apply only
 to the copied view in the UI package build directory; no global metadata hook
 or writable Git feed checkout is required.
 
-The separate `package/emortal/luci-app-fullconenat-sonic` package owns the LuCI
+The separate `package/viking/luci-app-fullconenat-sonic` package owns the LuCI
 integration, ACL and translations for both firewall generations, using the
 standard `htdocs/`, `root/` and `po/` layout and the feed's `luci.mk`.
 The optional `luci-app-fullconenat-sonic` package is selected by default
