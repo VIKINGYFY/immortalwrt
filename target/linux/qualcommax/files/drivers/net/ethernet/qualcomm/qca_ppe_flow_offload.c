@@ -2174,6 +2174,12 @@ static void ppe_flow_shaper_drop(struct qca_ppe_priv *priv, bool upload)
 	}
 }
 
+/* A configured uplink can disappear while its IFB remains registered. */
+static int ppe_flow_uplink_ifindex(const struct qca_ppe_priv *priv)
+{
+	return *priv->uplink_name ? priv->uplink_dev : priv->ul_shaper;
+}
+
 /* Find where the uplink device - or, unnamed, the upload shaper's - meets the
  * switch, the way the flowtable resolves a device: down through PPPoE and
  * VLAN to a port of this switch. A path that does not reach one leaves
@@ -2193,10 +2199,10 @@ static bool ppe_flow_shaper_path(struct qca_ppe_priv *priv)
 	lockdep_assert_held(&priv->flow_lock);
 
 	rcu_read_lock();
-	i = priv->uplink_dev ?: priv->ul_shaper;
+	i = ppe_flow_uplink_ifindex(priv);
 	dev = i ? dev_get_by_index_rcu(&init_net, i) : NULL;
 	ctx.dev = dev;
-	if (dev && !dev_fill_forward_path(&ctx, &stack)) {
+	if (dev && netif_running(dev) && !dev_fill_forward_path(&ctx, &stack)) {
 		for (i = 0; i < stack.num_paths; i++) {
 			const struct net_device_path *path = &stack.path[i];
 			struct dsa_port *dp;
@@ -2256,6 +2262,16 @@ static bool ppe_flow_shaper_path(struct qca_ppe_priv *priv)
 	return changed;
 }
 
+/* A new path can invalidate both directions, even for an existing cookie. */
+static void ppe_flow_shaper_resolve(struct qca_ppe_priv *priv)
+{
+	if (!ppe_flow_shaper_path(priv))
+		return;
+
+	ppe_flow_shaper_drop(priv, true);
+	ppe_flow_shaper_drop(priv, false);
+}
+
 /* A shaper is named, and the device of that name can go and come back with
  * another ifindex: a PPPoE session that reconnects brings up a new ppp
  * device. While it is gone that direction is not shaped rather than sent
@@ -2293,10 +2309,8 @@ static void ppe_flow_shaper_track(struct qca_ppe_priv *priv,
 		if (now == *shaper) {
 			/* A PPPoE device is up before its session is. */
 			if ((upload || uplink) && now && now == dev->ifindex &&
-			    event == NETDEV_UP && ppe_flow_shaper_path(priv)) {
-				ppe_flow_shaper_drop(priv, true);
-				ppe_flow_shaper_drop(priv, false);
-			}
+			    (event == NETDEV_UP || event == NETDEV_DOWN))
+				ppe_flow_shaper_resolve(priv);
 			continue;
 		}
 
@@ -2363,11 +2377,8 @@ static int ppe_flow_netdev_event(struct notifier_block *nb, unsigned long event,
 	if (event == NETDEV_CHANGE) {
 		guard(mutex)(&priv->flow_lock);
 		guard(mutex)(&priv->vlan_lock);
-		if (priv->ul_sw && priv->ul_sw == dev->ifindex &&
-		    ppe_flow_shaper_path(priv)) {
-			ppe_flow_shaper_drop(priv, true);
-			ppe_flow_shaper_drop(priv, false);
-		}
+		if (priv->ul_sw && priv->ul_sw == dev->ifindex)
+			ppe_flow_shaper_resolve(priv);
 		if (!netif_carrier_ok(dev))
 			ppe_flow_drop_bridge_dev(priv, dev);
 		return NOTIFY_DONE;
@@ -2382,11 +2393,8 @@ static int ppe_flow_netdev_event(struct notifier_block *nb, unsigned long event,
 	guard(mutex)(&priv->vlan_lock);
 
 	ppe_flow_shaper_track(priv, dev, event);
-	if (priv->ul_sw && priv->ul_sw == dev->ifindex &&
-	    ppe_flow_shaper_path(priv)) {
-		ppe_flow_shaper_drop(priv, true);
-		ppe_flow_shaper_drop(priv, false);
-	}
+	if (priv->ul_sw && priv->ul_sw == dev->ifindex)
+		ppe_flow_shaper_resolve(priv);
 	ppe_flow_drop_bridge_dev(priv, dev);
 	if (event == NETDEV_CHANGEINFODATA)
 		return NOTIFY_DONE;
@@ -2597,20 +2605,21 @@ static bool ppe_flow_uplink_dev(struct qca_ppe_priv *priv, int ifindex)
 {
 	lockdep_assert_held(&priv->flow_lock);
 
-	return ifindex && ifindex == (priv->uplink_dev ?: priv->ul_shaper) &&
+	return ifindex && ifindex == ppe_flow_uplink_ifindex(priv) &&
 	       priv->ul_port >= 0 && (priv->ul_shaper || priv->dl_shaper);
 }
 
 /* Whether a flow's side of the switch is the shaped uplink: the port, VLAN
  * and, upstream, the PPPoE session the upload shaper's device sits on. A
  * second routed port, a DMZ or another VLAN on the WAN port is not, and its
- * flows stay in hardware. Until the path is known, any routed port is.
+ * flows stay in hardware. Only an unnamed uplink can fall back to matching
+ * any routed port when the shaper has no path to this switch.
  */
 static bool ppe_flow_on_uplink(struct qca_ppe_priv *priv, int port, u16 svid, u16 vid,
 			       u16 sid, bool upload)
 {
 	if (priv->ul_port < 0)
-		return !priv->port_br_dev[port];
+		return !*priv->uplink_name && !priv->port_br_dev[port];
 
 	return port == priv->ul_port && svid == priv->ul_svid && vid == priv->ul_vid &&
 	       (!upload || sid == priv->ul_sid);
@@ -2635,6 +2644,7 @@ static int ppe_flow_shape(struct qca_ppe_priv *priv, struct ppe_flow_data *data,
 	    ppe_flow_on_uplink(priv, port, data->egress_svid,
 			       data->vlan_valid ? data->vlan_id : 0,
 			       data->pppoe_valid ? data->pppoe_sid : 0, true)) {
+		entry->vid = data->vlan_valid ? data->vlan_id : 0;
 		entry->xdev = ul | PPE_XDEV_UL;
 		entry->xport = port + 1;
 		return QCA_PPE_CPU_PORT;
@@ -3064,7 +3074,7 @@ static struct net_device *ppe_shaper_create(struct qca_ppe_priv *priv,
 
 /* An upload frame the PPE built for the shaper device carries its PPPoE
  * header already; the qdisc classifies and marks by the IP header behind it,
- * which the network header points at. The uplink's VLAN tag, @vid, is in the
+ * which the network header points at. The flow's VLAN tag, @vid, is in the
  * frame or, when the engine took it off on the way to the CPU, added on the
  * way out as the host would.
  */
@@ -3229,7 +3239,7 @@ bool ppe_flow_xmit(struct dsa_switch *ds, struct sk_buff *skb, u32 flow)
 	skb_set_hash(skb, hash_32(flow, 32), PKT_HASH_TYPE_L4);
 
 	if (xdev & PPE_XDEV_PUSH) {
-		if (unlikely(!ppe_flow_push_parse(skb, READ_ONCE(priv->ul_vid))))
+		if (unlikely(!ppe_flow_push_parse(skb, b->vid)))
 			goto drop;
 	} else if ((xdev & PPE_XDEV_UL) && uplink->type != ARPHRD_ETHER) {
 		/* An uplink that is not Ethernet, PPPoE's ppp device, takes
@@ -4335,6 +4345,13 @@ static int ppe_flow_offload_replace(struct ppe_flow_block *fb,
 	ACQUIRE(mutex_try, vlan_guard)(&priv->vlan_lock);
 	if (ACQUIRE_ERR(mutex_try, &vlan_guard))
 		return -EAGAIN;
+
+	/* Demand PPPoE can attach a different session to the same netdev
+	 * without a NETDEV_UP event. Resolve it before looking up the cookie.
+	 */
+	if (priv->ul_shaper || priv->dl_shaper)
+		ppe_flow_shaper_resolve(priv);
+
 	priv->flow_request_cookie = f->cookie;
 	priv->flow_request_generation++;
 
