@@ -43,7 +43,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
 +++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
-@@ -933,7 +933,8 @@
+@@ -933,7 +933,8 @@ static int ppe_ft_pppoe_path(struct net_
  	int i, ret;
  
  	topo->port = -1;
@@ -53,7 +53,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	topo->mtu = ppp_dev->mtu;
  	topo->vlan_mtu = ppp_dev->mtu;
  
-@@ -956,28 +957,49 @@
+@@ -956,28 +957,49 @@ static int ppe_ft_pppoe_path(struct net_
  			ether_addr_copy(topo->peer, path->encap.h_dest);
  			break;
  		case DEV_PATH_VLAN:
@@ -114,7 +114,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		case DEV_PATH_ETHERNET: {
  			struct edma_port_priv *port_priv;
  
-@@ -987,7 +1009,7 @@
+@@ -987,7 +1009,7 @@ static int ppe_ft_pppoe_path(struct net_
  			}
  			port_priv = netdev_priv(path->dev);
  			topo->port = port_priv->ppe_port->port_id;
@@ -123,7 +123,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  				ether_addr_copy(topo->local, path->dev->dev_addr);
  			break;
  		}
-@@ -999,8 +1021,17 @@
+@@ -999,8 +1021,17 @@ static int ppe_ft_pppoe_path(struct net_
  
  	if (!have_pppoe || topo->port < 0 ||
  	    !is_valid_ether_addr(topo->peer) ||
@@ -142,7 +142,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  out_unlock:
  	rcu_read_unlock();
-@@ -1015,41 +1046,189 @@
+@@ -1015,41 +1046,189 @@ static bool ppe_ft_pppoe_match(const voi
  	       ether_addr_equal(session->peer, want->peer);
  }
  
@@ -358,7 +358,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	for (i = 0; i < PPE_FT_PPPOE_SESSIONS; i++) {
  		struct ppe_ft_pppoe *session = &ft->pppoe[i];
-@@ -1059,12 +1238,18 @@
+@@ -1059,12 +1238,18 @@ static int ppe_ft_pppoe_dev_get(struct p
  			continue;
  		if (session->poisoned)
  			return -EIO;
@@ -382,7 +382,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		session->ref.refcnt++;
  		return i;
  	}
-@@ -1074,15 +1259,29 @@
+@@ -1074,15 +1259,29 @@ static int ppe_ft_pppoe_dev_get(struct p
  
  static void ppe_ft_pppoe_put(struct ppe_flowtable *ft, int index)
  {
@@ -417,7 +417,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	ppe_ft_vlan_put(ft, vlan);
  }
  
-@@ -1093,26 +1292,25 @@
+@@ -1093,26 +1292,25 @@ static int ppe_ft_pppoe_connect(struct p
  	struct ppe_ft_pppoe want = {};
  	struct ppe_ft_pppoe *session;
  	bool is_new;
@@ -455,7 +455,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	want.ppp_dev = ppp_dev;
  	want.connected = true;
  	ether_addr_copy(want.peer, topo.peer);
-@@ -1123,18 +1321,21 @@
+@@ -1123,18 +1321,21 @@ static int ppe_ft_pppoe_connect(struct p
  			   &want, &is_new);
  	if (i < 0) {
  		ret = i;
@@ -480,7 +480,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		    !ether_addr_equal(session->local, topo.local)) {
  			ret = -EEXIST;
  			goto out_ref;
-@@ -1147,36 +1348,6 @@
+@@ -1147,36 +1348,6 @@ static int ppe_ft_pppoe_connect(struct p
  		session = &ft->pppoe[i];
  	}
  
@@ -517,7 +517,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (is_new) {
  		want.ref.refcnt = 1;
  		*session = want;
-@@ -1187,12 +1358,6 @@
+@@ -1187,12 +1358,6 @@ static int ppe_ft_pppoe_connect(struct p
  	mutex_unlock(&ft->lock);
  	return 0;
  
@@ -530,7 +530,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  out_ref:
  	ppe_ft_ref_put(ft->pppoe, sizeof(*ft->pppoe), i);
  out_unlock:
-@@ -1203,7 +1368,7 @@
+@@ -1203,7 +1368,7 @@ out_unlock:
  static int ppe_ft_pppoe_disconnect(struct ppe_flowtable *ft,
  				   struct net_device *ppp_dev)
  {
@@ -539,7 +539,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	mutex_lock(&ft->lock);
  	for (i = 0; i < PPE_FT_PPPOE_SESSIONS; i++) {
-@@ -1212,9 +1377,9 @@
+@@ -1212,9 +1377,9 @@ static int ppe_ft_pppoe_disconnect(struc
  		if (!session->connected || session->ppp_dev != ppp_dev)
  			continue;
  
@@ -550,7 +550,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		if (ret) {
  			/* Retain a phantom lifecycle reference and dependencies so
  			 * an entry whose invalidation failed cannot be reused.
-@@ -1223,6 +1388,10 @@
+@@ -1223,6 +1388,10 @@ static int ppe_ft_pppoe_disconnect(struc
  			dev_err(ft->ppe_dev->dev,
  				"quarantining PPPoE session %d: %d\n", i, ret);
  		} else {

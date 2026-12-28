@@ -137,7 +137,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	cmd_id = ppe_dev->flow_cmd_id;
  	ppe_dev->flow_cmd_id = (cmd_id + 1) % 16;
  	val = FIELD_PREP(PPE_FLOW_OP_CMD_ID, cmd_id) |
-@@ -40,9 +48,20 @@
+@@ -40,9 +48,20 @@ static int ppe_flow_op_issue(struct ppe_
  		val |= PPE_FLOW_OP_MODE |
  		       FIELD_PREP(PPE_FLOW_OP_ENTRY_INDEX, index);
  
@@ -158,7 +158,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	/* Poll for completion without sleeping first. The engine normally
  	 * finishes within a few microseconds, and keeping the flow_lock owner
  	 * on the CPU lets other installers optimistically spin on the mutex
-@@ -61,17 +80,76 @@
+@@ -61,17 +80,76 @@ static int ppe_flow_op_issue(struct ppe_
  			FIELD_GET(PPE_FLOW_OP_RSLT_VALID_CNT, val), 10, 10000);
  	if (ret)
  		return ret;
@@ -237,7 +237,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	cmd_id = ppe_dev->flow_cmd_id;
  	ppe_dev->flow_cmd_id = (cmd_id + 1) % 16;
  	val = FIELD_PREP(PPE_HOST_OP_CMD_ID, cmd_id) |
-@@ -81,9 +159,20 @@
+@@ -81,9 +159,20 @@ static int ppe_host_op_issue(struct ppe_
  		val |= PPE_HOST_OP_MODE |
  		       FIELD_PREP(PPE_HOST_OP_ENTRY_INDEX, index);
  
@@ -258,7 +258,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	/* Fast non-sleeping poll first, sleeping fallback for a stuck engine;
  	 * see ppe_flow_op_issue() for the load-average rationale.
  	 */
-@@ -98,8 +187,25 @@
+@@ -98,8 +187,25 @@ static int ppe_host_op_issue(struct ppe_
  			FIELD_GET(PPE_HOST_OP_RSLT_VALID_CNT, val), 10, 10000);
  	if (ret)
  		return ret;
@@ -285,7 +285,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	return FIELD_GET(PPE_HOST_OP_RSLT_ENTRY_INDEX, val);
  }
  
-@@ -135,6 +241,7 @@
+@@ -135,6 +241,7 @@ static void ppe_host_entry_pack(const st
  static void ppe_flow_entry_pack(const struct ppe_flow_entry *flow, u32 *val)
  {
  	u16 dport = be16_to_cpu(flow->dport);
@@ -293,7 +293,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	/* Match QWRT: index the source host, keep the destination inline,
  	 * add disabled, then enable after every dependency exists.
-@@ -143,8 +250,19 @@
+@@ -143,8 +250,19 @@ static void ppe_flow_entry_pack(const st
  	val[0] |= FIELD_PREP(PPE_FLOW_W0_HOST_INDEX, flow->host_index);
  	val[0] |= FIELD_PREP(PPE_FLOW_W0_PROTOCOL_TYPE, flow->proto);
  	val[0] |= FIELD_PREP(PPE_FLOW_W0_AGE, 3);
@@ -314,7 +314,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	val[1] |= FIELD_PREP(PPE_FLOW_W1_L4_PORT,
  			     be16_to_cpu(flow->nat_port));
  	val[3] = FIELD_PREP(PPE_FLOW_W3_L4_SPORT,
-@@ -166,25 +284,50 @@
+@@ -166,25 +284,50 @@ static void ppe_flow_entry_pack(const st
  	} else {
  		u32 ip = be32_to_cpu(flow->dip.ip4);
  
@@ -368,7 +368,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	return ret;
  }
  
-@@ -192,25 +335,56 @@
+@@ -192,25 +335,56 @@ int ppe_host_entry_del(struct ppe_device
  {
  	int ret;
  
@@ -428,7 +428,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	return ret;
  }
  
-@@ -221,6 +395,9 @@
+@@ -221,6 +395,9 @@ int ppe_flow_entry_enable(struct ppe_dev
  	u32 val[PPE_FLOW_TBL_WORDS];
  	int ret;
  
@@ -438,7 +438,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	mutex_lock(&ppe_dev->flow_lock);
  	ret = regmap_bulk_read(ppe_dev->regmap, reg, val, ARRAY_SIZE(val));
  	if (!ret) {
-@@ -238,12 +415,91 @@
+@@ -238,12 +415,91 @@ int ppe_flow_entry_enable(struct ppe_dev
  	return ret;
  }
  
@@ -531,7 +531,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	mutex_unlock(&ppe_dev->flow_lock);
  	return ret < 0 ? ret : 0;
  }
-@@ -263,18 +519,34 @@
+@@ -263,18 +519,34 @@ int ppe_flow_stats_get(struct ppe_device
  		       u64 *bytes)
  {
  	u32 reg = PPE_FLOW_CNT_TBL_ADDR + PPE_FLOW_CNT_TBL_INC * index;
@@ -576,7 +576,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  /**
-@@ -293,14 +565,12 @@
+@@ -293,14 +565,12 @@ int ppe_my_mac_set(struct ppe_device *pp
  		   bool valid)
  {
  	u32 reg = PPE_MY_MAC_TBL_ADDR + PPE_MY_MAC_TBL_INC * index;
@@ -591,7 +591,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (valid) {
  		val[0] = (u32)addr[2] << 24 | addr[3] << 16 |
  			 addr[4] << 8 | addr[5];
-@@ -312,10 +582,7 @@
+@@ -312,10 +582,7 @@ int ppe_my_mac_set(struct ppe_device *pp
  		 * interface which used its previous address.
  		 */
  		for (i = 0; i < PPE_IN_L3_IF_TBL_ENTRIES; i++) {
@@ -603,7 +603,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			if (ret)
  				return ret;
  		}
-@@ -351,10 +618,12 @@
+@@ -351,10 +618,12 @@ int ppe_l3_if_set(struct ppe_device *ppe
  	u32 reg;
  	int ret;
  
@@ -617,7 +617,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	in[0] &= ~(PPE_IN_L3_IF_W0_MRU | PPE_IN_L3_IF_W0_MTU |
  		   PPE_IN_L3_IF_W0_TTL_DEC_BYPASS |
-@@ -385,7 +654,7 @@
+@@ -385,7 +654,7 @@ int ppe_l3_if_set(struct ppe_device *ppe
  
  	ret = regmap_bulk_write(ppe_dev->regmap, reg, in, ARRAY_SIZE(in));
  	if (ret)
@@ -626,7 +626,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	eg[0] = (u32)addr[2] << 24 | addr[3] << 16 | addr[4] << 8 | addr[5];
  	eg[1] = FIELD_PREP(PPE_EG_L3_IF_W1_MAC_ADDR_HI,
-@@ -398,22 +667,54 @@
+@@ -398,22 +667,54 @@ int ppe_l3_if_set(struct ppe_device *ppe
  
  	reg = PPE_EG_L3_IF_TBL_ADDR + PPE_EG_L3_IF_TBL_INC * index;
  
@@ -688,7 +688,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  int ppe_l3_if_clear(struct ppe_device *ppe_dev, int index)
-@@ -422,13 +723,18 @@
+@@ -422,13 +723,18 @@ int ppe_l3_if_clear(struct ppe_device *p
  	u32 reg;
  	int ret;
  
@@ -709,7 +709,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  /**
-@@ -439,15 +745,16 @@
+@@ -439,15 +745,16 @@ int ppe_l3_if_clear(struct ppe_device *p
   * @sid: PPPoE session ID
   * @peer: PPPoE peer/server MAC address
   * @l3_if: L3 interface assigned to the terminated packets
@@ -730,7 +730,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  {
  	u32 ext2_mask = PPE_PPPOE_SESSION_EXT2_L3_IF_VALID |
  			PPE_PPPOE_SESSION_EXT2_L3_IF;
-@@ -455,7 +762,13 @@
+@@ -455,7 +762,13 @@ int ppe_pppoe_session_set(struct ppe_dev
  	u32 val, ext, ext1, ext2;
  	int ret = 0, err;
  
@@ -745,7 +745,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		return -EINVAL;
  
  	base_reg = PPE_PPPOE_SESSION_ADDR + PPE_PPPOE_SESSION_INC * index;
-@@ -482,9 +795,12 @@
+@@ -482,9 +795,12 @@ int ppe_pppoe_session_set(struct ppe_dev
  		return ret;
  	}
  
@@ -761,7 +761,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	ext = PPE_PPPOE_SESSION_EXT_MC_VALID |
  	      PPE_PPPOE_SESSION_EXT_UC_VALID |
  	      PPE_PPPOE_SESSION_EXT_SMAC_VALID |
-@@ -531,13 +847,25 @@
+@@ -531,13 +847,25 @@ int ppe_vsi_l3_if_set(struct ppe_device
  {
  	u32 reg = PPE_L3_VSI_ADDR + PPE_L3_VSI_INC * vsi;
  	u32 mask = PPE_L3_VSI_L3_IF_VALID | PPE_L3_VSI_L3_IF_INDEX;
@@ -789,7 +789,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  /**
-@@ -553,13 +881,33 @@
+@@ -553,13 +881,33 @@ int ppe_port_l3_if_set(struct ppe_device
  	u32 reg = PPE_L3_VP_PORT_TBL_ADDR + PPE_L3_VP_PORT_TBL_INC * port;
  	u32 mask = PPE_L3_VP_PORT_W0_L3_IF_VALID |
  		   PPE_L3_VP_PORT_W0_L3_IF_INDEX;
@@ -827,7 +827,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  /**
-@@ -591,12 +939,20 @@
+@@ -591,12 +939,20 @@ int ppe_nexthop_set(struct ppe_device *p
  	u32 reg = PPE_NEXTHOP_TBL_ADDR + PPE_NEXTHOP_TBL_INC * index;
  	u32 val[4] = {};
  
@@ -851,7 +851,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	}
  	val[1] |= FIELD_PREP(PPE_NEXTHOP_W1_PUB_IP_INDEX, nh->pub_ip_index);
  	val[1] |= FIELD_PREP(PPE_NEXTHOP_W1_MAC_ADDR_LO,
-@@ -608,6 +964,55 @@
+@@ -608,6 +964,55 @@ int ppe_nexthop_set(struct ppe_device *p
  	return regmap_bulk_write(ppe_dev->regmap, reg, val, ARRAY_SIZE(val));
  }
  
@@ -907,7 +907,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  /**
   * ppe_flow_hw_init - Initialize the PPE L3 flow engine
   * @ppe_dev: PPE device
-@@ -623,6 +1028,7 @@
+@@ -623,6 +1028,7 @@ int ppe_flow_hw_init(struct ppe_device *
  	int type, ret;
  
  	mutex_init(&ppe_dev->flow_lock);
@@ -915,7 +915,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	/* The result register resets to command id 0, so start the rolling
  	 * id at 1: otherwise the first operation's completion poll matches
-@@ -645,7 +1051,8 @@
+@@ -645,7 +1051,8 @@ int ppe_flow_hw_init(struct ppe_device *
  	       PPE_L3_ROUTE_CTRL_IP_MRU_DEACCEL |
  	       PPE_L3_ROUTE_CTRL_IP_MTU_FAIL |
  	       PPE_L3_ROUTE_CTRL_IP_MTU_DEACCEL |
@@ -925,7 +925,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	val = FIELD_PREP(PPE_L3_ROUTE_CTRL_IP_MRU_FAIL,
  			 PPE_ACTION_REDIRECT_TO_CPU) |
  	      PPE_L3_ROUTE_CTRL_IP_MRU_DEACCEL |
-@@ -653,6 +1060,8 @@
+@@ -653,6 +1060,8 @@ int ppe_flow_hw_init(struct ppe_device *
  			 PPE_ACTION_REDIRECT_TO_CPU) |
  	      PPE_L3_ROUTE_CTRL_IP_MTU_DEACCEL |
  	      FIELD_PREP(PPE_L3_ROUTE_CTRL_IP_MTU_DF_FAIL,
@@ -934,7 +934,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			 PPE_ACTION_REDIRECT_TO_CPU);
  	ret = regmap_update_bits(ppe_dev->regmap, PPE_L3_ROUTE_CTRL_ADDR,
  				 mask, val);
-@@ -669,6 +1078,10 @@
+@@ -669,6 +1078,10 @@ int ppe_flow_hw_init(struct ppe_device *
  	if (ret)
  		return ret;
  
@@ -983,7 +983,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	u8 pub_ip_index;
  	__be32 dnat_ip;
  };
-@@ -50,6 +63,13 @@
+@@ -50,6 +63,13 @@ struct ppe_flow_nexthop {
   * @host_index: Source host-table index returned by hardware.
   * @nat_port: Translated source port of SNAT flows, translated
   * destination port of DNAT flows.
@@ -997,7 +997,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
   */
  struct ppe_flow_entry {
  	union {
-@@ -64,6 +84,13 @@
+@@ -64,6 +84,13 @@ struct ppe_flow_entry {
  	u16 nexthop;
  	u16 host_index;
  	__be16 nat_port;
@@ -1011,7 +1011,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  };
  
  int ppe_flow_hw_init(struct ppe_device *ppe_dev);
-@@ -77,16 +104,23 @@
+@@ -77,16 +104,23 @@ int ppe_l3_if_clear(struct ppe_device *p
  int ppe_vsi_l3_if_set(struct ppe_device *ppe_dev, int vsi, int l3_if);
  int ppe_port_l3_if_set(struct ppe_device *ppe_dev, int port, int l3_if);
  int ppe_pppoe_session_set(struct ppe_device *ppe_dev, int index,

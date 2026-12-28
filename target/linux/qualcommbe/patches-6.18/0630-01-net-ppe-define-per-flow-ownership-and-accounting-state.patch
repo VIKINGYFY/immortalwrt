@@ -231,7 +231,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #include "ppe_flowtable.h"
  #include "ppe_vp.h"
  #include "ppe_regs.h"
-@@ -91,22 +96,44 @@
+@@ -91,22 +96,44 @@ struct ppe_ft_pub_ip {
  static_assert(offsetof(struct ppe_ft_pub_ip, ref) == 0);
  
  /**
@@ -282,7 +282,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
   */
  struct ppe_ft_pppoe {
  	struct ppe_ft_ref ref;
-@@ -114,10 +141,20 @@
+@@ -114,10 +141,20 @@ struct ppe_ft_pppoe {
  	u8 peer[ETH_ALEN];
  	u8 local[ETH_ALEN];
  	u16 mtu;
@@ -303,7 +303,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	bool poisoned;
  };
  
-@@ -128,9 +165,13 @@
+@@ -128,9 +165,13 @@ static_assert(offsetof(struct ppe_ft_ppp
  /**
   * struct ppe_ft_vlan - A refcounted VLAN uplink of an ingress port.
   * @ref: Reference count of the uplink.
@@ -318,7 +318,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
   *
   * A VLAN uplink owns one of the reserved top ingress translation
   * rules, VSIs and an L3 interface, all of its slot index: the rule
-@@ -141,13 +182,60 @@
+@@ -141,13 +182,60 @@ static_assert(offsetof(struct ppe_ft_ppp
   */
  struct ppe_ft_vlan {
  	struct ppe_ft_ref ref;
@@ -380,7 +380,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  /**
   * struct ppe_ft_flow - An offloaded flow.
   * @node: Hash table node, keyed by the flow cookie.
-@@ -159,36 +247,49 @@
+@@ -159,36 +247,49 @@ static_assert(offsetof(struct ppe_ft_vla
   * @my_mac: Router MAC slot held by the flow, negative when none.
   * @pub_ip: Public IP slot held by the flow, negative when none.
   * @pppoe: PPPoE session slot held by the flow, negative when none.
@@ -432,7 +432,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  };
  
  #define PPE_FT_TUNNELS	PPE_TUNNEL_ENTRIES
-@@ -241,6 +342,7 @@
+@@ -241,6 +342,7 @@ enum ppe_ft_reject_reason {
  	PPE_FT_REJECT_EGRESS_VP,
  	PPE_FT_REJECT_NAT,
  	PPE_FT_REJECT_PPPOE,
@@ -440,7 +440,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	PPE_FT_REJECT_RESOURCE,
  	PPE_FT_REJECT_MAX,
  };
-@@ -255,9 +357,37 @@
+@@ -255,9 +357,37 @@ static const char * const ppe_ft_reject_
  	[PPE_FT_REJECT_EGRESS_VP] = "output_vp",
  	[PPE_FT_REJECT_NAT] = "nat",
  	[PPE_FT_REJECT_PPPOE] = "pppoe",
@@ -478,7 +478,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  /* Refcounted hardware host entry. Its hardware-selected index is
   * carried explicitly by every flow which references it.
   */
-@@ -277,12 +407,18 @@
+@@ -277,12 +407,18 @@ struct ppe_ft_host {
   * @ppe_dev: Back pointer to the PPE device.
   * @lock: Serializes rule installation, removal and the allocators.
   * @flows: Offloaded flows, keyed by flow cookie.
@@ -498,7 +498,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
   * @block_cb_list: Flow block callbacks bound to the PPE ports.
   * @hosts: Refcount of the flows sharing a source host entry.
   */
-@@ -291,25 +427,53 @@
+@@ -291,25 +427,53 @@ struct ppe_flowtable {
  	/* Serialize rule and resource state. */
  	struct mutex lock;
  	struct rhashtable flows;
@@ -553,7 +553,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	struct list_head block_cb_list;
  };
  
-@@ -326,25 +490,68 @@
+@@ -326,25 +490,68 @@ static const struct rhashtable_params pp
  	.automatic_shrinking = true,
  };
  
@@ -637,7 +637,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static int ppe_ft_mangle_eth(const struct flow_action_entry *act, void *eth)
  {
  	const void *src = &act->mangle.val;
-@@ -500,11 +707,11 @@
+@@ -500,11 +707,11 @@ static int ppe_ft_my_mac_get(struct ppe_
  			   PPE_MY_MAC_TBL_ENTRIES, ppe_ft_my_mac_match,
  			   addr, &is_new);
  	if (i < 0 || !is_new)
@@ -651,7 +651,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	ether_addr_copy(ft->my_macs[i].addr, addr);
  	ft->my_macs[i].ref.refcnt = 1;
-@@ -541,6 +748,68 @@
+@@ -541,6 +748,68 @@ static bool ppe_ft_pub_ip_match(const vo
  	return slot->ip == *(const __be32 *)key;
  }
  
@@ -720,7 +720,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  /* Get a refcounted public IP slot for the address, programming the
   * hardware entry on first use. Must be called with the flowtable lock
   * held.
-@@ -584,6 +853,14 @@
+@@ -584,6 +853,14 @@ static int ppe_ft_pppoe_l3_if(struct ppe
  	return ft->ppe_dev->num_ports + index;
  }
  
@@ -735,7 +735,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  /* PPP lifecycle topology recovered through the generic forward path. */
  struct ppe_ft_pppoe_topo {
  	u16 sid;
-@@ -592,13 +869,58 @@
+@@ -592,13 +869,58 @@ struct ppe_ft_pppoe_topo {
  	int mtu;
  	int vlan_mtu;
  	int port;
@@ -800,7 +800,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			     struct ppe_ft_pppoe_topo *topo)
 --- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.h
 +++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.h
-@@ -14,4 +14,5 @@
+@@ -14,4 +14,5 @@ void ppe_flowtable_destroy(struct ppe_de
  int ppe_flowtable_setup_tc(struct net_device *dev, void *type_data);
  void ppe_flowtable_debugfs_init(struct ppe_device *ppe_dev);
  void ppe_flowtable_port_carrier(struct ppe_device *ppe_dev, int port, bool up);
