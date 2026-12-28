@@ -143,10 +143,33 @@ odhcpd_write_system() {
 	[ -z "$zonename" ] || echo "	option zonename $(odhcpd_quote "$zonename")"
 }
 
-# odhcpd reads the dhcp, network and system packages, and the last two are
-# 0600 with credentials in network. Give it a copy of dhcp and only the
-# options it parses from the others (config.c: globals dhcp_default_duid,
-# system timezone and zonename), in a directory only root writes to.
+odhcpd_write_ntp_interfaces() {
+	local interfaces
+
+	# libuci accepts a space-separated interface option or a list.
+	config_get interfaces "$1" interface
+	[ -z "$interfaces" ] || printf '\toption interface %s\n' "$(odhcpd_quote "$interfaces")"
+}
+
+odhcpd_write_timeserver() {
+	local enabled enable_server
+
+	[ "$1" = ntp ] || return 0
+	config_get enabled "$1" enabled
+	config_get enable_server "$1" enable_server
+	echo "config timeserver 'ntp'"
+	[ -z "$enabled" ] || printf '\toption enabled %s\n' "$(odhcpd_quote "$enabled")"
+	[ -z "$enable_server" ] || printf '\toption enable_server %s\n' "$(odhcpd_quote "$enable_server")"
+	odhcpd_write_ntp_interfaces "$1"
+}
+
+odhcpd_write_chrony_allow() {
+	echo "config allow"
+	odhcpd_write_ntp_interfaces "$1"
+}
+
+# Give the jailed daemon a copy of dhcp and only the options it reads
+# from network, system and chrony in a directory only root writes to.
 odhcpd_write_config() {
 	local dir="$ODHCPD_CFGDIR" parent="${ODHCPD_CFGDIR%/*}" file
 
@@ -163,10 +186,18 @@ odhcpd_write_config() {
 	fi
 	( config_load network; config_foreach odhcpd_write_globals globals ) \
 		>"$dir/.network" || return 1
-	( config_load system; config_foreach odhcpd_write_system system ) \
-		>"$dir/.system" || return 1
+	(
+		config_load system
+		config_foreach odhcpd_write_system system
+		config_foreach odhcpd_write_timeserver timeserver
+	) >"$dir/.system" || return 1
+	(
+		if config_load chrony; then
+			config_foreach odhcpd_write_chrony_allow allow
+		fi
+	) >"$dir/.chrony" || return 1
 
-	for file in dhcp network system; do
+	for file in dhcp network system chrony; do
 		chgrp odhcpd "$dir/.$file" && chmod 0640 "$dir/.$file" &&
 			mv -f "$dir/.$file" "$dir/$file" || return 1
 	done
@@ -219,6 +250,6 @@ reload_service() {
 
 service_triggers()
 {
-	procd_add_reload_trigger "dhcp" "network" "system"
+	procd_add_reload_trigger "dhcp" "network" "system" "chrony"
 	procd_add_reload_data_trigger "dhcp"
 }

@@ -1,6 +1,6 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Mon, 28 Dec 2026 00:40:29 +0800
-Subject: [PATCH] config: rebind relays on device changes
+Date: Mon, 28 Dec 2026 09:35:31 +0800
+Subject: [PATCH v2] config: rebind relays when the network device changes
 
 Moving a logical network to a VLAN can leave the old link up. The
 cached ifindex then keeps DHCPv6 and NDP on the old device, and the
@@ -12,11 +12,13 @@ link. The DHCP socket reuse checks already compare interface indices.
 If netifd has no replacement yet, drop a vanished device and
 unregister its NDP event before releasing the interface.
 
+Keep this cleanup ahead of the new address and lease parsing.
+
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/src/config.c
 +++ b/src/config.c
-@@ -1191,17 +1191,45 @@
+@@ -1445,17 +1445,45 @@ int config_parse_interface(void *data, s
  	if (!iface->ifname && !ifname)
  		goto err;
  
@@ -68,7 +70,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	}
 --- a/src/ndp.c
 +++ b/src/ndp.c
-@@ -290,6 +290,8 @@
+@@ -264,6 +264,8 @@ int ndp_setup_interface(struct interface
   out:
  	if (ret < 0) {
  		if (iface->ndp_event.uloop.fd >= 0) {
@@ -79,7 +81,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		}
 --- a/src/odhcpd.h
 +++ b/src/odhcpd.h
-@@ -802,6 +802,7 @@
+@@ -820,6 +820,7 @@ static inline void dhcpv4_end_lease(stru
  }
  #endif /* DHCPV4_SUPPORT */
  
@@ -89,7 +91,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  size_t dhcpv6_get_server_duid(const struct interface *iface, uint8_t duid[DUID_MAX_LEN]);
 --- a/src/router.c
 +++ b/src/router.c
-@@ -61,6 +61,22 @@
+@@ -61,6 +61,22 @@ int router_init(void)
  }
  
  
@@ -112,7 +114,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  int router_setup_interface(struct interface *iface, bool enable)
  {
  	int ret = 0;
-@@ -76,9 +92,7 @@
+@@ -76,9 +92,7 @@ int router_setup_interface(struct interf
  			trigger_router_advert(&iface->timer_rs);
  		}
  
@@ -123,7 +125,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	} else if (enable) {
  		struct icmp6_filter filt;
  		struct ipv6_mreq mreq;
-@@ -199,13 +213,8 @@
+@@ -156,13 +170,8 @@ int router_setup_interface(struct interf
  		}
  	}
  out:
@@ -139,7 +141,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	return ret;
  }
-@@ -218,13 +227,8 @@
+@@ -175,13 +184,8 @@ static void router_netevent_cb(unsigned
  	switch (event) {
  	case NETEV_IFINDEX_CHANGE:
  		iface = info->iface;

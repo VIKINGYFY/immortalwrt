@@ -1,6 +1,6 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Sat, 19 Dec 2026 18:38:12 +0800
-Subject: [PATCH] ndp: avoid route churn during neighbour discovery
+Date: Mon, 28 Dec 2026 09:35:31 +0800
+Subject: [PATCH v2] ndp: avoid route churn when probing and learning neighbours
 
 Adding a transient /128 for each relay probe invalidates cached IPv6
 routes and tears down offloaded flows. Have the kernel probe neighbours
@@ -12,6 +12,8 @@ the existing on-link host route if its interface and metric still match.
 Check the other routes only when a preferred /128 hides the learned
 route. Preserve discovery, route changes and withdrawals.
 
+Keep these checks with the shared address dump helper in netlink.c.
+
 Merged from:
   110-ndp-avoid-replacing-unchanged-host-routes.patch
     ndp: avoid replacing unchanged learned host routes
@@ -22,7 +24,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/src/ndp.c
 +++ b/src/ndp.c
-@@ -362,27 +362,6 @@ static void ndp_netevent_cb(unsigned lon
+@@ -336,27 +336,6 @@ static void ndp_netevent_cb(unsigned lon
  	}
  }
  
@@ -50,7 +52,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  /* Send a Neighbor Advertisement. */
  static void send_na(struct in6_addr *to_addr,
  		struct interface *iface, struct in6_addr *for_addr,
-@@ -479,7 +458,8 @@ static void handle_solicit(void *addr, v
+@@ -453,7 +432,8 @@ static void handle_solicit(void *addr, v
  	if (ip6->ip6_hlim != 255 || req->nd_ns_hdr.icmp6_code != 0)
  		return;
  
@@ -60,7 +62,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			IN6_IS_ADDR_LOOPBACK(&req->nd_ns_target) ||
  			IN6_IS_ADDR_MULTICAST(&req->nd_ns_target))
  		return; /* Invalid target */
-@@ -497,7 +477,7 @@ static void handle_solicit(void *addr, v
+@@ -471,7 +451,7 @@ static void handle_solicit(void *addr, v
  	avl_for_each_element(&interfaces, c, avl) {
  		if (iface != c && c->ndp == MODE_RELAY && !c->master &&
  				(ns_is_dad || !c->external))
@@ -69,7 +71,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	}
  
  	/* Catch unicast NS addressed to a proxied target. RFC 4861 permits
-@@ -518,6 +498,7 @@ static void handle_solicit(void *addr, v
+@@ -492,6 +472,7 @@ static void handle_solicit(void *addr, v
  /* Use rtnetlink to modify kernel routes */
  static void setup_route(struct in6_addr *addr, struct interface *iface, bool add)
  {
@@ -77,7 +79,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	char ipbuf[INET6_ADDRSTRLEN];
  
  	inet_ntop(AF_INET6, addr, ipbuf, sizeof(ipbuf));
-@@ -526,8 +507,10 @@ static void setup_route(struct in6_addr
+@@ -500,8 +481,10 @@ static void setup_route(struct in6_addr
  	      iface->learn_routes ? "proxy routing for " : "",
  	      ipbuf, iface->name);
  
@@ -100,7 +102,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #include <netlink/msg.h>
  #include <netlink/socket.h>
  #include <netlink/attr.h>
-@@ -1013,6 +1014,188 @@ out:
+@@ -943,6 +944,188 @@ out:
  }
  
  
@@ -291,7 +293,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		const uint32_t metric, const bool add)
 --- a/src/odhcpd.h
 +++ b/src/odhcpd.h
-@@ -739,6 +739,9 @@ ssize_t netlink_get_interface_addrs(cons
+@@ -757,6 +757,9 @@ ssize_t netlink_get_interface_addrs(cons
  ssize_t netlink_get_interface_linklocal(int ifindex, struct odhcpd_ipaddr **oaddrs);
  bool netlink_has_linklocal(int ifindex);
  int netlink_get_interface_proxy_neigh(int ifindex, const struct in6_addr *addr);
