@@ -1,0 +1,42 @@
+From: Julius Bairaktaris <julius@bairaktaris.de>
+Date: Mon, 28 Dec 2026 21:52:32 +0800
+Subject: [PATCH] wifi: ath11k: release the QMI handle on service init failure
+
+Release the initialized QMI handle when event workqueue allocation or
+service lookup fails. Keep the original error return value.
+
+Upstream: 4195a3f796e66db49faf596514393043c78833b5
+Fixes: d5c65159f289 ("ath11k: driver for Qualcomm IEEE 802.11ax devices")
+
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath11k/qmi.c
++++ b/drivers/net/wireless/ath/ath11k/qmi.c
+@@ -3562,7 +3562,8 @@ int ath11k_qmi_init_service(struct ath11
+ 	ab->qmi.event_wq = alloc_ordered_workqueue("ath11k_qmi_driver_event", 0);
+ 	if (!ab->qmi.event_wq) {
+ 		ath11k_err(ab, "failed to allocate workqueue\n");
+-		return -EFAULT;
++		ret = -EFAULT;
++		goto err_release_handle;
+ 	}
+ 
+ 	INIT_LIST_HEAD(&ab->qmi.event_list);
+@@ -3575,10 +3576,15 @@ int ath11k_qmi_init_service(struct ath11
+ 	if (ret < 0) {
+ 		ath11k_warn(ab, "failed to add qmi lookup: %d\n", ret);
+ 		destroy_workqueue(ab->qmi.event_wq);
+-		return ret;
++		goto err_release_handle;
+ 	}
+ 
+ 	return ret;
++
++err_release_handle:
++	qmi_handle_release(&ab->qmi.handle);
++
++	return ret;
+ }
+ 
+ void ath11k_qmi_deinit_service(struct ath11k_base *ab)

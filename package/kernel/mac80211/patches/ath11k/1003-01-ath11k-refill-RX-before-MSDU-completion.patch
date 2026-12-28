@@ -1,0 +1,34 @@
+From: Julius Bairaktaris <julius@bairaktaris.de>
+Date: Mon, 28 Dec 2026 21:52:32 +0800
+Subject: [PATCH] wifi: ath11k: replenish RX buffers on incomplete MSDUs
+
+A poll can reap buffers without completing an MSDU. Refill the
+consumed buffers even when the poll returns zero completed MSDUs.
+
+Upstream: 0c84e5196a0bf90ee5cf4b9c3c922f50bf6f03e7
+Fixes: a1775e732eb9 ("ath11k: avoid additional access to ath11k_hal_srng_dst_num_free")
+
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
+@@ -2963,9 +2963,6 @@ try_again:
+ 
+ 	spin_unlock_bh(&srng->lock);
+ 
+-	if (unlikely(!total_msdu_reaped))
+-		goto exit;
+-
+ 	for (i = 0; i < ab->num_radios; i++) {
+ 		if (!num_buffs_reaped[i])
+ 			continue;
+@@ -2978,7 +2975,7 @@ try_again:
+ 		ath11k_dp_rxbufs_replenish(ab, i, rx_ring, num_buffs_reaped[i],
+ 					   ab->hw_params.hal_params->rx_buf_rbm);
+ 	}
+-exit:
++
+ 	return total_msdu_reaped;
+ }
+ 

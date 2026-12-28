@@ -1,5 +1,5 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Sun, 27 Dec 2026 23:05:04 +0800
+Date: Mon, 28 Dec 2026 21:52:33 +0800
 Subject: [PATCH] wifi: ath11k: offload NSS WDS and recover its sessions
 
 Adapt the R50 WDS/ext-vdev and MCBC contracts to the local NSS driver.
@@ -55,6 +55,8 @@ Previous merged from (924-ath11k-offload-WDS-with-NSS-address-lifetimes.patch):
     [PATCH] ath11k: fix incorrect ast index assignment for wds peer
   QSDK R50 0067-002-ath11k-add-dynamic-VLAN-support-in-NSS-offload.patch
     [PATCH 3/3] ath11k: add dynamic VLAN support in NSS offload
+
+Refresh the patch after the shared ath11k fixes.
 
 Signed-off-by: Sathishkumar Muruganandam <murugana@codeaurora.org>
 Signed-off-by: Kaviarasu Sanjeevi <kaviaras@qti.qualcomm.com>
@@ -340,7 +342,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	mutex_lock(&ar->conf_mutex);
  
  	if (arsta->use_4addr_set == enabled)
-@@ -6828,6 +6853,7 @@ static int ath11k_mac_tx(struct ieee8021
+@@ -6830,6 +6855,7 @@ static int ath11k_mac_tx(struct ieee8021
  
  		if (!(info_flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
  		    ieee80211_data_to_8023(skb, hdr->addr1,
@@ -348,7 +350,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  					   vif->type == NL80211_IFTYPE_STATION ?
  					   NL80211_IFTYPE_AP :
  					   NL80211_IFTYPE_STATION)) {
-@@ -6835,6 +6861,8 @@ static int ath11k_mac_tx(struct ieee8021
+@@ -6837,6 +6863,8 @@ static int ath11k_mac_tx(struct ieee8021
  			return 0;
  		}
  
@@ -357,7 +359,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		/* The firmware returns a frame without saying whether it was
  		 * acknowledged, and the control block holding the status
  		 * request is overwritten on the way down. A frame that asks
-@@ -7552,6 +7580,25 @@ static int ath11k_mac_op_add_interface(s
+@@ -7560,6 +7588,25 @@ static int ath11k_mac_op_add_interface(s
  
  	mutex_lock(&ar->conf_mutex);
  
@@ -383,7 +385,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (vif->type == NL80211_IFTYPE_AP &&
  	    ar->num_peers > (ar->max_num_peers - 1)) {
  		ath11k_warn(ab, "failed to create vdev due to insufficient peer entry resource in firmware\n");
-@@ -7572,6 +7619,9 @@ static int ath11k_mac_op_add_interface(s
+@@ -7580,6 +7627,9 @@ static int ath11k_mac_op_add_interface(s
  	arvif->vif = vif;
  	arvif->nss_ifnum = -1;
  
@@ -393,7 +395,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	INIT_LIST_HEAD(&arvif->list);
  	INIT_WORK(&arvif->bcn_tx_work, ath11k_mac_bcn_tx_work);
  	INIT_DELAYED_WORK(&arvif->connection_loss_work,
-@@ -7828,6 +7878,16 @@ static void ath11k_mac_op_remove_interfa
+@@ -7836,6 +7886,16 @@ static void ath11k_mac_op_remove_interfa
  	int ret;
  	int i;
  
@@ -410,7 +412,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	cancel_delayed_work_sync(&arvif->connection_loss_work);
  	cancel_work_sync(&arvif->bcn_tx_work);
  
-@@ -9786,6 +9846,26 @@ ath11k_mac_op_set_bitrate_mask(struct ie
+@@ -9794,6 +9854,26 @@ ath11k_mac_op_set_bitrate_mask(struct ie
  	return ret;
  }
  
@@ -437,7 +439,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static void
  ath11k_mac_op_reconfig_complete(struct ieee80211_hw *hw,
  				enum ieee80211_reconfig_type reconfig_type)
-@@ -9825,12 +9905,16 @@ ath11k_mac_op_reconfig_complete(struct i
+@@ -9833,12 +9913,16 @@ ath11k_mac_op_reconfig_complete(struct i
  				ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset success\n");
  			}
  		}
@@ -455,7 +457,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	}
  
  	mutex_unlock(&ar->conf_mutex);
-@@ -10468,6 +10552,8 @@ static int ath11k_mac_station_remove(str
+@@ -10476,6 +10560,8 @@ static int ath11k_mac_station_remove(str
  
  	if (ab->hw_params.vdev_start_delay &&
  	    arvif->is_started &&
@@ -464,7 +466,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	    arvif->vdev_type != WMI_VDEV_TYPE_AP) {
  		ret = ath11k_mac_stop_vdev_early(ar->hw, vif);
  		if (ret) {
-@@ -10479,6 +10565,12 @@ static int ath11k_mac_station_remove(str
+@@ -10487,6 +10573,12 @@ static int ath11k_mac_station_remove(str
  	ath11k_dp_peer_cleanup(ar, arvif->vdev_id, sta->addr);
  
  	ret = ath11k_peer_delete(ar, arvif->vdev_id, sta->addr);
@@ -477,7 +479,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (ret)
  		ath11k_warn(ab, "Failed to delete peer: %pM for VDEV: %d\n",
  			    sta->addr, arvif->vdev_id);
-@@ -11433,6 +11525,9 @@ static int __ath11k_mac_register(struct
+@@ -11441,6 +11533,9 @@ static int __ath11k_mac_register(struct
  		ieee80211_hw_set(ar->hw, SUPPORTS_ONLY_HE_MULTI_BSSID);
  	}
  
@@ -487,7 +489,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	ieee80211_hw_set(ar->hw, SIGNAL_DBM);
  	ieee80211_hw_set(ar->hw, SUPPORTS_PS);
  	ieee80211_hw_set(ar->hw, SUPPORTS_DYNAMIC_PS);
-@@ -11757,7 +11852,8 @@ int ath11k_mac_allocate(struct ath11k_ba
+@@ -11765,7 +11860,8 @@ int ath11k_mac_allocate(struct ath11k_ba
  		for (j = 0; j < IEEE80211_NUM_ACS; j++)
  			spin_lock_init(&ar->txq_lock[j]);
  		INIT_WORK(&ar->txq_work, ath11k_mac_txq_work);

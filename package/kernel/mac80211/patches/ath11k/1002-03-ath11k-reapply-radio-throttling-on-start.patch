@@ -1,0 +1,64 @@
+From: Julius Bairaktaris <julius@bairaktaris.de>
+Date: Mon, 28 Dec 2026 21:52:32 +0800
+Subject: [PATCH] wifi: ath11k: restore pending thermal limits at radio start
+
+Restore active cooling limits after firmware restart. Remember an
+update made while the radio was down so a pending zero also reaches
+firmware. Skip the command on radios that were never throttled.
+
+Upstream: 327e72284a16f68ff43c0599815e652b9adcec94
+Fixes: 2a63bbca06b2 ("ath11k: add thermal cooling device support")
+
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -6888,6 +6888,12 @@ static int ath11k_mac_op_start(struct ie
+ 		}
+ 	}
+ 
++	if (ar->thermal.throttle_state || ar->thermal.throttle_unsent) {
++		ret = ath11k_thermal_set_throttling(ar, ar->thermal.throttle_state);
++		if (ret)
++			goto err;
++	}
++
+ 	mutex_unlock(&ar->conf_mutex);
+ 
+ 	rcu_assign_pointer(ab->pdevs_active[ar->pdev_idx],
+--- a/drivers/net/wireless/ath/ath11k/thermal.c
++++ b/drivers/net/wireless/ath/ath11k/thermal.c
+@@ -132,8 +132,12 @@ int ath11k_thermal_set_throttling(struct
+ 
+ 	lockdep_assert_held(&ar->conf_mutex);
+ 
+-	if (ar->state != ATH11K_STATE_ON)
++	/* ath11k_mac_op_start() sends the state when the radio starts */
++	if (ar->state != ATH11K_STATE_ON &&
++	    ar->state != ATH11K_STATE_RESTARTED) {
++		ar->thermal.throttle_unsent = true;
+ 		return 0;
++	}
+ 
+ 	memset(&param, 0, sizeof(param));
+ 	param.pdev_id = ar->pdev->pdev_id;
+@@ -150,6 +154,8 @@ int ath11k_thermal_set_throttling(struct
+ 	if (ret) {
+ 		ath11k_warn(ab, "failed to send thermal mitigation duty cycle %u ret %d\n",
+ 			    throttle_state, ret);
++	} else {
++		ar->thermal.throttle_unsent = false;
+ 	}
+ 
+ 	return ret;
+--- a/drivers/net/wireless/ath/ath11k/thermal.h
++++ b/drivers/net/wireless/ath/ath11k/thermal.h
+@@ -20,6 +20,7 @@ struct ath11k_thermal {
+ 
+ 	/* protected by conf_mutex */
+ 	u32 throttle_state;
++	bool throttle_unsent;
+ 	/* temperature value in Celsius degree
+ 	 * protected by data_lock
+ 	 */
