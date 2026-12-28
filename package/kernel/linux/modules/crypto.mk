@@ -103,6 +103,7 @@ define KernelPackage/crypto-ccm/aarch64-ce
 endef
 
 KernelPackage/crypto-ccm/qualcommax=$(KernelPackage/crypto-ccm/aarch64-ce)
+KernelPackage/crypto-ccm/qualcommbe=$(KernelPackage/crypto-ccm/aarch64-ce)
 
 $(eval $(call KernelPackage,crypto-ccm))
 
@@ -179,6 +180,7 @@ define KernelPackage/crypto-ctr/aarch64-ce
 endef
 
 KernelPackage/crypto-ctr/qualcommax=$(KernelPackage/crypto-ctr/aarch64-ce)
+KernelPackage/crypto-ctr/qualcommbe=$(KernelPackage/crypto-ctr/aarch64-ce)
 
 $(eval $(call KernelPackage,crypto-ctr))
 
@@ -355,6 +357,7 @@ define KernelPackage/crypto-ghash/aarch64-ce
 endef
 
 KernelPackage/crypto-ghash/qualcommax=$(KernelPackage/crypto-ghash/aarch64-ce)
+KernelPackage/crypto-ghash/qualcommbe=$(KernelPackage/crypto-ghash/aarch64-ce)
 
 $(eval $(call KernelPackage,crypto-ghash))
 
