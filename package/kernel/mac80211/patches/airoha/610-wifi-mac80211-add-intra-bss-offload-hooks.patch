@@ -1,14 +1,15 @@
 From: Enceka <enceka@yeah.net>
-Date: Mon, 21 Dec 2026 21:13:07 +0800
-Subject: [PATCH] wifi: mac80211: notify drivers about intra-BSS forwarding
+Date: Mon, 28 Dec 2026 09:30:58 +0800
+Subject: [PATCH v2] wifi: mac80211: notify drivers after updating AP VLAN isolation
 
-Report authorized intra-BSS unicast traffic and BSS isolation changes to
-drivers that implement these callbacks. Keep skb ownership with
-mac80211.
+Report authorized intra-BSS unicast traffic to drivers without transferring
+skb ownership. Notify the driver once per AP isolation change, after the
+AP and all its open VLANs have inherited the new forwarding policy.
 
 Merged from:
   601-wifi-mac80211-add-intra-bss-offload-hooks.patch
-  pbs05/ponwrt 181100b18220f01e50eee3b9de1a668db76a4396
+    [PATCH] wifi: mac80211: add intra-BSS offload observation hooks
+  pbs05/ponwrt@181100b18220f01e50eee3b9de1a668db76a4396
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
@@ -29,17 +30,20 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	int (*sta_remove)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 --- a/net/mac80211/cfg.c
 +++ b/net/mac80211/cfg.c
-@@ -3537,10 +3537,15 @@ static int ieee80211_change_bss(struct w
- 	}
+@@ -3538,7 +3538,9 @@ static int ieee80211_change_bss(struct w
  
  	if (params->ap_isolate >= 0) {
+ 		struct ieee80211_sub_if_data *vlan;
 +		bool was_isolated;
-+
+ 
 +		was_isolated = sdata->flags & IEEE80211_SDATA_DONT_BRIDGE_PACKETS;
  		if (params->ap_isolate)
  			sdata->flags |= IEEE80211_SDATA_DONT_BRIDGE_PACKETS;
  		else
- 			sdata->flags &= ~IEEE80211_SDATA_DONT_BRIDGE_PACKETS;
+@@ -3551,6 +3553,8 @@ static int ieee80211_change_bss(struct w
+ 				vlan->flags &= ~IEEE80211_SDATA_DONT_BRIDGE_PACKETS;
+ 		}
+ 
 +		if (was_isolated != !!params->ap_isolate)
 +			drv_bss_isolate_changed(sdata->local, sdata, params->ap_isolate);
  		ieee80211_check_fast_rx_iface(sdata);
@@ -94,7 +98,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  				/*
  				 * The destination station is associated to
  				 * this AP (in this VLAN), so send the frame
-@@ -5107,10 +5109,15 @@ static void ieee80211_rx_8023(struct iee
+@@ -5124,10 +5126,15 @@ static void ieee80211_rx_8023(struct iee
  		struct sk_buff *xmit_skb = NULL;
  		if (is_multicast_ether_addr(da)) {
  			xmit_skb = skb_copy(skb, GFP_ATOMIC);
