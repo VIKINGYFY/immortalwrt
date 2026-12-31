@@ -1,0 +1,45 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 31 Dec 2026 17:51:20 +0800
+Subject: [PATCH] net: phylink: validate optical SFP autoneg after PCS filtering
+
+The union of the supported SFP interfaces may advertise autoneg
+because 1000BASE-X supports it even though the selected 2500BASE-X
+PCS does not. Check the advertising mask after validating the selected
+interface so the PCS can filter it first. Keep the full module modes
+for subsequent interface changes and retain explicit ethtool checks.
+
+Link: https://github.com/VIKINGYFY/immortalwrt/issues/246
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/phy/phylink.c
++++ b/drivers/net/phy/phylink.c
+@@ -4112,12 +4112,6 @@
+ 		}
+ 	}
+ 
+-	if (!phylink_validate_pcs_inband_autoneg(pl, interface,
+-						 config.advertising)) {
+-		phylink_err(pl, "autoneg setting not compatible with PCS");
+-		return -EINVAL;
+-	}
+-
+ 	config.interface = interface;
+ 
+ 	/* Ignore errors if we're expecting a PHY to attach later */
+@@ -4129,6 +4123,15 @@
+ 		return ret;
+ 	}
+ 
++	/* An alternative interface may have contributed Autoneg to
++	 * the combined mask. Check only the selected PCS advertisement.
++	 */
++	if (!phylink_validate_pcs_inband_autoneg(pl, interface,
++						 config.advertising)) {
++		phylink_err(pl, "autoneg setting not compatible with PCS");
++		return -EINVAL;
++	}
++
+ 	pl->link_port = pl->sfp_port;
+ 
+ 	phylink_sfp_set_config(pl, pl->sfp_support, &config, false);

@@ -1,9 +1,12 @@
 From: Lei Wei <quic_leiwei@quicinc.com>
-Date: Thu, 24 Dec 2026 12:59:42 +0800
-Subject: [PATCH] net: ppe: manage MAC links and port traffic control
+Date: Thu, 31 Dec 2026 17:51:20 +0800
+Subject: [PATCH] net: ppe: manage MAC links, SFP cages and port traffic control
 
 Configure GMAC and XGMAC links through phylink, handle link transitions,
-expose counters and attach port queue disciplines.
+expose counters and attach port queue disciplines. For a directly
+connected SFP cage, default to phylink in-band management even when
+the firmware omits managed or uses auto. The link need not have a
+local PHY, and the selected PCS may still disable autonegotiation.
 
 Split from:
   0327-net-ppe-mac-port-operations.patch - [PATCH] net: ppe: provide MAC port operations and controller contracts
@@ -102,7 +105,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- /dev/null
 +++ b/drivers/net/ethernet/qualcomm/ppe/ppe_port.c
-@@ -0,0 +1,1630 @@
+@@ -0,0 +1,1634 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Copyright (c) 2025 Qualcomm Innovation Center, Inc. All rights reserved.
@@ -1360,6 +1363,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +{
 +	struct ppe_device *ppe_dev = ppe_port->ppe_dev;
 +	struct device_node *pcs_node;
++	bool sfp;
 +	int i, ret;
 +
 +	/* Get PCS instance */
@@ -1367,7 +1371,9 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	if (!pcs_node)
 +		return -ENODEV;
 +
-+	ppe_port->pcs = ipq_pcs_get(pcs_node);
++	sfp = of_property_present(ppe_port->np, "sfp") &&
++	      !of_property_present(ppe_port->np, "phy-handle");
++	ppe_port->pcs = ipq_pcs_get(pcs_node, sfp);
 +	of_node_put(pcs_node);
 +	if (IS_ERR(ppe_port->pcs)) {
 +		dev_err(ppe_dev->dev, "PPE port %d failed to create PCS\n",
@@ -1378,6 +1384,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	/* Port phylink capability */
 +	ppe_port->phylink_config.dev = &netdev->dev;
 +	ppe_port->phylink_config.type = PHYLINK_NETDEV;
++	ppe_port->phylink_config.default_an_inband = sfp;
 +	ppe_port->phylink_config.mac_capabilities = MAC_ASYM_PAUSE |
 +		MAC_SYM_PAUSE | MAC_10 | MAC_100 | MAC_1000 |
 +		MAC_2500FD | MAC_5000FD | MAC_10000FD;

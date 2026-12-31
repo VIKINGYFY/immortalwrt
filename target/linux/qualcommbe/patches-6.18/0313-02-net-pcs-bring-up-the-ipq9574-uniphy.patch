@@ -1,9 +1,13 @@
 From: Lei Wei <quic_leiwei@quicinc.com>
-Date: Thu, 24 Dec 2026 12:59:42 +0800
-Subject: [PATCH] net: pcs: bring up the IPQ9574 UNIPHY
+Date: Thu, 31 Dec 2026 17:51:20 +0800
+Subject: [PATCH] net: pcs: bring up the IPQ9574 UNIPHY and handle forced SFP Base-X
 
 Program the supported SerDes modes and expose the PCS interfaces to the
-Ethernet driver.
+Ethernet driver. A forced 2500BASE-X SFP host link lacks reliable MII
+link status. Let the SFP state machine gate carrier after successful
+UNIPHY configuration. Keep hardware status for non-SFP users.
+
+Link: https://github.com/VIKINGYFY/immortalwrt/issues/246
 
 Split from:
   0313-net-pcs-ipq9574-modes-and-bringup.patch - [PATCH] net: pcs: ipq9574: implement link modes and UNIPHY bring-up
@@ -55,7 +59,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/pcs/Kconfig
 +++ b/drivers/net/pcs/Kconfig
-@@ -45,6 +45,15 @@ config PCS_MTK_USXGMII
+@@ -45,6 +45,15 @@
  	  1000Base-X, 2500Base-X and Cisco SGMII are supported on the same
  	  differential pairs via an embedded LynxI PCS.
  
@@ -73,14 +77,14 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	depends on OF
 --- a/drivers/net/pcs/Makefile
 +++ b/drivers/net/pcs/Makefile
-@@ -10,3 +10,4 @@ obj-$(CONFIG_PCS_LYNX)		+= pcs-lynx.o
+@@ -10,3 +10,4 @@
  obj-$(CONFIG_PCS_MTK_LYNXI)	+= pcs-mtk-lynxi.o
  obj-$(CONFIG_PCS_MTK_USXGMII)	+= pcs-mtk-usxgmii.o
  obj-$(CONFIG_PCS_RZN1_MIIC)	+= pcs-rzn1-miic.o
 +obj-$(CONFIG_PCS_QCOM_IPQ9574)	+= pcs-qcom-ipq9574.o
 --- /dev/null
 +++ b/drivers/net/pcs/pcs-qcom-ipq9574.c
-@@ -0,0 +1,1379 @@
+@@ -0,0 +1,1400 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
@@ -233,6 +237,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	/* TX clock from NSSCC to PCS MII */
 +	struct clk *tx_clk;
 +	bool usxgmii_initialized;
++	bool sfp;
 +};
 +
 +/* PCS private data */
@@ -601,6 +606,10 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	return 0;
 +
 +err_clk:
++	/* A partially programmed mode must not be reused on the next
++	 * attempt or reported as a configured SFP host link.
++	 */
++	qpcs->interface = PHY_INTERFACE_MODE_NA;
 +	/* Best-effort restore of the clocks disabled at entry */
 +	ipq_pcs_restore_port_clks(qpcs, interface);
 +
@@ -957,6 +966,20 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +		ipq_pcs_get_state_sgmii(qpcs, index, state);
 +		break;
 +	case PHY_INTERFACE_MODE_2500BASEX:
++		/* The forced SFP host link has no in-band status word.
++		 * Let phylink gate carrier on the module state, but never
++		 * report a mode which failed UNIPHY configuration.
++		 */
++		if (qpcs_mii->sfp &&
++		    neg_mode == PHYLINK_PCS_NEG_INBAND_DISABLED) {
++			state->link = qpcs->interface == state->interface;
++			if (state->link) {
++				state->speed = SPEED_2500;
++				state->duplex = DUPLEX_FULL;
++				state->pause |= MLO_PAUSE_TXRX_MASK;
++			}
++			break;
++		}
 +		ipq_pcs_get_state_2500basex(qpcs, state);
 +		break;
 +	case PHY_INTERFACE_MODE_USXGMII:
@@ -1382,6 +1405,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +/**
 + * ipq_pcs_get() - Get the IPQ PCS MII instance
 + * @np: Device tree node to the PCS MII
++ * @sfp: This MII feeds an SFP cage without an external PHY
 + *
 + * Description: Get the phylink PCS instance for the given PCS MII node @np.
 + * This instance is associated with the specific MII of the PCS and the
@@ -1389,7 +1413,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 + *
 + * Return: A pointer to the phylink PCS instance or an error-pointer value.
 + */
-+struct phylink_pcs *ipq_pcs_get(struct device_node *np)
++struct phylink_pcs *ipq_pcs_get(struct device_node *np, bool sfp)
 +{
 +	struct platform_device *pdev;
 +	struct ipq_pcs_mii *qpcs_mii;
@@ -1426,6 +1450,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +		return ERR_PTR(-ENOENT);
 +	}
 +
++	qpcs_mii->sfp = sfp;
 +	return &qpcs_mii->pcs;
 +}
 +EXPORT_SYMBOL(ipq_pcs_get);
@@ -1462,7 +1487,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +MODULE_AUTHOR("Lei Wei <quic_leiwei@quicinc.com>");
 --- /dev/null
 +++ b/include/linux/pcs/pcs-qcom-ipq9574.h
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,17 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
@@ -1471,10 +1496,12 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +#ifndef __LINUX_PCS_QCOM_IPQ9574_H
 +#define __LINUX_PCS_QCOM_IPQ9574_H
 +
++#include <linux/types.h>
++
 +struct device_node;
 +struct phylink_pcs;
 +
-+struct phylink_pcs *ipq_pcs_get(struct device_node *np);
++struct phylink_pcs *ipq_pcs_get(struct device_node *np, bool sfp);
 +void ipq_pcs_put(struct phylink_pcs *pcs);
 +
 +#endif /* __LINUX_PCS_QCOM_IPQ9574_H */
