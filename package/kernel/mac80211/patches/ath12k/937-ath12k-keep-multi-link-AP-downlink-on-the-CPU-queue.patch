@@ -1,0 +1,125 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 31 Dec 2026 17:51:20 +0800
+Subject: [PATCH] wifi: ath12k: keep multi-link AP downlink on the CPU queue
+
+A PPE virtual port is shared by all links of an AP netdev. Its
+single egress queue cannot select a radio based on the destination
+station. A local peer list can therefore never authorize a direct
+downlink on a multi-link AP, even after its last MLO station leaves.
+
+Withdraw an existing direct route before adding a second link under
+the wiphy lock. Keep per-peer RX handling and single-link APs intact.
+
+Link: https://github.com/VIKINGYFY/immortalwrt/issues/247
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/dp.h
++++ b/drivers/net/wireless/ath/ath12k/dp.h
+@@ -401,6 +401,7 @@
+ 			     struct ath12k_link_sta *arsta);
+ 	int (*ds_sta_state)(struct ath12k *ar, struct ath12k_link_vif *arvif,
+ 			    struct ath12k_link_sta *arsta, bool enable);
++	int (*ds_vif_to_cpu)(struct ath12k_link_vif *arvif);
+ 	void (*ds_vif_remove)(struct ath12k_link_vif *arvif, bool before, bool deleted);
+ 	int (*service_srng)(struct ath12k_dp *dp,
+ 			    struct ath12k_ext_irq_grp *irq_grp,
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -4406,6 +4406,25 @@
+ 			   "mac vif link changed for MLD %pM old_links 0x%x new_links 0x%x\n",
+ 			   vif->addr, old_links, new_links);
+ 
++	/* A single-link AP may already be using a direct TX queue.
++	 * Withdraw it before another radio can use the same netdev.
++	 */
++	if (vif->type == NL80211_IFTYPE_AP && hweight16(old_links) == 1 &&
++	    hweight16(new_links) > 1) {
++		struct ath12k_dp *dp;
++		int ret;
++
++		arvif = wiphy_dereference(hw->wiphy, ahvif->link[__ffs(old_links)]);
++		if (arvif && arvif->ar) {
++			dp = ath12k_ab_to_dp(arvif->ar->ab);
++			if (dp->ops->ds_vif_to_cpu) {
++				ret = dp->ops->ds_vif_to_cpu(arvif);
++				if (ret)
++					return ret;
++			}
++		}
++	}
++
+ 	for_each_set_bit(link_id, &to_add, IEEE80211_MLD_MAX_NUM_LINKS) {
+ 		arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
+ 		/* mac80211 wants to add link but driver already has the
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp.c
+@@ -164,6 +164,7 @@
+ 	.ds_quarantine = ath12k_wifi7_ds_quarantine,
+ 	.ds_peer_setup = ath12k_wifi7_ds_peer_setup,
+ 	.ds_sta_state = ath12k_wifi7_ds_sta_state,
++	.ds_vif_to_cpu = ath12k_wifi7_ds_vif_to_cpu,
+ 	.ds_vif_remove = ath12k_wifi7_ds_vif_remove,
+ 	.service_srng = ath12k_wifi7_dp_service_srng,
+ 	.tx_get_vdev_bank_config = ath12k_wifi7_dp_tx_get_vdev_bank_config,
+--- a/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.h
++++ b/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.h
+@@ -19,6 +19,7 @@
+ int ath12k_wifi7_ds_stop(struct ath12k_dp *dp);
+ bool ath12k_wifi7_ds_dma_stopped(struct ath12k_dp *dp);
+ void ath12k_wifi7_ds_quarantine(struct ath12k_dp *dp);
++int ath12k_wifi7_ds_vif_to_cpu(struct ath12k_link_vif *arvif);
+ void ath12k_wifi7_ds_vif_remove(struct ath12k_link_vif *arvif,
+ 			       bool before, bool deleted);
+ int ath12k_wifi7_ds_peer_setup(struct ath12k *ar, struct ath12k_link_vif *arvif,
+@@ -39,6 +40,11 @@
+ 	return false;
+ }
+ 
++static inline int ath12k_wifi7_ds_vif_to_cpu(struct ath12k_link_vif *arvif)
++{
++	return 0;
++}
++
+ static inline void ath12k_wifi7_ds_vif_remove(struct ath12k_link_vif *arvif,
+ 					    bool before, bool deleted)
+ {
+--- a/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
+@@ -1115,6 +1115,21 @@
+ 	return 0;
+ }
+ 
++int ath12k_wifi7_ds_vif_to_cpu(struct ath12k_link_vif *arvif)
++{
++	struct ath12k_ds *ds = ath12k_ab_to_dp(arvif->ar->ab)->ds;
++	int ret;
++
++	lockdep_assert_wiphy(arvif->ar->ah->hw->wiphy);
++	if (!ds)
++		return 0;
++
++	mutex_lock(&ds->control_lock);
++	ret = ath12k_ds_route_vif(ds, arvif->ahvif, false);
++	mutex_unlock(&ds->control_lock);
++	return ret;
++}
++
+ /* Keep CPU delivery while any authorized peer lacks a submitted route. */
+ static bool ath12k_ds_vif_can_direct(struct ath12k_ds *ds,
+ 				     struct ath12k_vif *vif)
+@@ -1123,6 +1138,14 @@
+ 	bool found = false;
+ 
+ 	lockdep_assert_held(&ds->control_lock);
++	lockdep_assert_wiphy(vif->ah->hw->wiphy);
++
++	/* All links of an AP share one netdev and one PPE destination
++	 * queue. Local peers cannot establish exclusive radio ownership.
++	 */
++	if (hweight16(vif->vif->valid_links) > 1)
++		return false;
++
+ 	list_for_each_entry(peer, &ds->peers, list) {
+ 		if (peer->vif != vif)
+ 			continue;

@@ -1,0 +1,532 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 31 Dec 2026 20:49:06 +0800
+Subject: [PATCH] net: ppe: select Direct Switch queues per destination flow
+
+An AP netdev can span multiple DS rings. Keep its egress VP intact
+and program the APPE/MPPE enqueue override separately per flow.
+Follow the QSDK node-to-enqueue-VP mapping for both address families.
+
+Resolve authorized destinations under the flow publication lock. Retire
+only affected downlinks when ownership changes. Disable a selector
+whose old rows could not be retired before reusing its queues.
+
+Link: https://github.com/VIKINGYFY/immortalwrt/issues/247
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
+@@ -10,6 +10,7 @@
+ #include <linux/debugfs.h>
+ #include <linux/delay.h>
+ #include <linux/dma-direct.h>
++#include <linux/etherdevice.h>
+ #include <linux/hrtimer.h>
+ #include <linux/interrupt.h>
+ #include <linux/ktime.h>
+@@ -26,6 +27,7 @@
+ #include "ppe.h"
+ #include "ppe_config.h"
+ #include "ppe_ds.h"
++#include "ppe_flowtable.h"
+ #include "ppe_regs.h"
+ #include "ppe_vp.h"
+ 
+@@ -34,6 +36,11 @@
+ #define PPE_DS_QUEUES		8
+ #define PPE_DS_QUEUE_BASE	32
+ #define PPE_DS_QUEUE_PROFILE	9
++/* Reserve the first three QSDK enqueue VPs (34..63, profiles 30..1).
++ * These are queue selectors only. The WLAN destination VP stays >= 64.
++ */
++#define PPE_DS_ENQ_BASE		34
++#define PPE_DS_PROFILE_BASE	30
+ #define PPE_DS_FC_THRESH		(32 | (64 << 12))
+ #define PPE_DS_RXFILL_LOW_IRQ	BIT(0)
+ #define PPE_DS_RXFILL_LOW		128
+@@ -110,6 +117,9 @@
+ 	u16 rx_prod, rx_cons, tx_prod, tx_cons;
+ 	u8 requested_irqs;
+ 	u8 allocated_vps;
++	u8 profile;
++	bool profile_active;
++	u32 saved_queues[4];
+ 	bool running, faulted, ever_started, stopped, napi_enabled;
+ 	bool refill_short;
+ 	bool detached;
+@@ -818,6 +828,7 @@
+ 	ds->cfg = *cfg;
+ 	get_device(cfg->wlan_dev);
+ 	ds->ring = node + 1;
++	ds->profile = PPE_DS_PROFILE_BASE - node;
+ 	ds->queue = PPE_DS_QUEUE_BASE + node * PPE_DS_QUEUES;
+ 	mutex_init(&ds->lock);
+ 	spin_lock_init(&ds->index_lock);
+@@ -936,6 +947,89 @@
+ }
+ EXPORT_SYMBOL_GPL(qcom_ppe_ds_start);
+ 
++static u32 ppe_ds_queue_reg(struct qcom_ppe_ds *ds, int source)
++{
++	int vp = PPE_DS_ENQ_BASE + ds->ring - 1;
++
++	return PPE_UCAST_QUEUE_MAP_TBL_ADDR +
++	       ((source << 8) + vp) * PPE_UCAST_QUEUE_MAP_TBL_INC;
++}
++
++/* No flow can select the profile before its first peer is published.
++ * Save and verify all four source profiles before enabling the redirect.
++ */
++static int ppe_ds_profile_start(struct qcom_ppe_ds *ds)
++{
++	struct ppe_device *ppe = ds->provider->ppe_dev;
++	u32 reg = PPE_FLOW_ENQUEUE_MAP(ds->profile);
++	unsigned int vp = PPE_DS_ENQ_BASE + ds->ring - 1;
++	u32 expected, val;
++	int i, ret;
++
++	ret = ppe_flowtable_ds_flush(ppe, -1, ds->profile);
++	if (ret)
++		return ret;
++	ret = regmap_read(ppe->regmap, reg, &val);
++	if (ret || (val & PPE_FLOW_ENQUEUE_VALID))
++		return ret ?: -EBUSY;
++
++	for (i = 0; i < ARRAY_SIZE(ds->saved_queues); i++) {
++		ret = regmap_read(ppe->regmap, ppe_ds_queue_reg(ds, i), &ds->saved_queues[i]);
++		if (ret)
++			return ret;
++	}
++	expected = FIELD_PREP(PPE_UCAST_QUEUE_MAP_TBL_PROFILE_ID, PPE_DS_QUEUE_PROFILE) |
++		   FIELD_PREP(PPE_UCAST_QUEUE_MAP_TBL_QUEUE_ID, ds->queue);
++	for (i = 0; i < ARRAY_SIZE(ds->saved_queues); i++) {
++		struct ppe_queue_ucast_dest dest = { .src_profile = i, .dest_port = vp };
++
++		ret = ppe_queue_ucast_base_set(ppe, dest, ds->queue, PPE_DS_QUEUE_PROFILE);
++		if (!ret)
++			ret = regmap_read(ppe->regmap, ppe_ds_queue_reg(ds, i), &val);
++		if (ret || val != expected)
++			goto restore;
++	}
++	expected = PPE_FLOW_ENQUEUE_VALID | FIELD_PREP(PPE_FLOW_ENQUEUE_VP, vp);
++	ret = regmap_write(ppe->regmap, reg, expected);
++	if (!ret)
++		ret = regmap_read(ppe->regmap, reg, &val);
++	if (!ret && val == expected) {
++		WRITE_ONCE(ds->profile_active, true);
++		return 0;
++	}
++	regmap_clear_bits(ppe->regmap, reg, PPE_FLOW_ENQUEUE_VALID);
++restore:
++	for (i = 0; i < ARRAY_SIZE(ds->saved_queues); i++)
++		regmap_write(ppe->regmap, ppe_ds_queue_reg(ds, i), ds->saved_queues[i]);
++	return ret ?: -EIO;
++}
++
++static int ppe_ds_profile_stop(struct qcom_ppe_ds *ds)
++{
++	struct ppe_device *ppe = ds->provider->ppe_dev;
++	u32 reg = PPE_FLOW_ENQUEUE_MAP(ds->profile);
++	int ret, err, i;
++	u32 val;
++
++	if (!ds->profile_active)
++		return 0;
++	ret = regmap_clear_bits(ppe->regmap, reg, PPE_FLOW_ENQUEUE_VALID);
++	if (!ret)
++		ret = regmap_read(ppe->regmap, reg, &val);
++	if (!ret && (val & PPE_FLOW_ENQUEUE_VALID))
++		ret = -EIO;
++	err = ppe_flowtable_ds_flush(ppe, -1, ds->profile);
++	if (ret || err)
++		return ret ?: err;
++	for (i = 0; i < ARRAY_SIZE(ds->saved_queues); i++) {
++		ret = regmap_write(ppe->regmap, ppe_ds_queue_reg(ds, i), ds->saved_queues[i]);
++		if (ret)
++			return ret;
++	}
++	WRITE_ONCE(ds->profile_active, false);
++	return 0;
++}
++
+ /* Permanent software isolation. DMA storage and VP leases remain held
+  * when quiescence was not proven. No callback into the departing WLAN or
+  * later MMIO access through a removed supplier may survive this point.
+@@ -947,6 +1041,8 @@
+ 
+ 	if (ds->detached)
+ 		return;
++	if (ppe_ds_profile_stop(ds))
++		dev_err(ds->cfg.wlan_dev, "DS profile %u quarantined\n", ds->profile);
+ 	spin_lock_irqsave(&ds->index_lock, flags);
+ 	WRITE_ONCE(ds->running, false);
+ 	WRITE_ONCE(ds->faulted, true);
+@@ -1003,6 +1099,10 @@
+ 		if (ret)
+ 			goto quarantine;
+ 	}
++	ret = ppe_ds_profile_stop(ds);
++	if (ret)
++		goto quarantine;
++
+ 	/* Redirecting VPs does not release frames already in the PPE.
+ 	 * Leave the queues closed until the next owner has mapped them.
+ 	 */
+@@ -1174,6 +1274,29 @@
+ }
+ EXPORT_SYMBOL_GPL(qcom_ppe_ds_vp_route);
+ 
++int qcom_ppe_ds_peer_set(struct qcom_ppe_ds *ds, int vp, const u8 *addr, bool add)
++{
++	int i = vp - PPE_VP_PORT_BASE;
++	int ret;
++
++	if (i < 0 || i >= PPE_VP_SLOTS || !is_valid_ether_addr(addr))
++		return -EINVAL;
++	guard(mutex)(&ds->lock);
++	if (ds->detached || !(ds->allocated_vps & BIT(i)))
++		return -ENODEV;
++	if (add && (!READ_ONCE(ds->running) || READ_ONCE(ds->faulted)))
++		return -ESHUTDOWN;
++	if (!ds->profile_active) {
++		if (!add)
++			return 0;
++		ret = ppe_ds_profile_start(ds);
++		if (ret)
++			return ret;
++	}
++	return ppe_flowtable_ds_peer(ds->provider->ppe_dev, vp, addr, ds->profile, add);
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_peer_set);
++
+ int qcom_ppe_ds_vp_free(struct qcom_ppe_ds *ds, int vp)
+ {
+ 	int i = vp - PPE_VP_PORT_BASE, ret;
+@@ -1189,6 +1312,11 @@
+ 		ret = -ENOENT;
+ 		goto unlock;
+ 	}
++	if (ds->profile_active) {
++		ret = ppe_flowtable_ds_flush(ds->provider->ppe_dev, vp, ds->profile);
++		if (ret)
++			goto unlock;
++	}
+ 	ret = ppe_vp_queue_set(ds->provider->ppe_dev, vp, -1, 0);
+ 	if (!ret) {
+ 		ds->allocated_vps &= ~BIT(i);
+@@ -1218,6 +1346,8 @@
+ 			seq_printf(seq, "node:%d unregistered\n", i);
+ 			continue;
+ 		}
++		seq_printf(seq, "node:%d flow_profile:%u enq_vp:%u profile_active:%u\n",
++			   i, ds->profile, PPE_DS_ENQ_BASE + i, READ_ONCE(ds->profile_active));
+ 		seq_printf(seq, "node:%d ring:%u queue:%u running:%u faulted:%u "
+ 			   "down_desc:%lld up_desc:%lld refill:%lld release:%lld "
+ 			   "sync:%lld refill_fail:%lld poll_retry:%lld refill_wake:%lld "
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow.c
+@@ -265,6 +265,8 @@
+ 		val[1] = FIELD_PREP(PPE_FLOW_W1_NEXT_HOP, flow->nexthop);
+ 	val[1] |= FIELD_PREP(PPE_FLOW_W1_L4_PORT,
+ 			     be16_to_cpu(flow->nat_port));
++	val[1] |= FIELD_PREP(PPE_FLOW_W1_PRI_PROFILE_LO, flow->pri_profile & 1);
++	val[2] |= FIELD_PREP(PPE_FLOW_W2_PRI_PROFILE_HI, flow->pri_profile >> 1);
+ 	val[3] = FIELD_PREP(PPE_FLOW_W3_L4_SPORT,
+ 			    be16_to_cpu(flow->sport));
+ 	val[3] |= FIELD_PREP(PPE_FLOW_W3_L4_DPORT_LO,
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow.h
+@@ -68,6 +68,7 @@
+  * @priority_valid: Whether the rule carries an explicit priority action.
+  * @src_l3_if: Ingress routing interface selected by port, VLAN, PPPoE or VP.
+  * @src_l3_if_valid: Restrict hits to that ingress routing interface.
++ * @pri_profile: Enqueue selector, zero for normal destination queue lookup.
+  * @bridge_port: Egress physical or virtual port of a transparent bridge flow.
+  * @bridge_nexthop_valid: Use an MPPE VLAN-only next hop in bridge mode.
+  */
+@@ -89,6 +90,7 @@
+ 	bool priority_valid;
+ 	u8 src_l3_if;
+ 	bool src_l3_if_valid;
++	u8 pri_profile;
+ 	u8 bridge_port;
+ 	bool bridge_nexthop_valid;
+ };
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -403,6 +403,16 @@
+ 	unsigned int refcnt;
+ };
+ 
++/* A DS lease pins the netdev's VP even across unregister. Keep no WLAN
++ * pointers here. Multiple radios claiming one address mean CPU delivery.
++ */
++struct ppe_ft_ds_peer {
++	struct hlist_node node;
++	u32 profiles;
++	u8 vp;
++	u8 addr[ETH_ALEN];
++};
++
+ /* Direct-mapped hints only. A collision allows an earlier retry. */
+ struct ppe_ft_retry {
+ 	unsigned long cookie;
+@@ -441,6 +451,8 @@
+ 	struct list_head active_flows;
+ 	struct list_head zombies;
+ 	struct ppe_ft_flow **flow_owners;
++	DECLARE_HASHTABLE(ds_peers, 7);
++	u32 ds_blocked;
+ 	struct ppe_ft_retry retries[1 << PPE_FT_RETRY_BITS];
+ 	u32 slot_generation;
+ 	unsigned long add_deferred;
+@@ -2931,6 +2943,25 @@
+ 	return false;
+ }
+ 
++/* An unresolved hardware row can outlive its station and its radio.
++ * Deny reuse until reset and make its enqueue override inert immediately.
++ */
++static void ppe_ft_ds_block(struct ppe_flowtable *ft, u8 profile)
++{
++	struct regmap *map = ft->ppe_dev->regmap;
++	u32 val;
++
++	lockdep_assert_held(&ft->lock);
++	if (!profile)
++		return;
++
++	ft->ds_blocked |= BIT(profile);
++	if (regmap_clear_bits(map, PPE_FLOW_ENQUEUE_MAP(profile), PPE_FLOW_ENQUEUE_VALID) ||
++	    regmap_read(map, PPE_FLOW_ENQUEUE_MAP(profile), &val) ||
++	    (val & PPE_FLOW_ENQUEUE_VALID))
++		dev_err(ft->ppe_dev->dev, "cannot isolate DS profile %u\n", profile);
++}
++
+ /* Keep an undeletable entry and all of its dependencies identifiable until
+  * driver teardown. Best-effort clearing of VALID contains stale forwarding;
+  * the object remains on the quarantine list even when that succeeds because
+@@ -2954,6 +2985,7 @@
+ 		flow->egress_dev = NULL;
+ 	}
+ 
++	ppe_ft_ds_block(ft, flow->entry.pri_profile);
+ 	list_add_tail(&flow->zombie_node, &ft->zombies);
+ }
+ 
+@@ -2981,6 +3013,7 @@
+ 			"failed to disable quarantined flow %d: %d\n",
+ 			flow->index, ret);
+ 
++	ppe_ft_ds_block(ft, flow->entry.pri_profile);
+ 	list_add_tail(&flow->zombie_node, &ft->zombies);
+ }
+ 
+@@ -3234,6 +3267,27 @@
+ 	return vp;
+ }
+ 
++static struct ppe_ft_ds_peer *
++ppe_ft_ds_find(struct ppe_flowtable *ft, int vp, const u8 *addr)
++{
++	struct ppe_ft_ds_peer *peer;
++
++	lockdep_assert_held(&ft->lock);
++	hash_for_each_possible(ft->ds_peers, peer, node, ether_addr_to_u64(addr))
++		if (peer->vp == vp && ether_addr_equal(peer->addr, addr))
++			return peer;
++	return NULL;
++}
++
++static u8 ppe_ft_ds_profile(struct ppe_flowtable *ft, int vp, const u8 *addr)
++{
++	struct ppe_ft_ds_peer *peer = ppe_ft_ds_find(ft, vp, addr);
++
++	if (!peer || !is_power_of_2(peer->profiles) || (peer->profiles & ft->ds_blocked))
++		return 0;
++	return __ffs(peer->profiles);
++}
++
+ static int ppe_ft_flow_replace(struct ppe_flowtable *ft,
+ 			       struct flow_cls_offload *f,
+ 			       struct flow_block *block)
+@@ -3985,6 +4039,14 @@
+ 		ret = -EAGAIN;
+ 		goto err_vp;
+ 	}
++	/* Resolve only under the publication lock, after path validation.
++	 * A peer change can neither install a stale snapshot nor be hidden
++	 * by a same-cookie refresh. Keep the original VP and QoS priority.
++	 */
++	if (!tunnel_flow && flow->vp >= PPE_VP_PORT_BASE && odev->ieee80211_ptr) {
++		flow->entry.pri_profile = ppe_ft_ds_profile(ft, flow->vp, data.eth.dst);
++		flow->rule.entry.pri_profile = flow->entry.pri_profile;
++	}
+ 	ppe_flow_account_prune(&flow->rx_account, NULL);
+ 	ppe_flow_account_prune(&flow->tx_account, NULL);
+ 	ret = ppe_ft_flow_refresh(ft, flow, tunnel_flow);
+@@ -4641,6 +4703,89 @@
+ 	mutex_unlock(&ft->lock);
+ }
+ 
++/* Withdraw only the affected downlink rows. Normal flowtable refresh
++ * re-resolves the current destination, including a roam on the same VAP.
++ */
++static void ppe_ft_ds_invalidate(struct ppe_flowtable *ft, int vp,
++				 const u8 *addr, u8 profile)
++{
++	struct ppe_ft_flow *flow, *tmp;
++
++	lockdep_assert_held(&ft->lock);
++	list_for_each_entry_safe(flow, tmp, &ft->active_flows, active_node) {
++		if (vp >= 0 && flow->vp != vp)
++			continue;
++		if (addr) {
++			if (!ether_addr_equal(flow->rule.data.eth.dst, addr))
++				continue;
++		} else if (flow->entry.pri_profile != profile) {
++			continue;
++		}
++		ppe_ft_invalidate_locked(ft, flow);
++	}
++}
++
++int ppe_flowtable_ds_peer(struct ppe_device *ppe_dev, int vp, const u8 *addr,
++			  u8 profile, bool add)
++{
++	struct ppe_flowtable *ft = ppe_dev->flowtable;
++	struct ppe_ft_ds_peer *peer;
++	u32 old;
++
++	if (!ft)
++		return -ENODEV;
++	guard(mutex)(&ft->lock);
++	if (add && (ft->ds_blocked & BIT(profile)))
++		return -EIO;
++	peer = ppe_ft_ds_find(ft, vp, addr);
++	if (!peer) {
++		if (!add)
++			return 0;
++		peer = kzalloc_obj(*peer);
++		if (!peer)
++			return -ENOMEM;
++		peer->vp = vp;
++		ether_addr_copy(peer->addr, addr);
++		hash_add(ft->ds_peers, &peer->node, ether_addr_to_u64(addr));
++	}
++	old = peer->profiles;
++	if (add)
++		peer->profiles |= BIT(profile);
++	else
++		peer->profiles &= ~BIT(profile);
++	if (old == peer->profiles)
++		return 0;
++	if (!peer->profiles) {
++		hash_del(&peer->node);
++		kfree(peer);
++	}
++	ppe_ft_ds_invalidate(ft, vp, addr, profile);
++	return ft->ds_blocked & (old | BIT(profile)) ? -EIO : 0;
++}
++
++int ppe_flowtable_ds_flush(struct ppe_device *ppe_dev, int vp, u8 profile)
++{
++	struct ppe_flowtable *ft = ppe_dev->flowtable;
++	struct ppe_ft_ds_peer *peer;
++	struct hlist_node *tmp;
++	int bucket;
++
++	if (!ft)
++		return -ENODEV;
++	guard(mutex)(&ft->lock);
++	hash_for_each_safe(ft->ds_peers, bucket, tmp, peer, node) {
++		if (vp >= 0 && peer->vp != vp)
++			continue;
++		peer->profiles &= ~BIT(profile);
++		if (!peer->profiles) {
++			hash_del(&peer->node);
++			kfree(peer);
++		}
++	}
++	ppe_ft_ds_invalidate(ft, vp, NULL, profile);
++	return ft->ds_blocked & BIT(profile) ? -EIO : 0;
++}
++
+ static int ppe_ft_flow_stats(struct ppe_flowtable *ft,
+ 			     struct flow_cls_offload *f)
+ {
+@@ -5425,6 +5570,7 @@
+ 		return ret;
+ 	}
+ 
++	hash_init(ft->ds_peers);
+ 	hash_init(ft->hosts);
+ 	ft->ppp_nb.notifier_call = ppe_ft_ppp_event;
+ 	ft->account_nb.notifier_call = ppe_ft_account_event;
+@@ -5495,6 +5641,7 @@
+ {
+ 	struct ppe_flowtable *ft = ppe_dev->flowtable;
+ 	struct ppe_ft_flow *flow, *flow_tmp;
++	struct ppe_ft_ds_peer *peer;
+ 	struct ppe_ft_host *host;
+ 	struct hlist_node *tmp;
+ 	int i;
+@@ -5531,6 +5678,10 @@
+ 		ppe_ft_flow_release(flow);
+ 	}
+ 
++	hash_for_each_safe(ft->ds_peers, i, tmp, peer, node) {
++		hash_del(&peer->node);
++		kfree(peer);
++	}
+ 	hash_for_each_safe(ft->hosts, i, tmp, host, node) {
+ 		hash_del(&host->node);
+ 		kfree(host);
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.h
+@@ -6,6 +6,8 @@
+ #ifndef __PPE_FLOWTABLE_H__
+ #define __PPE_FLOWTABLE_H__
+ 
++#include <linux/types.h>
++
+ struct net_device;
+ struct ppe_device;
+ 
+@@ -15,4 +17,7 @@
+ void ppe_flowtable_debugfs_init(struct ppe_device *ppe_dev);
+ void ppe_flowtable_port_carrier(struct ppe_device *ppe_dev, int port, bool up);
+ void ppe_flowtable_vp_invalidate(struct ppe_device *ppe_dev, int vp);
++int ppe_flowtable_ds_peer(struct ppe_device *ppe_dev, int vp, const u8 *addr,
++			  u8 profile, bool add);
++int ppe_flowtable_ds_flush(struct ppe_device *ppe_dev, int vp, u8 profile);
+ #endif
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
+@@ -525,6 +525,13 @@
+ #define PPE_FDB_DST_INFO_TYPE_PORT_BITMAP	3
+ #define PPE_FDB_DST_INFO_VALUE			GENMASK(11, 0)
+ 
++/* APPE/MPPE PORT_VSI_ENQUEUE_MAP: 8 * 64 port/VSI rows, then
++ * 32 flow profiles. Only enqueue selection changes, not the egress VP.
++ */
++#define PPE_FLOW_ENQUEUE_MAP(p)			(0x9d800 + (p) * 4)
++#define PPE_FLOW_ENQUEUE_VP			GENMASK(7, 0)
++#define PPE_FLOW_ENQUEUE_VALID			BIT(8)
++
+ /* Per-port L2 configuration. Physical dataports and virtual ports share
+  * this table; an active normal context represents either a live physical
+  * port or a host-terminated VP.
+--- a/include/linux/soc/qcom/ppe-ds.h
++++ b/include/linux/soc/qcom/ppe-ds.h
+@@ -76,6 +76,10 @@
+  */
+ int qcom_ppe_ds_vp_alloc(struct qcom_ppe_ds *ds, struct net_device *dev);
+ int qcom_ppe_ds_vp_route(struct qcom_ppe_ds *ds, int vp, bool direct);
++/* Publish or withdraw an authorized unicast destination on a shared VP.
++ * The caller holds the WLAN VP lease until withdrawal completes.
++ */
++int qcom_ppe_ds_peer_set(struct qcom_ppe_ds *ds, int vp, const u8 *addr, bool add);
+ int qcom_ppe_ds_vp_free(struct qcom_ppe_ds *ds, int vp);
+ 
+ #endif
