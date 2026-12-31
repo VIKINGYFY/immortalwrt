@@ -1,11 +1,15 @@
-Date: Fri, 06 Nov 2026 02:33:07 +0800
 From: ViKing <viking.yfy@qq.com>
-Subject: [PATCH] net: dsa: add a standalone RTL837x 8021ad tag driver
+Date: Thu, 31 Dec 2026 09:13:09 +0800
+Subject: [PATCH] net: dsa: add RTL837x 8021ad tagging with per-port TX queues
 
-Encode source-port identity in an outer service tag while preserving
-customer VLANs. Keep RTL in its own module with strict service-tag
-validation and bounded decode-error reporting. Use the common DSA tag
-helpers without PPPoE packet tracing or per-switch tracing state.
+Encode port identity in an outer service tag while preserving customer
+VLANs. Keep strict service-tag validation and bounded decode errors in
+a standalone module using the common DSA tag helpers.
+
+Derive PCP from the user queue before passing the egress port index to
+the conduit. This lets mtk_eth_soc select the corresponding QDMA queue
+and avoids sharing a slower port's rate limit.
+
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 ---
@@ -54,7 +58,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  obj-$(CONFIG_NET_DSA_TAG_YT921X) += tag_yt921x.o
 --- /dev/null
 +++ b/net/dsa/tag_rtl837x_8021ad.c
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,72 @@
 +// SPDX-License-Identifier: GPL-2.0 OR MIT
 +/* Copyright (C) 2024 Pawel Dembicki <paweldembicki@gmail.com>
 + */
@@ -74,6 +78,11 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	u8 pcp;
 +
 +	pcp = netdev_txq_to_tc(netdev, queue_mapping);
++
++	/* Preserve the original queue for PCP, then identify the egress
++	 * port for conduits with per-port TX queues.
++	 */
++	skb_set_queue_mapping(skb, dp->index);
 +
 +	return dsa_8021q_xmit(skb, netdev, ETH_P_8021AD,
 +			      ((pcp << VLAN_PRIO_SHIFT) | tx_vid));
