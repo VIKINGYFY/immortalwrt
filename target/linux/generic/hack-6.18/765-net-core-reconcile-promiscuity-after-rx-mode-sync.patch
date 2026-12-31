@@ -1,0 +1,91 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 31 Dec 2026 01:36:37 +0800
+Subject: [PATCH] net: core: reconcile stacked device promiscuity under RTNL
+
+A DSA port without hardware unicast filtering can retain the final
+synchronization reference to a macvlan address until ndo_set_rx_mode
+runs. Checking the list before that callback leaves the port in
+promiscuous mode. An unrelated IPv6 multicast leave can then change
+the lower device flags without RTNL.
+
+Keep the synchronous address callback, but check the list afterwards
+on devices that propagate RX flag changes. Reuse the RX mode worker
+to reconcile the fallback reference under RTNL, rechecking the list
+after dropping the address lock. Leave asynchronous drivers alone.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/net/core/dev_addr_lists.c
++++ b/net/core/dev_addr_lists.c
+@@ -1200,6 +1200,30 @@
+ 	__hw_addr_list_reconcile(&dev->mc, mc_snap, mc_ref, dev->addr_len);
+ }
+ 
++/* A stacked device may propagate IFF_PROMISC to its lower device and
++ * notify link listeners. Do that under RTNL, outside the address lock.
++ */
++static void netif_rx_mode_sync_promisc(struct net_device *dev)
++{
++	bool promisc;
++
++	netif_addr_lock_bh(dev);
++	promisc = !netdev_uc_empty(dev);
++	netif_addr_unlock_bh(dev);
++
++	if (promisc == dev->uc_promisc)
++		return;
++
++	if (__dev_set_promiscuity(dev, promisc ? 1 : -1, false))
++		return;
++
++	/* Recheck the list in case it changed while the lock was dropped. */
++	netif_addr_lock_bh(dev);
++	dev->uc_promisc = promisc;
++	__dev_set_rx_mode(dev);
++	netif_addr_unlock_bh(dev);
++}
++
+ static void netif_rx_mode_run(struct net_device *dev)
+ {
+ 	struct netdev_hw_addr_list uc_snap, mc_snap, uc_ref, mc_ref;
+@@ -1209,14 +1233,19 @@
+ 	might_sleep();
+ 	netdev_ops_assert_locked(dev);
+ 
++	if (!(dev->flags & IFF_UP) || !netif_device_present(dev))
++		return;
++
++	if (!ops->ndo_set_rx_mode_async) {
++		netif_rx_mode_sync_promisc(dev);
++		return;
++	}
++
+ 	__hw_addr_init(&uc_snap);
+ 	__hw_addr_init(&mc_snap);
+ 	__hw_addr_init(&uc_ref);
+ 	__hw_addr_init(&mc_ref);
+ 
+-	if (!(dev->flags & IFF_UP) || !netif_device_present(dev))
+-		return;
+-
+ 	netif_addr_lock_bh(dev);
+ 	err = netif_addr_lists_snapshot(dev, &uc_snap, &mc_snap,
+ 					&uc_ref, &mc_ref);
+@@ -1305,6 +1334,17 @@
+ 	}
+ 
+ 	if (!(dev->priv_flags & IFF_UNICAST_FLT)) {
++		if (ops->ndo_change_rx_flags) {
++			/* A synchronous driver can release its last synced
++			 * address here. Only the flag transition needs RTNL.
++			 */
++			if (ops->ndo_set_rx_mode)
++				ops->ndo_set_rx_mode(dev);
++			if (dev->uc_promisc != !netdev_uc_empty(dev))
++				netif_rx_mode_queue(dev);
++			return;
++		}
++
+ 		if (!netdev_uc_empty(dev) && !dev->uc_promisc) {
+ 			__dev_set_promiscuity(dev, 1, false);
+ 			dev->uc_promisc = true;
