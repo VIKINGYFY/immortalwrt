@@ -1,68 +1,89 @@
 From: Luo Jie <quic_luoj@quicinc.com>
-Date: Thu, 24 Dec 2026 12:59:42 +0800
-Subject: [PATCH] net: phy: manage QCA8084 package and port lifetimes
+Date: Fri, 01 Jan 2027 21:28:46 +0800
+Subject: [PATCH] net: phy: manage QCA8084 package clocks and port state
 
-Handle shared clocks and resets, coordinated port initialization and
-QXGMII link changes in the PHY driver.
+Serialize shared package initialization and handle idle links, MAC
+clocks, PHY probe and removal together with the per-port state.
 
 Split from:
-  0301-net-phy-qca8084-package-lifecycle.patch - [PATCH] net: phy: qca8084: implement package probing and initialization
-  0309-net-phy-qca8084-serdes-lifecycle.patch - [PATCH] net: phy: qca8084: implement SerDes probing and link configuration
-  0385-01-net-phy-qca8386-pcs-link-state.patch - [PATCH] net: phy: qca8084: initialize QCA8386 PCS and forward link state
+  0385-03-net-phy-qca8084-add-led-control.patch
+    [PATCH] net: phy: qca808x: add QCA8084 LED control with correct source mapping
 
 Merged from:
-  0301-net-phy-qca8084-package-lifecycle.patch - [PATCH] net: phy: qca8084: implement package probing and initialization
-  0309-net-phy-qca8084-serdes-lifecycle.patch - [PATCH] net: phy: qca8084: implement SerDes probing and link configuration
-  0385-01-net-phy-qca8386-pcs-link-state.patch - [PATCH] net: phy: qca8084: initialize QCA8386 PCS and forward link state
-  0385-02-net-phy-qca8084-disable-eee-qxgmii.patch - [PATCH] net: phy: qca808x: disable EEE on QCA8084 QXGMII links
+  0301-04-net-phy-manage-qca8084-package-and-port-lifetimes.patch
+    [PATCH] net: phy: manage QCA8084 package and port lifetimes
+  0385-03-net-phy-qca8084-add-led-control.patch
+    [PATCH] net: phy: qca808x: add QCA8084 LED control with correct source mapping
+  0398-01-net-phy-serialize-qca8084-setup-and-initialize-idle-links.patch
+    [PATCH] net: phy: serialize QCA8084 setup and initialize idle links
 
-Previous sources (0301-net-phy-qca8084-package-lifecycle.patch):
+Previous sources (0301-04-net-phy-manage-qca8084-package-and-port-lifetimes.patch):
+  Split from:
+    0301-net-phy-qca8084-package-lifecycle.patch - [PATCH] net: phy: qca8084: implement package probing and initialization
+    0309-net-phy-qca8084-serdes-lifecycle.patch - [PATCH] net: phy: qca8084: implement SerDes probing and link configuration
+    0385-01-net-phy-qca8386-pcs-link-state.patch - [PATCH] net: phy: qca8084: initialize QCA8386 PCS and forward link state
   Merged from:
-    0301-dt-bindings-net-Document-Qualcomm-QCA8084-PHY-packag.patch
-    0302-net-phy-qca808x-Add-QCA8084-ethernet-phy-support.patch
-    0303-net-phy-qca808x-Add-config_init-function-for-QCA8084.patch
-    0304-net-phy-qca808x-Add-link_change_notify-function-for-.patch
-    0305-net-phy-qca808x-Add-register-access-support-routines.patch
-    0306-net-phy-qca808x-Add-QCA8084-probe-function.patch
-    0307-net-phy-qca808x-Add-package-clocks-and-resets-for-QC.patch
-    0308-net-phy-qca808x-Add-QCA8084-package-init-function.patch
-  Based on work by:
-    Alexandru Gagniuc <mr.nuke.me@gmail.com>
-    Luo Jie <quic_luoj@quicinc.com>
-  Original-commit: 9aa8c91d20f6cf1e97a3aa55788f4900970c3ad5
-  Original-commit: a4466aa8e02626f95910e0ef1484e62e57317e4e
-  Original-commit: eb7fa4e4886d8b5e3e832b63a6ca0c163961ffdf
-  Original-commit: 1cc9a784c68b03bf1845214685f88ef519d917a2
-  Original-commit: d6f61665d97cf1077ccbfff19c0df509b7c26aae
-  Original-commit: 5f58d9c84d96c6427e31373fe2b13eb8f6975769
-  Original-commit: 3d5e5c940f98e6c627afe57123c4765c9306ca50
-  Original-commit: 7da15e71be92f1db476f631642cd1eb590102a43
+    0301-net-phy-qca8084-package-lifecycle.patch - [PATCH] net: phy: qca8084: implement package probing and initialization
+    0309-net-phy-qca8084-serdes-lifecycle.patch - [PATCH] net: phy: qca8084: implement SerDes probing and link configuration
+    0385-01-net-phy-qca8386-pcs-link-state.patch - [PATCH] net: phy: qca8084: initialize QCA8386 PCS and forward link state
+    0385-02-net-phy-qca8084-disable-eee-qxgmii.patch - [PATCH] net: phy: qca808x: disable EEE on QCA8084 QXGMII links
+  Previous sources (0301-net-phy-qca8084-package-lifecycle.patch):
+    Merged from:
+      0301-dt-bindings-net-Document-Qualcomm-QCA8084-PHY-packag.patch
+      0302-net-phy-qca808x-Add-QCA8084-ethernet-phy-support.patch
+      0303-net-phy-qca808x-Add-config_init-function-for-QCA8084.patch
+      0304-net-phy-qca808x-Add-link_change_notify-function-for-.patch
+      0305-net-phy-qca808x-Add-register-access-support-routines.patch
+      0306-net-phy-qca808x-Add-QCA8084-probe-function.patch
+      0307-net-phy-qca808x-Add-package-clocks-and-resets-for-QC.patch
+      0308-net-phy-qca808x-Add-QCA8084-package-init-function.patch
+    Based on work by:
+      Alexandru Gagniuc <mr.nuke.me@gmail.com>
+      Luo Jie <quic_luoj@quicinc.com>
+    Original-commit: 9aa8c91d20f6cf1e97a3aa55788f4900970c3ad5
+    Original-commit: a4466aa8e02626f95910e0ef1484e62e57317e4e
+    Original-commit: eb7fa4e4886d8b5e3e832b63a6ca0c163961ffdf
+    Original-commit: 1cc9a784c68b03bf1845214685f88ef519d917a2
+    Original-commit: d6f61665d97cf1077ccbfff19c0df509b7c26aae
+    Original-commit: 5f58d9c84d96c6427e31373fe2b13eb8f6975769
+    Original-commit: 3d5e5c940f98e6c627afe57123c4765c9306ca50
+    Original-commit: 7da15e71be92f1db476f631642cd1eb590102a43
+  Previous sources (0309-net-phy-qca8084-serdes-lifecycle.patch):
+    Merged from:
+      0309-net-phy-Add-phy_package_remove_once-helper.patch
+      0310-net-phy-qca808x-Add-QCA8084-SerDes-probe-and-remove-.patch
+      0311-net-phy-qca808x-Add-QCA8084-SerDes-init-function.patch
+      0312-net-phy-qca808x-Add-QCA8084-SerDes-speed-config.patch
+    Based on work by:
+      Alexandru Gagniuc <mr.nuke.me@gmail.com>
+      Luo Jie <quic_luoj@quicinc.com>
+    Original-commit: f3b0ae884a0b7e0a1e15fe188da278ed69a87b7c
+    Original-commit: bc9732a26a25719475f2c6babb6968842cf97108
+    Original-commit: 94540ce4131c873e9294088f29230fdac8e97081
+    Original-commit: c2d664e748ce7b96dbd07f79091527aaf1725165
+  Previous sources (0385-01-net-phy-qca8386-pcs-link-state.patch):
+    Merged from:
+      0385-01-net-phy-qca8084-configure-QCA8386-PCS1-with-SRAM-timing.patch
+      0385-02-net-phy-qca8084-forward-phy-link-status-to-xpcs.patch
+    Based on work by:
+      OpenWrt community <openwrt-devel@lists.openwrt.org>
+  Previous sources (0385-02-net-phy-qca8084-disable-eee-qxgmii.patch):
+    Original-author: Igor Kravchenko <igor.kravchenko05@gmail.com>
+    Based on work by:
+      Igor Kravchenko <igor.kravchenko05@gmail.com>
 
-Previous sources (0309-net-phy-qca8084-serdes-lifecycle.patch):
-  Merged from:
-    0309-net-phy-Add-phy_package_remove_once-helper.patch
-    0310-net-phy-qca808x-Add-QCA8084-SerDes-probe-and-remove-.patch
-    0311-net-phy-qca808x-Add-QCA8084-SerDes-init-function.patch
-    0312-net-phy-qca808x-Add-QCA8084-SerDes-speed-config.patch
-  Based on work by:
-    Alexandru Gagniuc <mr.nuke.me@gmail.com>
-    Luo Jie <quic_luoj@quicinc.com>
-  Original-commit: f3b0ae884a0b7e0a1e15fe188da278ed69a87b7c
-  Original-commit: bc9732a26a25719475f2c6babb6968842cf97108
-  Original-commit: 94540ce4131c873e9294088f29230fdac8e97081
-  Original-commit: c2d664e748ce7b96dbd07f79091527aaf1725165
-
-Previous sources (0385-01-net-phy-qca8386-pcs-link-state.patch):
-  Merged from:
-    0385-01-net-phy-qca8084-configure-QCA8386-PCS1-with-SRAM-timing.patch
-    0385-02-net-phy-qca8084-forward-phy-link-status-to-xpcs.patch
+Previous sources (0385-03-net-phy-qca8084-add-led-control.patch):
+  Original-author: OpenWrt community <openwrt-devel@lists.openwrt.org>
   Based on work by:
     OpenWrt community <openwrt-devel@lists.openwrt.org>
 
-Previous sources (0385-02-net-phy-qca8084-disable-eee-qxgmii.patch):
-  Original-author: Igor Kravchenko <igor.kravchenko05@gmail.com>
-  Based on work by:
-    Igor Kravchenko <igor.kravchenko05@gmail.com>
+Previous sources (0398-01-net-phy-serialize-qca8084-setup-and-initialize-idle-links.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+  Split from:
+    0398-net-dsa-qca8k-initialize-idle-ports-and-expose-stalls.patch - [PATCH] net: dsa: qca8k: initialize MHT idle ports
+  Merged from:
+    0398-net-dsa-qca8k-initialize-idle-ports-and-expose-stalls.patch - [PATCH] net: dsa: qca8k: initialize MHT idle ports
+    0402-net-phy-qca8084-serialize-package-initialization.patch - [PATCH] net: phy: qca8084: serialize and retry package initialization
 
 Signed-off-by: Luo Jie <quic_luoj@quicinc.com>
 Signed-off-by: Alexandru Gagniuc <mr.nuke.me@gmail.com>
@@ -85,7 +106,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  #include "qcom.h"
  
  /* ADC threshold */
-@@ -86,14 +92,189 @@
+@@ -86,14 +92,195 @@
  #define QCA8081_PHY_FIFO_RSTN			BIT(11)
  
  #define QCA8081_PHY_ID				0x004dd101
@@ -156,6 +177,9 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +#define QCA8084_MEM_CTRL_RAWA_ASSERT		BIT(5)
 +#define QCA8084_MEM_ACC_0			0xc90f048
 +#define QCA8084_MEM_ACC_0_SWITCH			0x000c0c0c
++
++#define QCA8084_GPIO_CONFIG(pin)			(0x0c400000 + (pin) * 0x1000)
++#define QCA8084_GPIO_FUNCTION_MASK		GENMASK(5, 2)
  
  MODULE_DESCRIPTION("Qualcomm Atheros QCA808X PHY driver");
 -MODULE_AUTHOR("Matus Ujhelyi");
@@ -178,6 +202,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  struct qca808x_priv {
  	int led_polarity_mode;
 +	int channel_id;
++	u8 phy_index;
  	struct qcom_phy_hw_stats hw_stats;
 +	struct clk *mac_tx_clk;
 +	struct clk *mac_rx_clk;
@@ -186,7 +211,9 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +};
 +
 +struct qca808x_shared_priv {
++	bool config_initialized;
 +	int package_mode;
++	int phy_addr[4];
 +	struct clk *clk[PACKAGE_CLK_MAX];
 +	struct mdio_device *mdiodev[2];	/* PCS and XPCS mdio device */
 +};
@@ -276,7 +303,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  };
  
  static int qca808x_phy_fast_retrain_config(struct phy_device *phydev)
-@@ -169,6 +350,9 @@ static bool qca808x_is_1g_only(struct ph
+@@ -169,6 +356,9 @@
  {
  	int ret;
  
@@ -286,7 +313,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	ret = phy_read_mmd(phydev, MDIO_MMD_AN, QCA808X_PHY_MMD7_CHIP_TYPE);
  	if (ret < 0)
  		return true;
-@@ -190,6 +374,8 @@ static int qca808x_probe(struct phy_devi
+@@ -190,6 +380,8 @@
  {
  	struct device *dev = &phydev->mdio.dev;
  	struct qca808x_priv *priv;
@@ -295,7 +322,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
  	if (!priv)
-@@ -198,6 +384,14 @@ static int qca808x_probe(struct phy_devi
+@@ -198,6 +390,14 @@
  	/* Init LED polarity mode to -1 */
  	priv->led_polarity_mode = -1;
  
@@ -310,7 +337,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	phydev->priv = priv;
  
  	return 0;
-@@ -290,6 +484,23 @@ static int qca808x_read_status(struct ph
+@@ -290,6 +490,23 @@
  		return ret;
  
  	if (phydev->link) {
@@ -334,7 +361,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		if (phydev->speed == SPEED_2500)
  			phydev->interface = PHY_INTERFACE_MODE_2500BASEX;
  		else
-@@ -370,6 +581,18 @@ static int qca808x_cable_test_start(stru
+@@ -370,6 +587,18 @@
  	phy_write_mmd(phydev, MDIO_MMD_PCS, 0x807a, 0xc060);
  	phy_write_mmd(phydev, MDIO_MMD_PCS, 0x807e, 0xb060);
  
@@ -353,13 +380,18 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	return 0;
  }
  
-@@ -663,6 +886,455 @@ static void qca808x_get_phy_stats(struct
+@@ -663,6 +892,487 @@
  	qcom_phy_get_stats(stats, priv->hw_stats);
  }
  
 +static int qca8084_package_clock_init(struct qca808x_shared_priv *shared_priv)
 +{
-+	int ret;
++	static const unsigned int clocks[] = {
++		SWITCH_CORE_CLK, APB_BRIDGE_CLK, AHB_CLK,
++		SEC_CTRL_AHB_CLK, TLMM_CLK, TLMM_AHB_CLK, CNOC_AHB_CLK,
++		MDIO_MASTER_AHB_CLK, MDIO_AHB_CLK,
++	};
++	int i, ret;
 +
 +	/* Configure clock rate 312.5MHZ for the PHY package
 +	 * APB bridge clock tree.
@@ -368,46 +400,25 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	if (ret)
 +		return ret;
 +
-+	ret = clk_prepare_enable(shared_priv->clk[SWITCH_CORE_CLK]);
-+	if (ret)
-+		return ret;
++	for (i = 0; i < ARRAY_SIZE(clocks); i++) {
++		/* The AHB source is changed after its upstream clocks are on. */
++		if (clocks[i] == AHB_CLK) {
++			ret = clk_set_rate(shared_priv->clk[AHB_CLK], 104170000);
++			if (ret)
++				goto disable_clocks;
++		}
 +
-+	ret = clk_prepare_enable(shared_priv->clk[APB_BRIDGE_CLK]);
-+	if (ret)
-+		return ret;
++		ret = clk_prepare_enable(shared_priv->clk[clocks[i]]);
++		if (ret)
++			goto disable_clocks;
++	}
 +
-+	/* Configure clock rate 104.17MHZ for the PHY package
-+	 * AHB clock tree.
-+	 */
-+	ret = clk_set_rate(shared_priv->clk[AHB_CLK], 104170000);
-+	if (ret)
-+		return ret;
++	return 0;
 +
-+	ret = clk_prepare_enable(shared_priv->clk[AHB_CLK]);
-+	if (ret)
-+		return ret;
-+
-+	ret = clk_prepare_enable(shared_priv->clk[SEC_CTRL_AHB_CLK]);
-+	if (ret)
-+		return ret;
-+
-+	ret = clk_prepare_enable(shared_priv->clk[TLMM_CLK]);
-+	if (ret)
-+		return ret;
-+
-+	ret = clk_prepare_enable(shared_priv->clk[TLMM_AHB_CLK]);
-+	if (ret)
-+		return ret;
-+
-+	ret = clk_prepare_enable(shared_priv->clk[CNOC_AHB_CLK]);
-+	if (ret)
-+		return ret;
-+
-+	ret = clk_prepare_enable(shared_priv->clk[MDIO_MASTER_AHB_CLK]);
-+	if (ret)
-+		return ret;
-+
-+	return clk_prepare_enable(shared_priv->clk[MDIO_AHB_CLK]);
++disable_clocks:
++	while (i--)
++		clk_disable_unprepare(shared_priv->clk[clocks[i]]);
++	return ret;
 +}
 +
 +static int qca8084_phy_package_config_init_once(struct phy_device *phydev)
@@ -485,12 +496,59 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	return qca8084_package_clock_init(shared_priv);
 +}
 +
++static int qca8084_mac_clock_set(struct phy_device *phydev, unsigned long rate)
++{
++	struct qca808x_priv *priv = phydev->priv;
++	struct clk *clks[] = {
++		priv->mac_tx_clk, priv->mac_rx_clk,
++		priv->gephy_tx_clk, priv->gephy_rx_clk,
++	};
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(clks); i++) {
++		if (!clks[i])
++			continue;
++		ret = clk_set_rate(clks[i], rate);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static DEFINE_MUTEX(qca8084_package_init_lock);
++
++static int qca8084_phy_package_config_init(struct phy_device *phydev)
++{
++	struct qca808x_shared_priv *shared_priv = phy_package_get_priv(phydev);
++	int ret = 0;
++
++	/* The package once bit is set before initialization runs. Serialize
++	 * the sequence and publish completion only after every step succeeds,
++	 * so another PHY neither skips a failure nor uses partial setup.
++	 */
++	mutex_lock(&qca8084_package_init_lock);
++	if (!shared_priv->config_initialized) {
++		ret = qca8084_phy_package_config_init_once(phydev);
++		if (!ret)
++			shared_priv->config_initialized = true;
++	}
++	mutex_unlock(&qca8084_package_init_lock);
++
++	return ret;
++}
++
 +static int qca8084_config_init(struct phy_device *phydev)
 +{
 +	int ret;
 +
-+	if (phy_package_init_once(phydev)) {
-+		ret = qca8084_phy_package_config_init_once(phydev);
++	ret = qca8084_phy_package_config_init(phydev);
++	if (ret)
++		return ret;
++
++	/* Never-up ports also need the QSDK 1G idle MAC clocks. */
++	if (!phydev->link && of_property_read_bool(phy_package_get_node(phydev),
++						   "qcom,pcs1-sgmii-plus")) {
++		ret = qca8084_mac_clock_set(phydev, 125000000);
 +		if (ret)
 +			return ret;
 +	}
@@ -529,16 +587,9 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +
 +static void qca8084_link_change_notify(struct phy_device *phydev)
 +{
-+	struct qca808x_priv *priv = phydev->priv;
 +	struct qca808x_shared_priv *shared_priv;
-+	struct clk *mac_clks[] = {
-+		priv->mac_tx_clk,
-+		priv->mac_rx_clk,
-+		priv->gephy_tx_clk,
-+		priv->gephy_rx_clk,
-+	};
 +	unsigned long rate;
-+	int i, ret;
++	int ret;
 +
 +	if (phydev->link) {
 +		switch (phydev->speed) {
@@ -561,19 +612,19 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +			return;
 +		}
 +
-+		for (i = 0; i < ARRAY_SIZE(mac_clks); i++) {
-+			if (!mac_clks[i])
-+				continue;
-+
-+			ret = clk_set_rate(mac_clks[i], rate);
-+			if (ret) {
-+				phydev_err(phydev,
-+					   "Setting switch MAC clock to %lu failed: %pe\n",
-+					   rate, ERR_PTR(ret));
-+				return;
-+			}
-+		}
++	} else if (of_property_read_bool(phy_package_get_node(phydev),
++					 "qcom,pcs1-sgmii-plus")) {
++		rate = 125000000;
++	} else {
++		goto reset_fifo;
 +	}
++	ret = qca8084_mac_clock_set(phydev, rate);
++	if (ret) {
++		phydev_err(phydev, "Setting switch MAC clock to %lu failed: %pe\n",
++			   rate, ERR_PTR(ret));
++		return;
++	}
++reset_fifo:
 +
 +	/* Assert the FIFO between PHY and MAC. */
 +	ret = phy_modify(phydev, QCA8084_FIFO_CONTROL,
@@ -679,6 +730,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +		return ret;
 +
 +	shared_priv = phy_package_get_priv(phydev);
++	memcpy(shared_priv->phy_addr, addr, sizeof(shared_priv->phy_addr));
 +	for (i = 0; i < ARRAY_SIZE(qca8084_package_clk_name); i++) {
 +		clk = of_clk_get_by_name(np, qca8084_package_clk_name[i]);
 +		if (IS_ERR(clk)) {
@@ -746,7 +798,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	struct device *dev = &phydev->mdio.dev;
 +	struct reset_control *rstc;
 +	struct clk *clk;
-+	int ret;
++	int i, ret;
 +
 +	ret = devm_of_phy_package_join(dev, phydev, sizeof(*shared_priv));
 +	if (ret)
@@ -762,6 +814,13 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	if (ret)
 +		return ret;
 +	priv = phydev->priv;
++	shared_priv = phy_package_get_priv(phydev);
++	for (i = 0; i < ARRAY_SIZE(shared_priv->phy_addr); i++)
++		if (shared_priv->phy_addr[i] == phydev->mdio.addr)
++			break;
++	if (i == ARRAY_SIZE(shared_priv->phy_addr))
++		return -EINVAL;
++	priv->phy_index = i;
 +
 +	/* Enable clock of PHY device, so that the PHY register
 +	 * can be accessed to get PHY features.
@@ -809,7 +868,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static struct phy_driver qca808x_driver[] = {
  {
  	/* Qualcomm QCA8081 */
-@@ -694,12 +1366,36 @@ static struct phy_driver qca808x_driver[
+@@ -694,12 +1404,42 @@
  	.led_polarity_set	= qca808x_led_polarity_set,
  	.update_stats		= qca808x_update_stats,
  	.get_phy_stats		= qca808x_get_phy_stats,
@@ -836,6 +895,12 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	.link_change_notify	= qca8084_link_change_notify,
 +	.probe			= qca8084_probe,
 +	.remove			= qca8084_remove,
++	.led_brightness_set	= qca8084_led_brightness_set,
++	.led_blink_set		= qca8084_led_blink_set,
++	.led_hw_is_supported	= qca808x_led_hw_is_supported,
++	.led_hw_control_set	= qca8084_led_hw_control_set,
++	.led_hw_control_get	= qca8084_led_hw_control_get,
++	.led_polarity_set	= qca808x_led_polarity_set,
  }, };
  
  module_phy_driver(qca808x_driver);
