@@ -1,97 +1,78 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Wed, 11 Nov 2026 16:11:45 +0800
-Subject: [PATCH] wifi: ath12k: allocate and recycle Direct Switch TX buffers
+Date: Fri, 01 Jan 2027 21:27:49 +0800
+Subject: [PATCH] wifi: ath12k: recycle Direct Switch transmit buffers
 
-Implement Direct Switch TX buffer lookup, completion recycling and
-statistics while retaining the existing DMA ownership rules.
-
-Previous split from (906-03-ath12k-recycle-Direct-Switch-TX-buffers.patch):
-  906-ath12k-native-ppe-direct-switch.patch - wifi: ath12k: implement native PPE Direct Switch DMA and buffer ownership
-
-Previous merged from (906-03-ath12k-recycle-Direct-Switch-TX-buffers.patch):
-  906-01-wifi-ath12k-add-native-PPE-direct-switch.patch
-  906-02-wifi-ath12k-fix-IPQ5332-REO-register-offsets.patch
-  906-03-wifi-ath12k-batch-native-Direct-Switch-RX-recycling.patch
-  906-04-wifi-ath12k-amortize-native-Direct-Switch-TX-polls.patch
-  906-05-wifi-ath12k-notify-PPE-on-DS-buffer-returns.patch
-  906-06-wifi-ath12k-auto-enable-supported-native-Direct-Switch.patch
-  906-07-wifi-ath12k-use-revision-specific-DS-registers.patch
-  907-01-wifi-ath12k-coordinate-mixed-bus-group-shutdown.patch
-  907-02-wifi-ath12k-protect-recovery-tables-and-link-cleanup.patch
-  907-03-wifi-ath12k-repair-legacy-HW1-Direct-Switch-metadata.patch
-  907-04-wifi-ath12k-separate-DS-control-and-DMA-stop-errors.patch
-  907-05-wifi-ath12k-bound-and-index-legacy-DS-source-repair.patch
+Allocate and recycle transmit buffers, reinject frames on the authorized
+link and handle datapath service and ring startup.
 
 Link: https://android.googlesource.com/kernel/msm-modules/wlan-fw-api/+/9ab723333db68e4552672f9e2a5cc6f8e4027894/hw/qcn9224/
 Original-commit: dfa0345057d5ef5dd7670544b833d3a5f92f62c0
+Link: https://github.com/VIKINGYFY/immortalwrt/issues/247
+
+Split from:
+  906-03-ath12k-recycle-Direct-Switch-TX-buffers.patch
+    [PATCH] wifi: ath12k: allocate and recycle Direct Switch TX buffers
+  906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch
+    [PATCH] wifi: ath12k: track Direct Switch peer and VAP ownership
+  938-ath12k-steer-shared-AP-downlink-by-station-and-MLD.patch
+    [PATCH] wifi: ath12k: steer shared AP downlink by station and MLD
+
+Merged from:
+  906-03-ath12k-recycle-Direct-Switch-TX-buffers.patch
+    [PATCH] wifi: ath12k: allocate and recycle Direct Switch TX buffers
+  906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch
+    [PATCH] wifi: ath12k: track Direct Switch peer and VAP ownership
+  938-ath12k-steer-shared-AP-downlink-by-station-and-MLD.patch
+    [PATCH] wifi: ath12k: steer shared AP downlink by station and MLD
+
+Previous sources (906-03-ath12k-recycle-Direct-Switch-TX-buffers.patch):
+  Previous split from (906-03-ath12k-recycle-Direct-Switch-TX-buffers.patch):
+    906-ath12k-native-ppe-direct-switch.patch - wifi: ath12k: implement native PPE Direct Switch DMA and buffer ownership
+  Previous merged from (906-03-ath12k-recycle-Direct-Switch-TX-buffers.patch):
+    906-01-wifi-ath12k-add-native-PPE-direct-switch.patch
+    906-02-wifi-ath12k-fix-IPQ5332-REO-register-offsets.patch
+    906-03-wifi-ath12k-batch-native-Direct-Switch-RX-recycling.patch
+    906-04-wifi-ath12k-amortize-native-Direct-Switch-TX-polls.patch
+    906-05-wifi-ath12k-notify-PPE-on-DS-buffer-returns.patch
+    906-06-wifi-ath12k-auto-enable-supported-native-Direct-Switch.patch
+    906-07-wifi-ath12k-use-revision-specific-DS-registers.patch
+    907-01-wifi-ath12k-coordinate-mixed-bus-group-shutdown.patch
+    907-02-wifi-ath12k-protect-recovery-tables-and-link-cleanup.patch
+    907-03-wifi-ath12k-repair-legacy-HW1-Direct-Switch-metadata.patch
+    907-04-wifi-ath12k-separate-DS-control-and-DMA-stop-errors.patch
+    907-05-wifi-ath12k-bound-and-index-legacy-DS-source-repair.patch
+
+Previous sources (906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch):
+  Merged from:
+    906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch - wifi: ath12k: track Direct Switch peer and VAP ownership
+    917-ath12k-keep-ap-vlan-peers-on-the-host-path.patch - wifi: ath12k: keep AP VLAN peers on the host path
+  Previous merged from (906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch):
+    906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch - wifi: ath12k: track Direct Switch peer and VAP ownership
+    916-ath12k-keep-four-address-peers-on-CPU-path.patch - wifi: ath12k: keep four-address peers on the CPU path
+  Previous split from (906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch):
+    906-ath12k-native-ppe-direct-switch.patch - wifi: ath12k: implement native PPE Direct Switch DMA and buffer ownership
+  Previous merged from (906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch):
+    906-01-wifi-ath12k-add-native-PPE-direct-switch.patch
+    906-02-wifi-ath12k-fix-IPQ5332-REO-register-offsets.patch
+    906-03-wifi-ath12k-batch-native-Direct-Switch-RX-recycling.patch
+    906-04-wifi-ath12k-amortize-native-Direct-Switch-TX-polls.patch
+    906-05-wifi-ath12k-notify-PPE-on-DS-buffer-returns.patch
+    906-06-wifi-ath12k-auto-enable-supported-native-Direct-Switch.patch
+    906-07-wifi-ath12k-use-revision-specific-DS-registers.patch
+    907-01-wifi-ath12k-coordinate-mixed-bus-group-shutdown.patch
+    907-02-wifi-ath12k-protect-recovery-tables-and-link-cleanup.patch
+    907-03-wifi-ath12k-repair-legacy-HW1-Direct-Switch-metadata.patch
+    907-04-wifi-ath12k-separate-DS-control-and-DMA-stop-errors.patch
+    907-05-wifi-ath12k-bound-and-index-legacy-DS-source-repair.patch
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
 +++ b/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
-@@ -563,3 +563,302 @@ static const struct qcom_ppe_ds_ops ath1
- 	.fault = ath12k_ds_transport_fault,
+@@ -702,3 +702,288 @@
+ 	.llseek = seq_lseek,
+ 	.release = single_release,
  };
- 
-+static int ath12k_ds_stats_show(struct seq_file *seq, void *unused)
-+{
-+	struct ath12k_ds *ds = seq->private;
-+	struct ath12k_ds_peer *peer;
-+	int i, peers = 0, tracked = 0;
-+
-+	mutex_lock(&ds->control_lock);
-+	list_for_each_entry(peer, &ds->peers, list) {
-+		tracked++;
-+		peers += peer->enabled;
-+	}
-+	seq_printf(seq, "started:%u stopped:%u faulted:%u peers:%d\n",
-+		   ds->started, READ_ONCE(ds->stopped), READ_ONCE(ds->faulted), peers);
-+	/* WMI reports command submission, not a firmware routing ACK. */
-+	seq_printf(seq, "peer_submission_only:1 tracked:%d\n", tracked);
-+	seq_printf(seq, "quarantined:%u stop_control_error:%d\n",
-+		   READ_ONCE(ds->quarantined), ds->stop_control_error);
-+	seq_printf(seq, "route_direct:%llu route_cpu:%llu\n",
-+		   ds->route_direct, ds->route_cpu);
-+	seq_printf(seq, "hw1_repair batches:%llu scanned:%llu repaired:%llu yields:%llu max_batch:%u pending:%u\n",
-+		   READ_ONCE(ds->hw1_batches), READ_ONCE(ds->hw1_scanned),
-+		   READ_ONCE(ds->hw1_repaired), READ_ONCE(ds->hw1_yields),
-+		   READ_ONCE(ds->hw1_max_batch), READ_ONCE(ds->hw1_pending));
-+	seq_puts(seq, "fallback_events");
-+	for (i = 1; i < ATH12K_DS_FALLBACK_MAX; i++)
-+		seq_printf(seq, " %s:%llu", ath12k_ds_fallback_names[i],
-+			   ds->fallback_events[i]);
-+	seq_putc(seq, '\n');
-+	list_for_each_entry(peer, &ds->peers, list)
-+		seq_printf(seq, "peer:%pM device:%s submitted:%u authorized:%u fallback:%s\n",
-+			   peer->addr, peer->dev->name, peer->enabled,
-+			   peer->authorized,
-+			   ath12k_ds_fallback_names[peer->fallback]);
-+	seq_printf(seq, "tx_complete:%lld rx_recycled:%lld bad_cookie:%lld tx_exception:%lld\n",
-+		   atomic64_read(&ds->tx_completed), atomic64_read(&ds->rx_recycled),
-+		   atomic64_read(&ds->bad_cookie), atomic64_read(&ds->tx_exception));
-+	seq_printf(seq, "tx_acked:%lld tx_dropped:%lld\n",
-+		   atomic64_read(&ds->tx_acked), atomic64_read(&ds->tx_dropped));
-+	for (i = 0; i < ATH12K_DS_VP_COUNT; i++)
-+		if (ds->vps[i].reserved)
-+			seq_printf(seq, "vp:%d device:%s port:%d bank:%d closing:%u direct:%u\n",
-+				   i, ds->vps[i].dev ? ds->vps[i].dev->name : "<removed>",
-+				   ds->vps[i].port,
-+				   ds->vps[i].bank, ds->vps[i].closing, ds->vps[i].direct);
-+	mutex_unlock(&ds->control_lock);
-+	return 0;
-+}
-+static int ath12k_ds_stats_open(struct inode *inode, struct file *file)
-+{
-+	return single_open(file, ath12k_ds_stats_show, inode->i_private);
-+}
-+
-+static const struct file_operations ath12k_ds_stats_fops = {
-+	.owner = THIS_MODULE,
-+	.open = ath12k_ds_stats_open,
-+	.read = seq_read,
-+	.llseek = seq_lseek,
-+	.release = single_release,
-+};
 +
 +static void ath12k_ds_free_buffers(struct ath12k_ds *ds)
 +{
@@ -181,7 +162,9 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	spin_lock_irqsave(&ds->peer_lock, flags);
 +	hash_for_each_possible(ds->peer_vps, peer, hash,
 +			       ether_addr_to_u64(data)) {
-+		if (!READ_ONCE(peer->enabled) || !ether_addr_equal(data, peer->addr))
++		if (!READ_ONCE(peer->authorized) ||
++		    (!READ_ONCE(peer->enabled) && !READ_ONCE(peer->tx_vp)) ||
++		    !ether_addr_equal(data, peer->tx_addr))
 +			continue;
 +		if (dev && dev != peer->dev) {
 +			ambiguous = true;
@@ -192,8 +175,13 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	if (dev && !ambiguous)
 +		dev_hold(dev);
 +	spin_unlock_irqrestore(&ds->peer_lock, flags);
-+	if (!dev || ambiguous)
-+		goto sync_fault;
++	if (!dev || ambiguous) {
++		/* An in-flight completion can outlive a station or its MLD map.
++		 * Never reinject it on another VAP or stop unrelated peers.
++		 */
++		atomic64_inc(&ds->tx_dropped);
++		goto recycle;
++	}
 +	skb = dev_alloc_skb(len);
 +	if (skb) {
 +		skb_put_data(skb, data, len);
@@ -205,13 +193,10 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	} else {
 +		dev_put(dev);
 +	}
++recycle:
 +	dma_sync_single_for_device(ds->dp->dev, buffer->paddr,
 +				   ATH12K_DS_BUFFER_SIZE, DMA_BIDIRECTIONAL);
 +	return;
-+
-+sync_fault:
-+	dma_sync_single_for_device(ds->dp->dev, buffer->paddr,
-+				   ATH12K_DS_BUFFER_SIZE, DMA_BIDIRECTIONAL);
 +fault:
 +	WRITE_ONCE(ds->faulted, true);
 +}
@@ -332,3 +317,44 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	return (done + 3) >> 2;
 +}
 +
++/* control_lock held. The hardware rings stay registered across a VAP's
++ * lifetime; the first supported peer starts the shared transport.
++ */
++static int ath12k_ds_start(struct ath12k_ds *ds)
++{
++	struct ath12k_base *ab = ds->dp->ab;
++	u32 reg, val;
++	int i, ret;
++
++	if (ds->started)
++		return ds->stopped || ds->faulted ? -ESHUTDOWN : 0;
++	reg = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO1_DEST_RING_CTRL_IX_0;
++	val = ath12k_hif_read32(ab, reg);
++	i = ab->device_id;
++	if (!test_bit(i, &ds->reo_mapped)) {
++		ds->reo_map[i] = val & GENMASK(27, 24);
++		set_bit(i, &ds->reo_mapped);
++	}
++	val &= ~GENMASK(27, 24);
++	val |= FIELD_PREP(GENMASK(27, 24), 11);
++	ath12k_hif_write32(ab, reg, val);
++	ret = ath12k_dp_rx_htt_ds_cfg(ab);
++	if (ret)
++		return ret;
++	/* REO2PPE_DEST_INFO was added in QCN9274 hw2.0. */
++	if (HAL_REO2PPE_DEST_INFO(&ab->hal))
++		ath12k_hif_write32(ab, HAL_SEQ_WCSS_UMAC_REO_REG +
++				   HAL_REO2PPE_DEST_INFO(&ab->hal),
++				   HAL_REO2PPE_DEST_INFO_VALUE);
++	reg = HAL_SEQ_WCSS_UMAC_TCL_REG + HAL_TCL_DS_RBM_MAPPING_OFFSET;
++	val = ath12k_hif_read32(ab, reg);
++	val &= ~GENMASK(31, HAL_TCL_DS_RBM_MAPPING_SHIFT);
++	val |= (u32)HAL_WBM2SW_DS_RBM_ID << HAL_TCL_DS_RBM_MAPPING_SHIFT;
++	ath12k_hif_write32(ab, reg, val);
++	ret = qcom_ppe_ds_start(ds->handle);
++	if (!ret)
++		ds->started = true;
++	else
++		ath12k_ds_fault(ds);
++	return ret;
++}

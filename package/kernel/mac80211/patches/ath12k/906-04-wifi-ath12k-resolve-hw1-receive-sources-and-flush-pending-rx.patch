@@ -1,0 +1,260 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Fri, 01 Jan 2027 21:27:49 +0800
+Subject: [PATCH] wifi: ath12k: resolve HW1 receive sources and flush pending RX
+
+Resolve receive sources under the RX lock without retaining a datapath
+peer and flush pending RX work.
+
+Link: https://android.googlesource.com/kernel/msm-modules/wlan-fw-api/+/9ab723333db68e4552672f9e2a5cc6f8e4027894/hw/qcn9224/
+Original-commit: dfa0345057d5ef5dd7670544b833d3a5f92f62c0
+
+Split from:
+  906-02-ath12k-own-Direct-Switch-ring-indices.patch
+    [PATCH] wifi: ath12k: select Direct Switch ring handling by hardware
+  928-ath12k-wait-for-three-address-RX-before-HW1-Direct-Switch.patch
+    [PATCH] wifi: ath12k: wait for three-address RX before HW1 Direct Switch
+
+Merged from:
+  906-02-ath12k-own-Direct-Switch-ring-indices.patch
+    [PATCH] wifi: ath12k: select Direct Switch ring handling by hardware
+  928-ath12k-wait-for-three-address-RX-before-HW1-Direct-Switch.patch
+    [PATCH] wifi: ath12k: wait for three-address RX before HW1 Direct Switch
+
+Previous sources (906-02-ath12k-own-Direct-Switch-ring-indices.patch):
+  Merged from:
+    906-02-ath12k-own-Direct-Switch-ring-indices.patch - wifi: ath12k: own Direct Switch rings with the HW1 02903 ABI
+    919-ath12k-halt-TCL-before-restoring-Direct-Switch-ring-indices.patch - wifi: ath12k: halt TCL before restoring Direct Switch indices
+  Previous split from (906-02-ath12k-own-Direct-Switch-ring-indices.patch):
+    906-ath12k-native-ppe-direct-switch.patch - wifi: ath12k: implement native PPE Direct Switch DMA and buffer ownership
+  Previous merged from (906-02-ath12k-own-Direct-Switch-ring-indices.patch):
+    906-01-wifi-ath12k-add-native-PPE-direct-switch.patch
+    906-02-wifi-ath12k-fix-IPQ5332-REO-register-offsets.patch
+    906-03-wifi-ath12k-batch-native-Direct-Switch-RX-recycling.patch
+    906-04-wifi-ath12k-amortize-native-Direct-Switch-TX-polls.patch
+    906-05-wifi-ath12k-notify-PPE-on-DS-buffer-returns.patch
+    906-06-wifi-ath12k-auto-enable-supported-native-Direct-Switch.patch
+    906-07-wifi-ath12k-use-revision-specific-DS-registers.patch
+    907-01-wifi-ath12k-coordinate-mixed-bus-group-shutdown.patch
+    907-02-wifi-ath12k-protect-recovery-tables-and-link-cleanup.patch
+    907-03-wifi-ath12k-repair-legacy-HW1-Direct-Switch-metadata.patch
+    907-04-wifi-ath12k-separate-DS-control-and-DMA-stop-errors.patch
+    907-05-wifi-ath12k-bound-and-index-legacy-DS-source-repair.patch
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
+@@ -312,3 +312,213 @@
+ 	}
+ 	return NULL;
+ }
++
++/* Called with rx_lock held; never retain a datapath peer beyond dp_lock. */
++static int ath12k_ds_hw1_peer_vp(struct ath12k_ds *ds, struct ath12k_dp *owner,
++				 const struct rx_msdu_end_qcn9274 *msdu)
++{
++	struct ath12k_dp_link_peer *link;
++	struct ath12k_ds_peer *peer;
++	struct ath12k_ds_vp *vp;
++	u16 peer_id = le16_to_cpu(msdu->sa_sw_peer_id);
++	u8 source[ETH_ALEN] __aligned(2);
++	int vdev = -1, port = -1, i;
++
++	if (owner->peer_metadata_ver != ATH12K_PEER_METADATA_V1 ||
++	    peer_id != le32_get_bits(msdu->peer_meta_data,
++				    RX_MPDU_DESC_META_DATA_V1_PEER_ID))
++		return -ENOENT;
++	put_unaligned_be32(le32_to_cpu(msdu->sa_47_16), source);
++	put_unaligned_be16(le16_to_cpu(msdu->sa_15_0), source + 4);
++	if (!is_valid_ether_addr(source))
++		return -ENOENT;
++	spin_lock(&owner->dp_lock);
++	link = ath12k_dp_link_peer_find_by_addr(owner, source);
++	if (link && link->peer_id == peer_id && link->sta &&
++	    READ_ONCE(link->is_authorized) && !link->mlo)
++		vdev = link->vdev_id;
++	spin_unlock(&owner->dp_lock);
++	if (vdev < 0)
++		return -ENOENT;
++
++	spin_lock(&ds->peer_lock);
++	hash_for_each_possible(ds->peer_vps, peer, hash,
++			       ether_addr_to_u64(source)) {
++		if (peer->ar->ab != owner->ab || peer->vdev != vdev ||
++		    !READ_ONCE(peer->enabled) || !READ_ONCE(peer->authorized) ||
++		    READ_ONCE(peer->fallback) != ATH12K_DS_FALLBACK_NONE ||
++		    !ether_addr_equal(peer->addr, source))
++			continue;
++		/* The VAP's TX queue may be on CPU for another station.
++		 * The enabled RX route belongs to this authorized peer.
++		 */
++		for (i = 0; i < ATH12K_DS_VP_COUNT; i++) {
++			vp = &ds->vps[i];
++			if (READ_ONCE(vp->vif) == peer->vif &&
++			    READ_ONCE(vp->reserved) && !READ_ONCE(vp->closing)) {
++				port = READ_ONCE(vp->port);
++				break;
++			}
++		}
++		break;
++	}
++	spin_unlock(&ds->peer_lock);
++	return port >= 64 && port <= 255 ? port : -ENOENT;
++}
++
++/* Old HW1 firmware supplies valid peer/header metadata but zero EDMA source
++ * information. Resolve its source from the current authorized peer before
++ * publishing the producer to PPE. Packet payloads remain DMA mapped.
++ */
++static u16 ath12k_ds_hw1_source(struct ath12k_ds *ds, struct hal_srng *srng,
++				u16 producer)
++{
++	struct ath12k_rx_desc_info *rx;
++	struct ath12k_dp *owner;
++	struct rx_msdu_end_qcn9274 *msdu;
++	struct hal_rx_desc *desc;
++	unsigned long flags;
++	unsigned int index = ds->hw1_reo, count, repaired = 0;
++	unsigned int size, offset, length;
++	dma_addr_t paddr;
++	__le32 *entry;
++	u32 word4, info5, info6, info13, info14;
++	u64 cookie;
++	int port;
++	bool failed = false;
++
++	if (!ds->hw1_compat) {
++		ds->hw1_reo = producer;
++		return producer;
++	}
++	if (READ_ONCE(ds->faulted) || READ_ONCE(ds->stopped))
++		return ds->hw1_reo;
++
++	dma_rmb();
++	spin_lock_irqsave(&ds->rx_lock, flags);
++	for (count = 0; index != producer &&
++	     count < min_t(u32, srng->num_entries, ATH12K_DS_REPAIR_BUDGET);
++	     count++, index = (index + 1) % srng->num_entries) {
++		entry = (void *)(srng->ring_base_vaddr + index * srng->entry_size);
++		word4 = le32_to_cpu(READ_ONCE(entry[4]));
++		if (word4 & 0xffff)
++			continue;
++		cookie = le32_to_cpu(entry[2]) | (u64)le32_to_cpu(entry[3]) << 32;
++		rx = ath12k_ds_rx_cookie(ds, cookie, &owner);
++		if (!rx || rx->magic != ATH12K_DP_RX_DESC_MAGIC ||
++		    !rx->in_use || !rx->skb || rx->ds_pending ||
++		    rx->device_id != owner->ab->device_id ||
++		    !ATH12K_SKB_RXCB(rx->skb)->dma_bidir) {
++			failed = true;
++			break;
++		}
++		paddr = ATH12K_SKB_RXCB(rx->skb)->paddr;
++		size = skb_end_pointer(rx->skb) - rx->skb->data;
++		offset = le32_to_cpu(entry[6]) & 0xffff;
++		length = le32_to_cpu(entry[5]) & 0xffff;
++		if (paddr != le32_to_cpu(entry[0]) ||
++		    size < sizeof(desc->u.qcn9274) || offset < sizeof(desc->u.qcn9274) ||
++		    offset > size || length < ETH_HLEN || length > size - offset) {
++			failed = true;
++			break;
++		}
++		dma_sync_single_for_cpu(owner->dev, paddr, size, DMA_BIDIRECTIONAL);
++		desc = (void *)rx->skb->data;
++		/* MPDU_START can be absent on A-MSDU continuation buffers.
++		 * RX_MSDU_END is present on every completed MSDU, including the
++		 * source address and peer identity required for source routing.
++		 */
++		msdu = &desc->u.qcn9274.msdu_end;
++		info5 = le16_to_cpu(msdu->info5);
++		info6 = le32_to_cpu(msdu->info6);
++		info13 = le32_to_cpu(msdu->info13);
++		info14 = le32_to_cpu(msdu->info14);
++		if (!(info14 & RX_MSDU_END_INFO14_MSDU_DONE) ||
++		    !(info5 & RX_MSDU_END_INFO5_SA_IS_VALID) ||
++		    (info5 & RX_MSDU_END_INFO5_SA_IDX_TIMEOUT) ||
++		    !(info6 & RX_MSDU_END_INFO6_USE_PPE) ||
++		    (info6 & (RX_MSDU_END_INFO6_MSDU_DROP |
++			 RX_MSDU_END_INFO6_FRAGMENT_FLAG)) ||
++		    (info13 & (RX_MSDU_END_INFO13_SA_IDX_INVALID |
++			  RX_MSDU_END_INFO13_MGMT_TYPE | RX_MSDU_END_INFO13_CTRL_TYPE |
++			  RX_MSDU_END_INFO13_A_MSDU_ERROR | RX_MSDU_END_INFO13_OVERFLOW_ERR |
++			  RX_MSDU_END_INFO13_MSDU_LEN_ERR | RX_MSDU_END_INFO13_AMSDU_ADDR_MISMATCH |
++			  RX_MSDU_END_INFO13_BUFFER_FRAGMENT | RX_MSDU_END_INFO13_MPDU_LEN_ERR |
++			  RX_MSDU_END_INFO13_TKIP_MIC_ERR | RX_MSDU_END_INFO13_DECRYPT_ERR |
++			  RX_MSDU_END_INFO13_UNDECRYPT_FRAME_ERR | RX_MSDU_END_INFO13_FCS_ERR)) ||
++		    (FIELD_GET(RX_MSDU_END_INFO14_DECRYPT_STATUS_CODE, info14) !=
++		     RX_DESC_DECRYPT_STATUS_CODE_OK &&
++		     (FIELD_GET(RX_MSDU_END_INFO14_DECRYPT_STATUS_CODE, info14) !=
++		      RX_DESC_DECRYPT_STATUS_CODE_UNPROTECTED_FRAME ||
++		      (info13 & RX_MSDU_END_INFO13_ENCRYPT_REQUIRED)))) {
++			port = -EINVAL;
++		} else {
++			port = ath12k_ds_hw1_peer_vp(ds, owner, msdu);
++		}
++		dma_sync_single_for_device(owner->dev, paddr, size, DMA_BIDIRECTIONAL);
++		if (port < 0) {
++			failed = true;
++			break;
++		}
++		WRITE_ONCE(entry[4], cpu_to_le32(word4 | 0x2000 | port));
++		repaired++;
++	}
++	/* Publish only the validated prefix. A rejected descriptor and all
++	 * following entries stay withheld while fault_work restores CPU RX.
++	 * Freeze this virtual producer so the PPE provider can drain the
++	 * already published prefix without consuming untrusted source data.
++	 */
++	ds->hw1_reo = index;
++	WRITE_ONCE(ds->hw1_pending, index != producer && !failed);
++	ds->hw1_batches++;
++	ds->hw1_scanned += count;
++	ds->hw1_repaired += repaired;
++	ds->hw1_max_batch = max_t(u32, ds->hw1_max_batch, count);
++	ds->hw1_yields += READ_ONCE(ds->hw1_pending);
++	dma_wmb();
++	spin_unlock_irqrestore(&ds->rx_lock, flags);
++	if (failed)
++		ath12k_ds_fault(ds);
++	return index;
++}
++
++static void ath12k_ds_flush_rx(struct ath12k_ds *ds)
++{
++	struct ath12k_rx_desc_info *rx;
++	struct ath12k_buffer_addr *entry;
++	struct ath12k_dp *dp;
++	struct hal_srng *srng;
++	unsigned long flags;
++	unsigned int recycled = 0;
++	int i;
++
++	spin_lock_irqsave(&ds->rx_lock, flags);
++	for (i = 0; i < ATH12K_MAX_DEVICES; i++) {
++		if (list_empty(&ds->pending_rx[i]))
++			continue;
++		dp = ds->dp->ab->ag->dp_hw_grp.dp[i];
++		if (!dp)
++			continue;
++		srng = &dp->hal->srng_list[dp->rx_refill_buf_ring.refill_buf_ring.ring_id];
++		spin_lock(&srng->lock);
++		ath12k_hal_srng_access_begin(dp->ab, srng);
++		while (!list_empty(&ds->pending_rx[i])) {
++			entry = ath12k_hal_srng_src_get_next_entry(dp->ab, srng);
++			if (!entry)
++				break;
++			rx = list_first_entry(&ds->pending_rx[i],
++					     struct ath12k_rx_desc_info, list);
++			list_del_init(&rx->list);
++			rx->ds_pending = false;
++			ath12k_hal_rx_buf_addr_info_set(dp->hal, entry,
++						       ATH12K_SKB_RXCB(rx->skb)->paddr,
++						       rx->cookie, dp->hal->hal_params->rx_buf_rbm);
++			recycled++;
++		}
++		ath12k_hal_srng_access_end(dp->ab, srng);
++		spin_unlock(&srng->lock);
++	}
++	spin_unlock_irqrestore(&ds->rx_lock, flags);
++	if (recycled)
++		atomic64_add(recycled, &ds->rx_recycled);
++}

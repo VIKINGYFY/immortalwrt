@@ -1,0 +1,302 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Fri, 01 Jan 2027 21:27:49 +0800
+Subject: [PATCH] wifi: ath12k: connect Direct Switch to the hardware rings
+
+Define the ring register layout, buffer descriptors and
+hardware-specific index accessors at their final offsets.
+
+Link: https://android.googlesource.com/kernel/msm-modules/wlan-fw-api/+/9ab723333db68e4552672f9e2a5cc6f8e4027894/hw/qcn9224/
+Original-commit: dfa0345057d5ef5dd7670544b833d3a5f92f62c0
+
+Split from:
+  906-01-ath12k-describe-native-Direct-Switch-ABI.patch
+    [PATCH] wifi: ath12k: describe the native Direct Switch ABI
+  906-02-ath12k-own-Direct-Switch-ring-indices.patch
+    [PATCH] wifi: ath12k: select Direct Switch ring handling by hardware
+
+Merged from:
+  906-01-ath12k-describe-native-Direct-Switch-ABI.patch
+    [PATCH] wifi: ath12k: describe the native Direct Switch ABI
+  906-02-ath12k-own-Direct-Switch-ring-indices.patch
+    [PATCH] wifi: ath12k: select Direct Switch ring handling by hardware
+
+Previous sources (906-01-ath12k-describe-native-Direct-Switch-ABI.patch):
+  Split from:
+    906-ath12k-native-ppe-direct-switch.patch - wifi: ath12k: implement native PPE Direct Switch DMA and buffer ownership
+  Merged from:
+    906-01-wifi-ath12k-add-native-PPE-direct-switch.patch
+    906-02-wifi-ath12k-fix-IPQ5332-REO-register-offsets.patch
+    906-03-wifi-ath12k-batch-native-Direct-Switch-RX-recycling.patch
+    906-04-wifi-ath12k-amortize-native-Direct-Switch-TX-polls.patch
+    906-05-wifi-ath12k-notify-PPE-on-DS-buffer-returns.patch
+    906-06-wifi-ath12k-auto-enable-supported-native-Direct-Switch.patch
+    906-07-wifi-ath12k-use-revision-specific-DS-registers.patch
+    907-01-wifi-ath12k-coordinate-mixed-bus-group-shutdown.patch
+    907-02-wifi-ath12k-protect-recovery-tables-and-link-cleanup.patch
+    907-03-wifi-ath12k-repair-legacy-HW1-Direct-Switch-metadata.patch
+    907-04-wifi-ath12k-separate-DS-control-and-DMA-stop-errors.patch
+    907-05-wifi-ath12k-bound-and-index-legacy-DS-source-repair.patch
+
+Previous sources (906-02-ath12k-own-Direct-Switch-ring-indices.patch):
+  Merged from:
+    906-02-ath12k-own-Direct-Switch-ring-indices.patch - wifi: ath12k: own Direct Switch rings with the HW1 02903 ABI
+    919-ath12k-halt-TCL-before-restoring-Direct-Switch-ring-indices.patch - wifi: ath12k: halt TCL before restoring Direct Switch indices
+  Previous split from (906-02-ath12k-own-Direct-Switch-ring-indices.patch):
+    906-ath12k-native-ppe-direct-switch.patch - wifi: ath12k: implement native PPE Direct Switch DMA and buffer ownership
+  Previous merged from (906-02-ath12k-own-Direct-Switch-ring-indices.patch):
+    906-01-wifi-ath12k-add-native-PPE-direct-switch.patch
+    906-02-wifi-ath12k-fix-IPQ5332-REO-register-offsets.patch
+    906-03-wifi-ath12k-batch-native-Direct-Switch-RX-recycling.patch
+    906-04-wifi-ath12k-amortize-native-Direct-Switch-TX-polls.patch
+    906-05-wifi-ath12k-notify-PPE-on-DS-buffer-returns.patch
+    906-06-wifi-ath12k-auto-enable-supported-native-Direct-Switch.patch
+    906-07-wifi-ath12k-use-revision-specific-DS-registers.patch
+    907-01-wifi-ath12k-coordinate-mixed-bus-group-shutdown.patch
+    907-02-wifi-ath12k-protect-recovery-tables-and-link-cleanup.patch
+    907-03-wifi-ath12k-repair-legacy-HW1-Direct-Switch-metadata.patch
+    907-04-wifi-ath12k-separate-DS-control-and-DMA-stop-errors.patch
+    907-05-wifi-ath12k-bound-and-index-legacy-DS-source-repair.patch
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/hal.c
++++ b/drivers/net/wireless/ath/ath12k/hal.c
+@@ -113,6 +113,7 @@
+ {
+ 	hal->ops->rx_buf_addr_info_set(binfo, paddr, cookie, manager);
+ }
++EXPORT_SYMBOL_GPL(ath12k_hal_rx_buf_addr_info_set);
+ 
+ void ath12k_hal_rx_buf_addr_info_get(struct ath12k_hal *hal,
+ 				     struct ath12k_buffer_addr *binfo,
+--- a/drivers/net/wireless/ath/ath12k/hal.h
++++ b/drivers/net/wireless/ath/ath12k/hal.h
+@@ -314,6 +314,7 @@
+ 	HAL_RXDMA_DIR_BUF,
+ 	HAL_PPE2TCL,
+ 	HAL_PPE_RELEASE,
++	HAL_REO2PPE,
+ 	HAL_TX_MONITOR_BUF,
+ 	HAL_TX_MONITOR_DST,
+ 	HAL_MAX_RING_TYPES,
+@@ -1208,6 +1209,8 @@
+ 	u32 reo_cmd_ring_base;
+ 
+ 	u32 reo_status_ring_base;
++	u32 reo2ppe_ring_base;
++	u32 reo2ppe_dest_info;
+ 
+ 	u32 gcc_gcc_pcie_hot_rst;
+ 
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hal.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hal.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2018-2021 The Linux Foundation. All rights reserved.
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
++#include <linux/iopoll.h>
+ #include "hw.h"
+ #include "hal_desc.h"
+ #include "../hal.h"
+@@ -13,6 +14,7 @@
+ #include "hal_qcn9274.h"
+ #include "hal_wcn7850.h"
+ #include "hal_qcc2072.h"
++#include "ppe_ds.h"
+ 
+ static const struct ath12k_hw_version_map ath12k_wifi7_hw_ver_map[] = {
+ 	[ATH12K_HW_QCN9274_HW10] = {
+@@ -123,6 +125,80 @@
+ 	return HAL_REO1_RING_MISC(hal) - HAL_REO1_RING_BASE_LSB(hal);
+ }
+ 
++#ifdef CPTCFG_ATH12K_PPE_DS_SUPPORT
++void ath12k_wifi7_hal_ds_disable(struct ath12k_base *ab, struct hal_srng *srng)
++{
++	u32 offset, reg, misc;
++	unsigned long flags;
++
++	offset = srng->ring_dir == HAL_SRNG_DIR_SRC ?
++		 HAL_TCL1_RING_MISC_OFFSET(&ab->hal) :
++		 ath12k_wifi7_hal_reo1_ring_misc_offset(&ab->hal);
++	spin_lock_irqsave(&srng->lock, flags);
++	reg = srng->hwreg_base[HAL_SRNG_REG_GRP_R0] + offset;
++	misc = ath12k_hif_read32(ab, reg);
++	ath12k_hif_write32(ab, reg, misc & ~BIT(6));
++	ath12k_hif_read32(ab, reg);
++	spin_unlock_irqrestore(&srng->lock, flags);
++}
++
++/* Only called for empty rings before enabling peer/VP routing. */
++int ath12k_wifi7_hal_ds_set_indices(struct ath12k_base *ab,
++				    struct hal_srng *srng, u16 index)
++{
++	u32 offset, reg, misc, words = index * srng->entry_size;
++	unsigned long flags;
++	u32 control_reg = HAL_SEQ_WCSS_UMAC_TCL_REG + HAL_TCL1_RING_CMN_CTRL_REG;
++	u32 control = 0, value;
++	int ret;
++
++	/* PPE retains EDMA indices across WLAN reset. Halt the TCL pipeline
++	 * before restoring nonzero pointers, as QSDK does for these rings.
++	 */
++	if (index) {
++		control = ath12k_hif_read32(ab, control_reg);
++		ath12k_hif_write32(ab, control_reg, control | HAL_TCL_PPE2TCL_RING_HALT);
++		ret = read_poll_timeout(ath12k_hif_read32, value, value & HAL_TCL_PPE2TCL_RING_HALT_STATUS,
++				1000, 100000, false, ab, control_reg);
++		if (ret) {
++			ath12k_hif_write32(ab, control_reg, control);
++			return ret;
++		}
++	}
++
++	if (srng->ring_dir == HAL_SRNG_DIR_SRC)
++		offset = HAL_TCL1_RING_MISC_OFFSET(&ab->hal);
++	else
++		offset = ath12k_wifi7_hal_reo1_ring_misc_offset(&ab->hal);
++	spin_lock_irqsave(&srng->lock, flags);
++	reg = srng->hwreg_base[HAL_SRNG_REG_GRP_R0] + offset;
++	misc = ath12k_hif_read32(ab, reg);
++	ath12k_hif_write32(ab, reg, misc & ~BIT(6));
++	ath12k_hif_read32(ab, reg);
++	if (srng->ring_dir == HAL_SRNG_DIR_SRC) {
++		srng->u.src_ring.hp = words;
++		srng->u.src_ring.reap_hp = (words + srng->ring_size -
++					  srng->entry_size) % srng->ring_size;
++		srng->u.src_ring.cached_tp = words;
++		WRITE_ONCE(*srng->u.src_ring.tp_addr, words);
++	} else {
++		srng->u.dst_ring.tp = words;
++		srng->u.dst_ring.cached_hp = words;
++		WRITE_ONCE(*srng->u.dst_ring.hp_addr, words);
++	}
++	dma_wmb();
++	reg = srng->hwreg_base[HAL_SRNG_REG_GRP_R2];
++	ath12k_hif_write32(ab, reg, words);
++	ath12k_hif_write32(ab, reg + HAL_REO1_RING_TP_OFFSET, words);
++	reg = srng->hwreg_base[HAL_SRNG_REG_GRP_R0] + offset;
++	ath12k_hif_write32(ab, reg, misc);
++	spin_unlock_irqrestore(&srng->lock, flags);
++	if (index)
++		ath12k_hif_write32(ab, control_reg, control);
++	return 0;
++}
++#endif
++
+ void ath12k_wifi7_hal_ce_dst_setup(struct ath12k_base *ab,
+ 				   struct hal_srng *srng, int ring_num)
+ {
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hal.h
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hal.h
+@@ -44,6 +44,8 @@
+ 
+ /* SW2TCL(x) R0 ring configuration address */
+ #define HAL_TCL1_RING_CMN_CTRL_REG		0x00000020
++#define HAL_TCL_PPE2TCL_RING_HALT			BIT(10)
++#define HAL_TCL_PPE2TCL_RING_HALT_STATUS		BIT(18)
+ #define HAL_TCL1_RING_DSCP_TID_MAP		0x00000240
+ 
+ #define HAL_TCL1_RING_BASE_LSB(hal) \
+@@ -195,6 +197,18 @@
+ 	((hal)->regs->reo_status_ring_base)
+ #define HAL_REO_STATUS_HP			0x000030a8
+ 
++/* REO direct-switch ring on QCN9274. */
++#define HAL_REO2PPE_RING_BASE_LSB(hal)	((hal)->regs->reo2ppe_ring_base)
++#define HAL_REO2PPE_RING_HP			0x00003090
++#define HAL_REO2PPE_RING_MAX_SIZE		0x000fffff
++#define HAL_REO2PPE_DEST_INFO(hal)	((hal)->regs->reo2ppe_dest_info)
++#define HAL_REO2PPE_DEST_INFO_VALUE		0x00002000
++
++#define HAL_WBM2SW_DS_RING_NUM			6
++#define HAL_WBM2SW_DS_RBM_ID			11
++#define HAL_TCL_DS_RBM_MAPPING_OFFSET		0x00000088
++#define HAL_TCL_DS_RBM_MAPPING_SHIFT		28
++
+ /* WBM Idle R0 address */
+ #define HAL_WBM_IDLE_LINK_RING_BASE_LSB(hal) \
+ 	((hal)->regs->wbm_idle_ring_base_lsb)
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hal_desc.h
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hal_desc.h
+@@ -2671,6 +2671,12 @@
+ struct hal_tcl_entrance_from_ppe_ring {
+ 	__le32 buffer_addr;
+ 	__le32 info0;
++	__le32 opaque_lo;
++	__le32 opaque_hi;
++	__le32 info1;
++	__le32 info2;
++	__le32 info3;
++	__le32 info4;
+ } __packed;
+ 
+ #define HAL_MON_DEST_COOKIE_BUF_ID      GENMASK(17, 0)
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hal_qcn9274.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hal_qcn9274.c
+@@ -174,7 +174,7 @@
+ 		.start_ring_id = HAL_SRNG_RING_ID_PPE2TCL1,
+ 		.max_rings = 1,
+ 		.entry_size = sizeof(struct hal_tcl_entrance_from_ppe_ring) >> 2,
+-		.mac_type = ATH12K_HAL_SRNG_PMAC,
++		.mac_type = ATH12K_HAL_SRNG_UMAC,
+ 		.ring_dir = HAL_SRNG_DIR_SRC,
+ 		.max_size = HAL_SW2TCL1_RING_BASE_MSB_RING_SIZE,
+ 	},
+@@ -182,10 +182,18 @@
+ 		.start_ring_id = HAL_SRNG_RING_ID_WBM_PPE_RELEASE,
+ 		.max_rings = 1,
+ 		.entry_size = sizeof(struct hal_wbm_release_ring) >> 2,
+-		.mac_type = ATH12K_HAL_SRNG_PMAC,
++		.mac_type = ATH12K_HAL_SRNG_UMAC,
+ 		.ring_dir = HAL_SRNG_DIR_SRC,
+ 		.max_size = HAL_WBM2PPE_RELEASE_RING_BASE_MSB_RING_SIZE,
+ 	},
++	[HAL_REO2PPE] = {
++		.start_ring_id = HAL_SRNG_RING_ID_REO2PPE,
++		.max_rings = 1,
++		.entry_size = sizeof(struct hal_reo_dest_ring) >> 2,
++		.mac_type = ATH12K_HAL_SRNG_UMAC,
++		.ring_dir = HAL_SRNG_DIR_DST,
++		.max_size = HAL_REO2PPE_RING_MAX_SIZE,
++	},
+ 	[HAL_TX_MONITOR_BUF] = {
+ 		.start_ring_id = HAL_SRNG_RING_ID_WMAC1_SW2TXMON_BUF0,
+ 		.max_rings = 1,
+@@ -289,6 +297,7 @@
+ 
+ 	/* REO status ring address */
+ 	.reo_status_ring_base = 0x00000a84,
++	.reo2ppe_ring_base = 0x0000091c,
+ 
+ 	/* CE base address */
+ 	.umac_ce0_src_reg_base = 0x01b80000,
+@@ -384,6 +393,8 @@
+ 
+ 	/* REO status ring address */
+ 	.reo_status_ring_base = 0x00000aa0,
++	.reo2ppe_ring_base = 0x00000938,
++	.reo2ppe_dest_info = 0x00000cf0,
+ 
+ 	/* CE base address */
+ 	.umac_ce0_src_reg_base = 0x01b80000,
+@@ -422,6 +433,8 @@
+ 	.reo1_sw_cookie_cfg1 = 0x00000070,
+ 	.reo1_qdesc_lut_base0 = 0x00000074,
+ 	.reo1_qdesc_lut_base1 = 0x00000078,
++	.reo1_qdesc_addr = 0x0000007c,
++	.reo1_qdesc_max_peerid = 0x00000088,
+ 	.reo1_ring_base_lsb = 0x00000500,
+ 	.reo1_ring_base_msb = 0x00000504,
+ 	.reo1_ring_id = 0x00000508,
+@@ -1011,6 +1024,10 @@
+ 	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO_STATUS_RING_BASE_LSB(hal);
+ 	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO_STATUS_HP;
+ 
++	s = &hal->srng_config[HAL_REO2PPE];
++	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO2PPE_RING_BASE_LSB(hal);
++	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO2PPE_RING_HP;
++
+ 	s = &hal->srng_config[HAL_TCL_DATA];
+ 	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_TCL_REG + HAL_TCL1_RING_BASE_LSB(hal);
+ 	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_TCL_REG + HAL_TCL1_RING_HP;

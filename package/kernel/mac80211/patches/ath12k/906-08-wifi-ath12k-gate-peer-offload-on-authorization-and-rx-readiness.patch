@@ -1,0 +1,235 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Fri, 01 Jan 2027 21:27:49 +0800
+Subject: [PATCH] wifi: ath12k: gate peer offload on authorization and RX readiness
+
+Resolve per-peer routes and defer HW1 activation until a three-address
+frame confirms the peer can use the offloaded path.
+
+Link: https://android.googlesource.com/kernel/msm-modules/wlan-fw-api/+/9ab723333db68e4552672f9e2a5cc6f8e4027894/hw/qcn9224/
+Original-commit: dfa0345057d5ef5dd7670544b833d3a5f92f62c0
+Link: https://github.com/VIKINGYFY/immortalwrt/issues/247
+
+Split from:
+  906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch
+    [PATCH] wifi: ath12k: track Direct Switch peer and VAP ownership
+  928-ath12k-wait-for-three-address-RX-before-HW1-Direct-Switch.patch
+    [PATCH] wifi: ath12k: wait for three-address RX before HW1 Direct Switch
+  938-ath12k-steer-shared-AP-downlink-by-station-and-MLD.patch
+    [PATCH] wifi: ath12k: steer shared AP downlink by station and MLD
+  939-ath12k-route-authorized-MLD-uplink-through-Direct-Switch.patch
+    [PATCH] wifi: ath12k: route authorized MLD uplink through Direct Switch
+
+Merged from:
+  906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch
+    [PATCH] wifi: ath12k: track Direct Switch peer and VAP ownership
+  928-ath12k-wait-for-three-address-RX-before-HW1-Direct-Switch.patch
+    [PATCH] wifi: ath12k: wait for three-address RX before HW1 Direct Switch
+  938-ath12k-steer-shared-AP-downlink-by-station-and-MLD.patch
+    [PATCH] wifi: ath12k: steer shared AP downlink by station and MLD
+  939-ath12k-route-authorized-MLD-uplink-through-Direct-Switch.patch
+    [PATCH] wifi: ath12k: route authorized MLD uplink through Direct Switch
+
+Previous sources (906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch):
+  Merged from:
+    906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch - wifi: ath12k: track Direct Switch peer and VAP ownership
+    917-ath12k-keep-ap-vlan-peers-on-the-host-path.patch - wifi: ath12k: keep AP VLAN peers on the host path
+  Previous merged from (906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch):
+    906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch - wifi: ath12k: track Direct Switch peer and VAP ownership
+    916-ath12k-keep-four-address-peers-on-CPU-path.patch - wifi: ath12k: keep four-address peers on the CPU path
+  Previous split from (906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch):
+    906-ath12k-native-ppe-direct-switch.patch - wifi: ath12k: implement native PPE Direct Switch DMA and buffer ownership
+  Previous merged from (906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch):
+    906-01-wifi-ath12k-add-native-PPE-direct-switch.patch
+    906-02-wifi-ath12k-fix-IPQ5332-REO-register-offsets.patch
+    906-03-wifi-ath12k-batch-native-Direct-Switch-RX-recycling.patch
+    906-04-wifi-ath12k-amortize-native-Direct-Switch-TX-polls.patch
+    906-05-wifi-ath12k-notify-PPE-on-DS-buffer-returns.patch
+    906-06-wifi-ath12k-auto-enable-supported-native-Direct-Switch.patch
+    906-07-wifi-ath12k-use-revision-specific-DS-registers.patch
+    907-01-wifi-ath12k-coordinate-mixed-bus-group-shutdown.patch
+    907-02-wifi-ath12k-protect-recovery-tables-and-link-cleanup.patch
+    907-03-wifi-ath12k-repair-legacy-HW1-Direct-Switch-metadata.patch
+    907-04-wifi-ath12k-separate-DS-control-and-DMA-stop-errors.patch
+    907-05-wifi-ath12k-bound-and-index-legacy-DS-source-repair.patch
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
+@@ -1238,3 +1238,176 @@
+ 	}
+ 	return ret;
+ }
++
++static int ath12k_ds_peer_update(struct ath12k *ar,
++				 struct ath12k_link_vif *arvif,
++				 struct ath12k_link_sta *arsta, bool authorized)
++{
++	struct ath12k_sta *ahsta = arsta->ahsta;
++	struct ieee80211_sta *sta = ath12k_ahsta_to_sta(ahsta);
++	struct ath12k_ds_peer *peer;
++	struct ath12k_ds *ds;
++	struct wireless_dev *wdev;
++	enum ath12k_ds_fallback fallback;
++	bool direct;
++	int port, ret = 0;
++
++	if (arvif->ahvif->vif->type != NL80211_IFTYPE_AP)
++		return 0;
++	/* MLO RX admission waits for the primary peer and its AST map. */
++	ds = ath12k_ab_to_dp(ar->ab)->ds;
++	if (!ds)
++		return 0;
++	lockdep_assert_wiphy(ar->ah->hw->wiphy);
++	fallback = sta->mlo ? ATH12K_DS_FALLBACK_MLO :
++		   ahsta->enable_4addr ? ATH12K_DS_FALLBACK_4ADDR :
++		   ahsta->ap_vlan ? ATH12K_DS_FALLBACK_AP_VLAN :
++		   ATH12K_DS_FALLBACK_NONE;
++	mutex_lock(&ds->control_lock);
++	if (ds->stopped || ds->faulted)
++		goto unlock;
++	list_for_each_entry(peer, &ds->peers, list)
++		if (peer->ar == ar && peer->vif == arvif->ahvif &&
++		    peer->vdev == arvif->vdev_id &&
++		    ether_addr_equal(peer->addr, arsta->addr)) {
++			peer->authorized |= authorized;
++			/* Native DS delivers through the parent AP netdevice.
++			 * Return the VAP to CPU before withdrawing a peer route
++			 * which cannot preserve its VLAN or four-address state.
++			 */
++			if (peer->fallback != fallback && fallback)
++				ds->fallback_events[fallback]++;
++			WRITE_ONCE(peer->fallback, fallback);
++			if (fallback) {
++				ret = ath12k_ds_peer_cpu(ds, peer);
++				goto unlock;
++			}
++			if (authorized && !peer->enabled) {
++				port = ath12k_ds_bind_vif(ds, arvif);
++				if (port < 0) {
++					ret = port;
++					goto peer_fault;
++				}
++				ret = ath12k_wmi_config_peer_ds(ar, arsta->addr,
++								arvif->vdev_id, port, true);
++				if (ret)
++					goto peer_fault;
++				WRITE_ONCE(peer->enabled, true);
++			}
++			direct = ath12k_ds_vif_can_direct(ds, arvif->ahvif);
++			ret = ath12k_ds_route_vif(ds, arvif->ahvif, direct);
++			goto publish;
++		}
++	wdev = ieee80211_vif_to_wdev(arvif->ahvif->vif);
++	if (!wdev || !wdev->netdev) {
++		ret = -ENODEV;
++		goto fault;
++	}
++	peer = kzalloc(sizeof(*peer), GFP_KERNEL);
++	if (!peer) {
++		ret = -ENOMEM;
++		goto fault;
++	}
++	peer->ar = ar;
++	peer->vdev = arvif->vdev_id;
++	peer->vif = arvif->ahvif;
++	peer->dev = wdev->netdev;
++	peer->fallback = fallback;
++	peer->authorized = authorized;
++	peer->mlo = sta->mlo;
++	ether_addr_copy(peer->addr, arsta->addr);
++	ether_addr_copy(peer->tx_addr, sta->addr);
++	dev_hold(peer->dev);
++	spin_lock_bh(&ds->peer_lock);
++	list_add_tail(&peer->list, &ds->peers);
++	hash_add(ds->peer_vps, &peer->hash, ether_addr_to_u64(peer->tx_addr));
++	spin_unlock_bh(&ds->peer_lock);
++	if (fallback) {
++		ds->fallback_events[fallback]++;
++		ret = ath12k_ds_route_vif(ds, arvif->ahvif, false);
++		goto unlock;
++	}
++	port = ath12k_ds_bind_vif(ds, arvif);
++	if (port < 0) {
++		ret = port;
++		goto peer_fault;
++	}
++	direct = authorized || ar->ab->hw_rev != ATH12K_HW_QCN9274_HW10;
++	ret = ath12k_wmi_config_peer_ds(ar, arsta->addr, arvif->vdev_id, port, direct);
++	if (ret)
++		goto peer_fault;
++	WRITE_ONCE(peer->enabled, direct);
++	ret = ath12k_ds_route_vif(ds, arvif->ahvif,
++				  ath12k_ds_vif_can_direct(ds, arvif->ahvif));
++publish:
++	if (!ret) {
++		if (peer->authorized && peer->enabled && !peer->fallback &&
++		    hweight16(arvif->ahvif->vif->valid_links) > 1)
++			ret = ath12k_ds_peer_tx(ds, peer, arvif, true);
++		goto unlock;
++	}
++peer_fault:
++	ath12k_ds_peer_cpu(ds, peer);
++	peer->fallback = ATH12K_DS_FALLBACK_CONTROL;
++	ds->fallback_events[ATH12K_DS_FALLBACK_CONTROL]++;
++fault:
++	ath12k_ds_fault(ds);
++unlock:
++	mutex_unlock(&ds->control_lock);
++	return ret;
++}
++
++static void ath12k_ds_authorize_work(struct wiphy *wiphy, struct wiphy_work *wk)
++{
++	struct ath12k_sta *ahsta = container_of(wk, struct ath12k_sta, ds_work);
++	struct ath12k_link_sta *arsta = &ahsta->deflink;
++	struct ath12k_link_vif *arvif = arsta->arvif;
++	int ret;
++
++	lockdep_assert_wiphy(wiphy);
++	if (!arvif || !arvif->ar || ahsta->state != IEEE80211_STA_AUTHORIZED ||
++	    ahsta->enable_4addr || ahsta->ap_vlan)
++		return;
++
++	ret = ath12k_ds_peer_update(arvif->ar, arvif, arsta, true);
++	if (ret)
++		ath12k_warn(arvif->ar->ab, "Direct Switch RX admission failed: %d\n", ret);
++}
++
++/* A WDS station can complete authorization before its first four-address
++ * frame causes hostapd to move it to an AP VLAN. Keep HW1 on the host
++ * path until we have positive evidence for a normal station.
++ */
++static void ath12k_ds_wait_rx(struct ath12k *ar, struct ath12k_link_sta *arsta,
++			      bool wait)
++{
++	struct ath12k_dp *dp = ath12k_ab_to_dp(ar->ab);
++	struct ath12k_sta *ahsta = arsta->ahsta;
++	struct wiphy *wiphy = ar->ah->hw->wiphy;
++	struct ath12k_dp_link_peer *link;
++
++	lockdep_assert_wiphy(wiphy);
++	if (wait && !ahsta->ds_work.func)
++		wiphy_work_init(&ahsta->ds_work, ath12k_ds_authorize_work);
++	if (!ahsta->ds_work.func)
++		return;
++
++	spin_lock_bh(&dp->dp_lock);
++	link = ath12k_dp_link_peer_find_by_addr(dp, arsta->addr);
++	if (link && link->dp_peer && link->sta == ath12k_ahsta_to_sta(ahsta))
++		WRITE_ONCE(link->dp_peer->ds_wait_rx, wait);
++	spin_unlock_bh(&dp->dp_lock);
++	if (!wait)
++		wiphy_work_cancel(wiphy, &ahsta->ds_work);
++}
++
++int ath12k_wifi7_ds_peer_setup(struct ath12k *ar, struct ath12k_link_vif *arvif,
++			       struct ath12k_link_sta *arsta)
++{
++	if (!ath12k_wifi7_ds_hw1_compat(ar->ab) &&
++	    !arsta->ahsta->enable_4addr && !arsta->ahsta->ap_vlan)
++		return 0;
++	if (arsta->ahsta->ap_vlan || arsta->ahsta->enable_4addr)
++		ath12k_ds_wait_rx(ar, arsta, false);
++	return ath12k_ds_peer_update(ar, arvif, arsta, false);
++}

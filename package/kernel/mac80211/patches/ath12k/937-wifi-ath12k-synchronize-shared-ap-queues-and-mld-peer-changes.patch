@@ -1,0 +1,165 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Fri, 01 Jan 2027 21:27:49 +0800
+Subject: [PATCH] wifi: ath12k: synchronize shared AP queues and MLD peer changes
+
+Return the shared virtual port to the host queue before adding a second
+AP link. Notify Direct Switch of primary peer mapping and authorization
+changes so it can publish downlink destinations and update MLD uplinks
+together.
+
+Link: https://github.com/VIKINGYFY/immortalwrt/issues/247
+
+Split from:
+  937-ath12k-keep-multi-link-AP-downlink-on-the-CPU-queue.patch
+    [PATCH] wifi: ath12k: keep multi-link AP downlink on the CPU queue
+  938-ath12k-steer-shared-AP-downlink-by-station-and-MLD.patch
+    [PATCH] wifi: ath12k: steer shared AP downlink by station and MLD
+  939-ath12k-route-authorized-MLD-uplink-through-Direct-Switch.patch
+    [PATCH] wifi: ath12k: route authorized MLD uplink through Direct Switch
+
+Merged from:
+  937-ath12k-keep-multi-link-AP-downlink-on-the-CPU-queue.patch
+    [PATCH] wifi: ath12k: keep multi-link AP downlink on the CPU queue
+  938-ath12k-steer-shared-AP-downlink-by-station-and-MLD.patch
+    [PATCH] wifi: ath12k: steer shared AP downlink by station and MLD
+  939-ath12k-route-authorized-MLD-uplink-through-Direct-Switch.patch
+    [PATCH] wifi: ath12k: route authorized MLD uplink through Direct Switch
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/dp.h
++++ b/drivers/net/wireless/ath/ath12k/dp.h
+@@ -401,6 +401,7 @@
+ 			     struct ath12k_link_sta *arsta);
+ 	int (*ds_sta_state)(struct ath12k *ar, struct ath12k_link_vif *arvif,
+ 			    struct ath12k_link_sta *arsta, bool enable);
++	int (*ds_vif_to_cpu)(struct ath12k_link_vif *arvif);
+ 	void (*ds_vif_remove)(struct ath12k_link_vif *arvif, bool before, bool deleted);
+ 	int (*service_srng)(struct ath12k_dp *dp,
+ 			    struct ath12k_ext_irq_grp *irq_grp,
+--- a/drivers/net/wireless/ath/ath12k/dp_peer.c
++++ b/drivers/net/wireless/ath/ath12k/dp_peer.c
+@@ -127,6 +127,18 @@
+ 	return NULL;
+ }
+ 
++static void ath12k_dp_ds_mld_map(struct ath12k_dp_link_peer *peer, bool mapped)
++{
++	struct ath12k_sta *ahsta;
++
++	lockdep_assert_held(&peer->dp->dp_lock);
++	peer->ds_mld_mapped = mapped;
++	if (!peer->ds_mld_watch || !peer->sta)
++		return;
++	ahsta = ath12k_sta_to_ahsta(peer->sta);
++	wiphy_work_queue(ahsta->ahvif->ah->hw->wiphy, &ahsta->ds_work);
++}
++
+ void ath12k_dp_link_peer_unmap_event(struct ath12k_base *ab, u16 peer_id)
+ {
+ 	struct ath12k_dp_link_peer *peer;
+@@ -144,6 +156,8 @@
+ 	ath12k_dbg(ab, ATH12K_DBG_DP_HTT, "htt peer unmap vdev %d peer %pM id %d\n",
+ 		   peer->vdev_id, peer->addr, peer_id);
+ 
++	if (peer->ds_mld_watch)
++		ath12k_dp_ds_mld_map(peer, false);
+ 	ath12k_dp_link_peer_free(dp, peer);
+ 	wake_up(&ab->peer_mapping_wq);
+ 
+@@ -871,6 +885,7 @@
+ 	}
+ 	mlo_link_peer->ast_hash = ast_hash;
+ 	mlo_link_peer->hw_peer_id = hw_peer_id;
++	ath12k_dp_ds_mld_map(mlo_link_peer, true);
+ 	spin_unlock_bh(&dp->dp_lock);
+ 
+ 	return 0;
+@@ -883,8 +898,10 @@
+ 
+ 	guard(spinlock_bh)(&dp->dp_lock);
+ 	peer = ath12k_dp_link_peer_find_by_ml_id(dp, peer_id);
+-	if (peer)
++	if (peer) {
++		ath12k_dp_ds_mld_map(peer, false);
+ 		ath12k_dbg(ab, ATH12K_DBG_DP_HTT,
+ 			   "htt mlo peer unmap peer %pM id %u\n",
+ 			   peer->ml_addr, peer_id);
++	}
+ }
+--- a/drivers/net/wireless/ath/ath12k/dp_peer.h
++++ b/drivers/net/wireless/ath/ath12k/dp_peer.h
+@@ -97,6 +97,9 @@
+ 
+ 	/* To ensure only certain work related to dp is done once */
+ 	bool primary_link;
++	/* HTT address-table state and work admission under dp_lock. */
++	bool ds_mld_mapped;
++	bool ds_mld_watch;
+ 
+ 	/* for reference to ath12k_link_sta */
+ 	u8 link_id;
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -4406,6 +4406,25 @@
+ 			   "mac vif link changed for MLD %pM old_links 0x%x new_links 0x%x\n",
+ 			   vif->addr, old_links, new_links);
+ 
++	/* A single-link AP may already be using a direct TX queue.
++	 * Withdraw it before another radio can use the same netdev.
++	 */
++	if (vif->type == NL80211_IFTYPE_AP && hweight16(old_links) == 1 &&
++	    hweight16(new_links) > 1) {
++		struct ath12k_dp *dp;
++		int ret;
++
++		arvif = wiphy_dereference(hw->wiphy, ahvif->link[__ffs(old_links)]);
++		if (arvif && arvif->ar) {
++			dp = ath12k_ab_to_dp(arvif->ar->ab);
++			if (dp->ops->ds_vif_to_cpu) {
++				ret = dp->ops->ds_vif_to_cpu(arvif);
++				if (ret)
++					return ret;
++			}
++		}
++	}
++
+ 	for_each_set_bit(link_id, &to_add, IEEE80211_MLD_MAX_NUM_LINKS) {
+ 		arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
+ 		/* mac80211 wants to add link but driver already has the
+@@ -8457,6 +8476,25 @@
+ 	if (!sta->valid_links)
+ 		return -EINVAL;
+ 
++	/* A removed link loses its own RX route. Losing the primary also
++	 * withdraws the shared MLD destination and all partner RX routes.
++	 */
++	if (sta->mlo && vif->type == NL80211_IFTYPE_AP &&
++	    ahsta->state == IEEE80211_STA_AUTHORIZED) {
++		valid_links = old_links & ~new_links;
++		for_each_set_bit(link_id, &valid_links, IEEE80211_MLD_MAX_NUM_LINKS) {
++			struct ath12k_dp *dp;
++
++			arsta = wiphy_dereference(hw->wiphy, ahsta->link[link_id]);
++			if (!arsta || !arsta->arvif || !arsta->arvif->ar)
++				continue;
++			arvif = arsta->arvif;
++			dp = ath12k_ab_to_dp(arvif->ar->ab);
++			if (dp->ops->ds_sta_state)
++				dp->ops->ds_sta_state(arvif->ar, arvif, arsta, false);
++		}
++	}
++
+ 	/* Firmware does not support removal of one of link stas. All sta
+ 	 * would be removed during ML STA delete in sta_state(), hence link
+ 	 * sta removal is not handled here.
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp.c
+@@ -164,6 +164,7 @@
+ 	.ds_quarantine = ath12k_wifi7_ds_quarantine,
+ 	.ds_peer_setup = ath12k_wifi7_ds_peer_setup,
+ 	.ds_sta_state = ath12k_wifi7_ds_sta_state,
++	.ds_vif_to_cpu = ath12k_wifi7_ds_vif_to_cpu,
+ 	.ds_vif_remove = ath12k_wifi7_ds_vif_remove,
+ 	.service_srng = ath12k_wifi7_dp_service_srng,
+ 	.tx_get_vdev_bank_config = ath12k_wifi7_dp_tx_get_vdev_bank_config,

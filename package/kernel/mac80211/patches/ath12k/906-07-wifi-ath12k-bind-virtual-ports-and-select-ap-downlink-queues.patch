@@ -1,0 +1,338 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Fri, 01 Jan 2027 21:27:49 +0800
+Subject: [PATCH] wifi: ath12k: bind virtual ports and select AP downlink queues
+
+Keep control frames with the owning interface. Withdraw dedicated
+routing when an AP gains another link. Leave the shared VP on its host
+queue and publish eligible per-station destinations to the PPE.
+
+Link: https://android.googlesource.com/kernel/msm-modules/wlan-fw-api/+/9ab723333db68e4552672f9e2a5cc6f8e4027894/hw/qcn9224/
+Original-commit: dfa0345057d5ef5dd7670544b833d3a5f92f62c0
+Link: https://github.com/VIKINGYFY/immortalwrt/issues/247
+
+Split from:
+  906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch
+    [PATCH] wifi: ath12k: track Direct Switch peer and VAP ownership
+  906-05-ath12k-quiesce-and-release-Direct-Switch-resources.patch
+    [PATCH] wifi: ath12k: gate HW1 raw RX and quiesce Direct Switch resources
+  937-ath12k-keep-multi-link-AP-downlink-on-the-CPU-queue.patch
+    [PATCH] wifi: ath12k: keep multi-link AP downlink on the CPU queue
+  938-ath12k-steer-shared-AP-downlink-by-station-and-MLD.patch
+    [PATCH] wifi: ath12k: steer shared AP downlink by station and MLD
+  939-ath12k-route-authorized-MLD-uplink-through-Direct-Switch.patch
+    [PATCH] wifi: ath12k: route authorized MLD uplink through Direct Switch
+
+Merged from:
+  906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch
+    [PATCH] wifi: ath12k: track Direct Switch peer and VAP ownership
+  906-05-ath12k-quiesce-and-release-Direct-Switch-resources.patch
+    [PATCH] wifi: ath12k: gate HW1 raw RX and quiesce Direct Switch resources
+  937-ath12k-keep-multi-link-AP-downlink-on-the-CPU-queue.patch
+    [PATCH] wifi: ath12k: keep multi-link AP downlink on the CPU queue
+  938-ath12k-steer-shared-AP-downlink-by-station-and-MLD.patch
+    [PATCH] wifi: ath12k: steer shared AP downlink by station and MLD
+  939-ath12k-route-authorized-MLD-uplink-through-Direct-Switch.patch
+    [PATCH] wifi: ath12k: route authorized MLD uplink through Direct Switch
+
+Previous sources (906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch):
+  Merged from:
+    906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch - wifi: ath12k: track Direct Switch peer and VAP ownership
+    917-ath12k-keep-ap-vlan-peers-on-the-host-path.patch - wifi: ath12k: keep AP VLAN peers on the host path
+  Previous merged from (906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch):
+    906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch - wifi: ath12k: track Direct Switch peer and VAP ownership
+    916-ath12k-keep-four-address-peers-on-CPU-path.patch - wifi: ath12k: keep four-address peers on the CPU path
+  Previous split from (906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch):
+    906-ath12k-native-ppe-direct-switch.patch - wifi: ath12k: implement native PPE Direct Switch DMA and buffer ownership
+  Previous merged from (906-04-ath12k-track-Direct-Switch-peers-and-VAPs.patch):
+    906-01-wifi-ath12k-add-native-PPE-direct-switch.patch
+    906-02-wifi-ath12k-fix-IPQ5332-REO-register-offsets.patch
+    906-03-wifi-ath12k-batch-native-Direct-Switch-RX-recycling.patch
+    906-04-wifi-ath12k-amortize-native-Direct-Switch-TX-polls.patch
+    906-05-wifi-ath12k-notify-PPE-on-DS-buffer-returns.patch
+    906-06-wifi-ath12k-auto-enable-supported-native-Direct-Switch.patch
+    906-07-wifi-ath12k-use-revision-specific-DS-registers.patch
+    907-01-wifi-ath12k-coordinate-mixed-bus-group-shutdown.patch
+    907-02-wifi-ath12k-protect-recovery-tables-and-link-cleanup.patch
+    907-03-wifi-ath12k-repair-legacy-HW1-Direct-Switch-metadata.patch
+    907-04-wifi-ath12k-separate-DS-control-and-DMA-stop-errors.patch
+    907-05-wifi-ath12k-bound-and-index-legacy-DS-source-repair.patch
+
+Previous sources (906-05-ath12k-quiesce-and-release-Direct-Switch-resources.patch):
+  Previous merged from (906-05-ath12k-quiesce-and-release-Direct-Switch-resources.patch):
+    906-05-ath12k-quiesce-and-release-Direct-Switch-resources.patch - wifi: ath12k: quiesce and release Direct Switch resources
+    918-ath12k-deliver-Direct-Switch-EAPOL-to-control-port.patch - wifi: ath12k: deliver Direct Switch EAPOL to the control port
+  Previous split from (906-05-ath12k-quiesce-and-release-Direct-Switch-resources.patch):
+    906-ath12k-native-ppe-direct-switch.patch - wifi: ath12k: implement native PPE Direct Switch DMA and buffer ownership
+  Previous merged from (906-05-ath12k-quiesce-and-release-Direct-Switch-resources.patch):
+    906-01-wifi-ath12k-add-native-PPE-direct-switch.patch
+    906-02-wifi-ath12k-fix-IPQ5332-REO-register-offsets.patch
+    906-03-wifi-ath12k-batch-native-Direct-Switch-RX-recycling.patch
+    906-04-wifi-ath12k-amortize-native-Direct-Switch-TX-polls.patch
+    906-05-wifi-ath12k-notify-PPE-on-DS-buffer-returns.patch
+    906-06-wifi-ath12k-auto-enable-supported-native-Direct-Switch.patch
+    906-07-wifi-ath12k-use-revision-specific-DS-registers.patch
+    907-01-wifi-ath12k-coordinate-mixed-bus-group-shutdown.patch
+    907-02-wifi-ath12k-protect-recovery-tables-and-link-cleanup.patch
+    907-03-wifi-ath12k-repair-legacy-HW1-Direct-Switch-metadata.patch
+    907-04-wifi-ath12k-separate-DS-control-and-DMA-stop-errors.patch
+    907-05-wifi-ath12k-bound-and-index-legacy-DS-source-repair.patch
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
+@@ -987,3 +987,254 @@
+ 		ath12k_ds_fault(ds);
+ 	return ret;
+ }
++
++/* DS RX bypasses mac80211. Keep encrypted EAPOL on the owning AP's
++ * nl80211 control port before the bridge can consume it.
++ */
++static unsigned int ath12k_ds_control_rx(void *priv, struct sk_buff *skb,
++				       const struct nf_hook_state *state)
++{
++	struct ath12k_ds *ds = priv;
++	struct net_device *dev = state->in;
++	struct ath12k_ds_peer *peer;
++	const struct ethhdr *eth;
++	bool authorized = false;
++	int mac_len;
++
++	if (skb->protocol != cpu_to_be16(ETH_P_PAE) ||
++	    !dev || !dev->ieee80211_ptr || READ_ONCE(ds->stopped) ||
++	    READ_ONCE(ds->faulted) || !skb_mac_header_was_set(skb))
++		return NF_ACCEPT;
++	mac_len = skb->data - skb_mac_header(skb);
++	if (mac_len < ETH_HLEN || (unsigned int)mac_len > skb_headroom(skb))
++		return NF_ACCEPT;
++	eth = eth_hdr(skb);
++	if (!ether_addr_equal(eth->h_dest, dev->dev_addr))
++		return NF_ACCEPT;
++
++	spin_lock_bh(&ds->peer_lock);
++	hash_for_each_possible(ds->peer_vps, peer, hash,
++			       ether_addr_to_u64(eth->h_source)) {
++		if (peer->dev == dev && READ_ONCE(peer->enabled) &&
++		    READ_ONCE(peer->authorized) &&
++		    ether_addr_equal(peer->tx_addr, eth->h_source)) {
++			authorized = true;
++			break;
++		}
++	}
++	spin_unlock_bh(&ds->peer_lock);
++	if (!authorized || !cfg80211_rx_control_port(dev, skb, false, -1))
++		return NF_ACCEPT;
++
++	atomic64_inc(&ds->control_rx);
++	dev_kfree_skb_any(skb);
++	return NF_STOLEN;
++}
++
++static void ath12k_ds_control_unregister(struct ath12k_ds_vp *vp)
++{
++	if (!vp->control_registered)
++		return;
++	nf_unregister_net_hook(dev_net(vp->dev), &vp->control_hook);
++	synchronize_net();
++	vp->control_registered = false;
++}
++
++static int ath12k_ds_bind_vif(struct ath12k_ds *ds, struct ath12k_link_vif *arvif)
++{
++	struct ath12k_vif *vif = arvif->ahvif;
++	struct wireless_dev *wdev = ieee80211_vif_to_wdev(vif->vif);
++	struct ath12k_ds_vp *vp;
++	u32 config, bank_config;
++	int i, ret, bank, port;
++
++	for (i = 0; i < ATH12K_DS_VP_COUNT; i++)
++		if (ds->vps[i].vif == vif)
++			return ds->vps[i].closing ? -ESHUTDOWN : ds->vps[i].port;
++	for (i = 0; i < ATH12K_DS_VP_COUNT; i++)
++		if (!ds->vps[i].reserved)
++			break;
++	if (i == ATH12K_DS_VP_COUNT || !wdev || !wdev->netdev)
++		return -ENOSPC;
++	ret = ath12k_ds_start(ds);
++	if (ret)
++		return ret;
++	bank_config = ds->dp->ops->tx_get_vdev_bank_config(ds->dp->ab, arvif);
++	bank_config &= ~(HAL_TX_BANK_CONFIG_ENCAP_TYPE |
++			 HAL_TX_BANK_CONFIG_VDEV_ID_CHECK_EN |
++			 HAL_TX_BANK_CONFIG_PMAC_ID);
++	bank_config |= FIELD_PREP(HAL_TX_BANK_CONFIG_ENCAP_TYPE,
++				  HAL_TCL_ENCAP_TYPE_ETHERNET);
++	/* The native bank resolves the destination through the peer AST. */
++	bank_config |= FIELD_PREP(HAL_TX_BANK_CONFIG_PMAC_ID, 3);
++	bank = ath12k_dp_tx_get_bank_config(ds->dp, bank_config);
++	if (bank < 0)
++		return -ENOSPC;
++	port = qcom_ppe_ds_vp_alloc(ds->handle, wdev->netdev);
++	if (port < 0) {
++		ath12k_dp_tx_put_bank_profile(ds->dp, bank);
++		return port;
++	}
++	config = FIELD_PREP(GENMASK(7, 0), port) |
++		 FIELD_PREP(GENMASK(9, 8), 3) |
++		 FIELD_PREP(GENMASK(15, 10), bank) |
++		 FIELD_PREP(GENMASK(23, 16), arvif->vdev_id);
++	ath12k_hif_write32(ds->dp->ab, ATH12K_DS_VP_TABLE + i * 4, config);
++	/* Finish the WLAN table write before PPE can publish a descriptor. */
++	ath12k_hif_read32(ds->dp->ab, ATH12K_DS_VP_TABLE + i * 4);
++	/* Publish direct delivery only after all tracked peer submissions. */
++	vp = &ds->vps[i];
++	vp->reserved = true;
++	vp->vif = vif;
++	vp->dev = wdev->netdev;
++	dev_hold(vp->dev);
++	vp->port = port;
++	vp->bank = bank;
++	vp->control_hook.hook = ath12k_ds_control_rx;
++	vp->control_hook.priv = ds;
++	vp->control_hook.pf = NFPROTO_NETDEV;
++	vp->control_hook.hooknum = NF_NETDEV_INGRESS;
++	vp->control_hook.dev = vp->dev;
++	vp->control_hook.priority = INT_MIN;
++	ret = nf_register_net_hook(dev_net(vp->dev), &vp->control_hook);
++	if (ret)
++		return ret;
++	vp->control_registered = true;
++	return port;
++}
++
++/* control_lock held. Queue selection belongs to the netdev, not a peer. */
++static int ath12k_ds_route_vif(struct ath12k_ds *ds, struct ath12k_vif *vif,
++			       bool direct)
++{
++	struct ath12k_ds_vp *vp;
++	int i, ret;
++
++	lockdep_assert_held(&ds->control_lock);
++	for (i = 0; i < ATH12K_DS_VP_COUNT; i++) {
++		vp = &ds->vps[i];
++		if (vp->vif != vif || vp->direct == direct)
++			continue;
++		if (direct && (vp->closing || ds->stopped || ds->faulted))
++			return -ESHUTDOWN;
++		ret = qcom_ppe_ds_vp_route(ds->handle, vp->port, direct);
++		if (ret) {
++			ath12k_ds_fault(ds);
++			return ret;
++		}
++		vp->direct = direct;
++		if (direct)
++			ds->route_direct++;
++		else
++			ds->route_cpu++;
++	}
++	return 0;
++}
++
++/* The WMI peer address is link-local. PPE sees the Ethernet destination,
++ * which is the MLD address for a multi-link station. An ineligible peer
++ * never takes ownership of the default VP queue.
++ */
++static int ath12k_ds_peer_tx(struct ath12k_ds *ds, struct ath12k_ds_peer *peer,
++			     struct ath12k_link_vif *arvif, bool direct)
++{
++	int port, ret;
++
++	lockdep_assert_held(&ds->control_lock);
++	if (!!peer->tx_vp == direct)
++		return 0;
++	if (direct) {
++		port = ath12k_ds_bind_vif(ds, arvif);
++		if (port < 0)
++			return port;
++	} else {
++		port = peer->tx_vp;
++	}
++	ret = qcom_ppe_ds_peer_set(ds->handle, port, peer->tx_addr, direct);
++	if (ret) {
++		if (direct)
++			qcom_ppe_ds_peer_set(ds->handle, port, peer->tx_addr, false);
++		return ret;
++	}
++	WRITE_ONCE(peer->tx_vp, direct ? port : 0);
++	return 0;
++}
++
++int ath12k_wifi7_ds_vif_to_cpu(struct ath12k_link_vif *arvif)
++{
++	struct ath12k_ds *ds = ath12k_ab_to_dp(arvif->ar->ab)->ds;
++	struct ath12k_ds_peer *peer;
++	int ret;
++
++	lockdep_assert_wiphy(arvif->ar->ah->hw->wiphy);
++	if (!ds)
++		return 0;
++
++	mutex_lock(&ds->control_lock);
++	ret = ath12k_ds_route_vif(ds, arvif->ahvif, false);
++	if (!ret && !ds->stopped && !ds->faulted)
++		list_for_each_entry(peer, &ds->peers, list) {
++			if (peer->vif != arvif->ahvif || peer->mlo ||
++			    !peer->authorized || !peer->enabled || peer->fallback)
++				continue;
++			if (ath12k_ds_peer_tx(ds, peer, arvif, true))
++				ath12k_warn(ds->dp->ab, "DS peer stays on CPU during link add\n");
++		}
++	mutex_unlock(&ds->control_lock);
++	return ret;
++}
++
++/* Keep CPU delivery while any authorized peer lacks a submitted route. */
++static bool ath12k_ds_vif_can_direct(struct ath12k_ds *ds,
++				     struct ath12k_vif *vif)
++{
++	struct ath12k_ds_peer *peer;
++	bool found = false;
++
++	lockdep_assert_held(&ds->control_lock);
++	lockdep_assert_wiphy(vif->ah->hw->wiphy);
++
++	/* All links of an AP share one netdev and one PPE destination
++	 * queue. Local peers cannot establish exclusive radio ownership.
++	 */
++	if (hweight16(vif->vif->valid_links) > 1)
++		return false;
++
++	list_for_each_entry(peer, &ds->peers, list) {
++		if (peer->vif != vif)
++			continue;
++		found = true;
++		if (peer->mlo || !peer->enabled || !peer->authorized)
++			return false;
++	}
++	return found;
++}
++
++static int ath12k_ds_peer_disable(struct ath12k_ds *ds, struct ath12k_ds_peer *peer)
++{
++	int ret, err;
++
++	err = ath12k_ds_peer_tx(ds, peer, NULL, false);
++	if (!peer->enabled ||
++	    test_bit(ATH12K_FLAG_CRASH_FLUSH, &peer->ar->ab->dev_flags))
++		return err;
++	ret = ath12k_wmi_config_peer_ds(peer->ar, peer->addr, peer->vdev, 0, false);
++	if (!ret)
++		WRITE_ONCE(peer->enabled, false);
++	return ret ?: err;
++}
++
++static int ath12k_ds_peer_cpu(struct ath12k_ds *ds,
++			      struct ath12k_ds_peer *peer)
++{
++	int ret, error;
++
++	ret = ath12k_ds_route_vif(ds, peer->vif, false);
++	error = ath12k_ds_peer_disable(ds, peer);
++	if (error) {
++		ath12k_ds_fault(ds);
++		if (!ret)
++			ret = error;
++	}
++	return ret;
++}
