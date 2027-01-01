@@ -1,0 +1,805 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Fri, 01 Jan 2027 21:28:46 +0800
+Subject: [PATCH] net: ppe: bind PPPoE sessions to resolved uplinks
+
+Resolve the physical path of PPP channels and track session connect,
+reuse and disconnect events together with their L3 resources.
+
+Split from:
+  0507-net-ppe-bind-ipv4-and-ipv6-netfilter-flowtables.patch
+    [PATCH] net: ppe: bind IPv4 and IPv6 netfilter flowtables
+  0509-net-ethernet-qualcomm-ppe-offload-pppoe-flows.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload PPPoE flows
+  0510-net-ethernet-qualcomm-ppe-offload-flows-of-vlan-uplinks.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload flows of VLAN uplinks
+  0520-net-ppe-track-flow-dependencies-and-tunnel-identities.patch
+    [PATCH] net: ppe: track flow dependencies and tunnel identities
+  0630-01-net-ppe-define-per-flow-ownership-and-accounting-state.patch
+    [PATCH] net: ppe: define per-flow ownership and accounting state
+
+Merged from:
+  0507-net-ppe-bind-ipv4-and-ipv6-netfilter-flowtables.patch
+    [PATCH] net: ppe: bind IPv4 and IPv6 netfilter flowtables
+  0509-net-ethernet-qualcomm-ppe-offload-pppoe-flows.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload PPPoE flows
+  0510-net-ethernet-qualcomm-ppe-offload-flows-of-vlan-uplinks.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload flows of VLAN uplinks
+  0520-net-ppe-track-flow-dependencies-and-tunnel-identities.patch
+    [PATCH] net: ppe: track flow dependencies and tunnel identities
+  0630-01-net-ppe-define-per-flow-ownership-and-accounting-state.patch
+    [PATCH] net: ppe: define per-flow ownership and accounting state
+  0630-02-net-ppe-bind-pppoe-sessions-to-physical-uplinks.patch
+    [PATCH] net: ppe: bind PPPoE sessions only on supported uplinks
+
+Previous sources (0507-net-ppe-bind-ipv4-and-ipv6-netfilter-flowtables.patch):
+  Split from:
+    0507-net-ppe-flowtable-lifecycle.patch - [PATCH] net: ethernet: qualcomm: bind diagnose and expire netfilter flowtables
+    0508-net-ethernet-qualcomm-ppe-offload-ipv6-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload IPv6 flows
+  Merged from:
+    0507-net-ppe-flowtable-lifecycle.patch - [PATCH] net: ethernet: qualcomm: bind diagnose and expire netfilter flowtables
+    0508-net-ethernet-qualcomm-ppe-offload-ipv6-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload IPv6 flows
+  Previous sources (0507-net-ppe-flowtable-lifecycle.patch):
+    Previous merged from (0507-net-ppe-flowtable-lifecycle.patch):
+      0507-01-net-ethernet-qualcomm-ppe-offload-netfilter-flowtables.patch
+      0507-02-net-ethernet-qualcomm-ppe-expose-flowtable-diagnostics.patch
+      0507-03-net-ethernet-qualcomm-ppe-bind-netfilter-flowtables.patch
+      0507-04-net-ethernet-qualcomm-ppe-expire-flows-of-link-down-ports.patch
+
+Previous sources (0520-net-ppe-track-flow-dependencies-and-tunnel-identities.patch):
+  Split from:
+    0514-01-net-ppe-tunnel-transactions.patch - [PATCH] net: ethernet: qualcomm: implement tunnel encap and decap transactions
+    0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch - [PATCH] net: ethernet: qualcomm: implement IPIP6 and DS-Lite tunnel rows
+    0514-04-net-ppe-tunnel-underlay-and-lwt.patch - [PATCH] net: ethernet: qualcomm: compose tunnel underlays and LWT routes
+    0518-net-ppe-virtual-port-forwarding.patch - [PATCH] net: ethernet: qualcomm: offload and deliver virtual port flows
+    0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0524-net-ethernet-qualcomm-ppe-configure-ingress-virtual-port-L3.patch - [PATCH] net: ethernet: qualcomm: ppe: configure ingress virtual port L3
+    0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - [PATCH] net: ethernet: qualcomm: ppe: report flow rejection stages
+    0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+  Merged from:
+    0514-01-net-ppe-tunnel-transactions.patch - [PATCH] net: ethernet: qualcomm: implement tunnel encap and decap transactions
+    0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch - [PATCH] net: ethernet: qualcomm: implement IPIP6 and DS-Lite tunnel rows
+    0514-04-net-ppe-tunnel-underlay-and-lwt.patch - [PATCH] net: ethernet: qualcomm: compose tunnel underlays and LWT routes
+    0518-net-ppe-virtual-port-forwarding.patch - [PATCH] net: ethernet: qualcomm: offload and deliver virtual port flows
+    0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0524-net-ethernet-qualcomm-ppe-configure-ingress-virtual-port-L3.patch - [PATCH] net: ethernet: qualcomm: ppe: configure ingress virtual port L3
+    0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - [PATCH] net: ethernet: qualcomm: ppe: report flow rejection stages
+    0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+  Previous sources (0514-01-net-ppe-tunnel-transactions.patch):
+    Merged from:
+      0514-01-net-ethernet-qualcomm-ppe-recognize-tunnel-flow-rules.patch
+      0514-02-net-ethernet-qualcomm-ppe-add-tunnel-decap-transactions.patch
+      0514-03-net-ethernet-qualcomm-ppe-add-tunnel-encap-transactions.patch
+      0514-04-net-ethernet-qualcomm-ppe-add-dedicated-tunnel-ports.patch
+    Based on work by:
+      Kenneth Kasilag <kenneth@kasilag.me>
+  Previous sources (0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch):
+    Merged from:
+      0514-05-net-ethernet-qualcomm-ppe-build-ipip6-tunnel-rows.patch
+      0514-06-net-ethernet-qualcomm-ppe-offload-ds-lite-flows.patch
+    Based on work by:
+      Kenneth Kasilag <kenneth@kasilag.me>
+  Previous sources (0514-04-net-ppe-tunnel-underlay-and-lwt.patch):
+    Merged from:
+      0514-04-net-ppe-tunnel-underlay-and-lwt.patch - net: ethernet: qualcomm: compose tunnel underlays and LWT routes
+      0682-net-ppe-avoid-rtnl-wait-in-tunnel-flow-add.patch - net: ppe: avoid waiting for RTNL during tunnel flow creation
+    Previous merged from (0514-04-net-ppe-tunnel-underlay-and-lwt.patch):
+      0514-08-net-ethernet-qualcomm-ppe-compose-tunnel-underlays.patch
+      0514-09-net-ethernet-qualcomm-ppe-offload-ip6-lwt-tunnels.patch
+  Previous sources (0518-net-ppe-virtual-port-forwarding.patch):
+    Previous merged from (0518-net-ppe-virtual-port-forwarding.patch):
+      0518-01-net-ethernet-qualcomm-ppe-offload-flows-to-virtual-ports.patch
+      0518-02-net-ethernet-qualcomm-ppe-deliver-virtual-port-flows-on-rx.patch
+  Previous sources (0520-net-ppe-virtual-port-redirect-ownership.patch):
+    Previous merged from (0520-net-ppe-virtual-port-redirect-ownership.patch):
+      0520-01-net-ethernet-qualcomm-ppe-intercept-virtual-port-uplink.patch
+      0520-02-net-ethernet-qualcomm-ppe-harden-virtual-port-rx-and-teardown.patch
+  Previous sources (0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch):
+    Original-author: JiaY-shi <shi05275@163.com>
+    Merged from:
+      0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+      0590-net-ethernet-qualcomm-ppe-use-ipq5332-mppe-config.patch - net: ethernet: qualcomm: ppe: use IPQ5332 MPPE config
+  Previous sources (0524-net-ethernet-qualcomm-ppe-configure-ingress-virtual-port-L3.patch):
+    Original-author: JiaY-shi <shi05275@163.com>
+  Previous sources (0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch):
+    Original-author: JiaY-shi <shi05275@163.com>
+    Merged from:
+      0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - net: ethernet: qualcomm: ppe: report flow rejection stages
+      0631-net-ethernet-qualcomm-ppe-label-drop-reason-counters.patch - net: ethernet: qualcomm: label PPE drop reason counters
+  Previous sources (0526-02-net-ppe-dsa-l3-binding.patch):
+    Original-author: Akshay Kakatkar <me@kakatkarakshay.dev>
+    Merged from:
+      0526-02-net-ppe-dsa-l3-binding.patch - net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+      0621-net-ethernet-qualcomm-ppe-support-PPPoE-over-DSA.patch - net: ethernet: qualcomm: ppe: support PPPoE over DSA
+    Previous merged from (0526-02-net-ppe-dsa-l3-binding.patch):
+      0526-02-net-ethernet-qualcomm-ppe-offload-flows-to-dsa-user-ports.patch
+      0526-03-net-ethernet-qualcomm-ppe-write-complete-L3-binding-rows.patch
+    Link: https://github.com/openwrt/openwrt/commit/142104bb90b3d7685b2a96f04f29b76cbd1e5ee9
+
+Previous sources (0630-01-net-ppe-define-per-flow-ownership-and-accounting-state.patch):
+  Original-author: Akshay Kakatkar <me@kakatkarakshay.dev>
+  Split from:
+    0530-net-ethernet-qualcomm-ppe-keep-dsa-tag-on-punted-frames.patch - [PATCH] net: ethernet: qualcomm: ppe: keep the DSA tag on punted frames
+    0612-net-ethernet-qualcomm-ppe-share-identical-next-hops.patch - [PATCH] net: ethernet: qualcomm: ppe: share identical next hops
+    0617-net-ethernet-qualcomm-ppe-report-ipv4-ipv6-flow-counts.patch - [PATCH] net: ethernet: qualcomm: ppe: report IPv4 and IPv6 flow counts
+    0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+    0633-net-ethernet-qualcomm-ppe-model-and-compose-service-and-customer-vlan-tags.patch - [PATCH] net: qualcomm: ppe: compose service and customer VLAN tags
+    0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch - [PATCH] net: ethernet: qualcomm: ppe: harden QCA4B lifecycle
+    0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+    0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - [PATCH] net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+    0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+    0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+    0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+    0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - [PATCH] net: ppe: offload cross-tree RTL837x bridge forwarding
+    0699-net-ppe-keep-rtl837x-conduit-vlan-parsing-active.patch - [PATCH] net: ppe: keep RTL837x conduit VLAN parsing active
+    0704-net-ppe-handle-routed-QCA4B-and-RTL837x-bridge-PVIDs.patch - [PATCH] net: ppe: handle routed QCA4B and RTL837x bridge PVIDs
+  Merged from:
+    0530-net-ethernet-qualcomm-ppe-keep-dsa-tag-on-punted-frames.patch - [PATCH] net: ethernet: qualcomm: ppe: keep the DSA tag on punted frames
+    0612-net-ethernet-qualcomm-ppe-share-identical-next-hops.patch - [PATCH] net: ethernet: qualcomm: ppe: share identical next hops
+    0617-net-ethernet-qualcomm-ppe-report-ipv4-ipv6-flow-counts.patch - [PATCH] net: ethernet: qualcomm: ppe: report IPv4 and IPv6 flow counts
+    0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+    0633-net-ethernet-qualcomm-ppe-model-and-compose-service-and-customer-vlan-tags.patch - [PATCH] net: qualcomm: ppe: compose service and customer VLAN tags
+    0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch - [PATCH] net: ethernet: qualcomm: ppe: harden QCA4B lifecycle
+    0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+    0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - [PATCH] net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+    0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+    0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+    0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+    0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - [PATCH] net: ppe: offload cross-tree RTL837x bridge forwarding
+    0699-net-ppe-keep-rtl837x-conduit-vlan-parsing-active.patch - [PATCH] net: ppe: keep RTL837x conduit VLAN parsing active
+    0704-net-ppe-handle-routed-QCA4B-and-RTL837x-bridge-PVIDs.patch - [PATCH] net: ppe: handle routed QCA4B and RTL837x bridge PVIDs
+  Previous sources (0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch):
+    Quarantine a QCA4B VP when ATH or hardware rollback cannot restore the
+    previous state. Invalidate flows referencing a QCA4B VP when its MAC, MTU,
+    or bridge topology changes so stale hardware rows cannot survive
+    reconfigure.
+  Previous sources (0648-net-ppe-flow-ownership-readback.patch):
+    Previous merged from (0648-net-ppe-flow-ownership-readback.patch):
+      0648-net-ethernet-qualcomm-ppe-add-indexed-flow-readback.patch
+      0649-net-ethernet-qualcomm-ppe-enforce-flow-index-ownership.patch
+  Previous sources (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    Merged from:
+      0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - net: ppe: own flow identity and retirement lifecycle
+      0682-net-ppe-read-flow-byte-counters-consistently.patch - net: ppe: read flow byte counters consistently
+    Previous split from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    Previous merged from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+      0683-net-ppe-drain-flow-blocks-outside-rcu-walks.patch - net: ppe: drain flow blocks outside RCU hash walks
+    Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+      0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+      0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+  Previous sources (0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch):
+    Merged from:
+      0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+      0674-net-ppe-drop-quarantined-egress-reference.patch - net: ppe: release quarantined flow egress references
+  Previous sources (0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch):
+    Link: https://github.com/everything411/qsdk/tree/21a8d13393aa8c7d2abf806e62a8dac2ba7af52f
+  Previous sources (0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch):
+    Previous split from (0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch):
+      0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+  Previous sources (0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch):
+    Merged from:
+      0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - net: ppe: offload cross-tree RTL837x bridge forwarding
+      0681-net-ppe-retire-bridge-flows-on-fdb-changes.patch - net: ppe: retire bridge flows after learned FDB changes
+    Previous split from (0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch):
+      0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+    Previous split from (0681-net-ppe-retire-bridge-flows-on-fdb-changes.patch):
+      0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Previous sources (0630-02-net-ppe-bind-pppoe-sessions-to-physical-uplinks.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+  Split from:
+    0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+    0675-net-ppe-offload-pppoe-over-qca4b-vlans.patch - [PATCH] net: ppe: offload PPPoE over QCA4B customer VLANs
+    0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+    0704-net-ppe-handle-routed-QCA4B-and-RTL837x-bridge-PVIDs.patch - [PATCH] net: ppe: handle routed QCA4B and RTL837x bridge PVIDs
+  Merged from:
+    0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+    0675-net-ppe-offload-pppoe-over-qca4b-vlans.patch - [PATCH] net: ppe: offload PPPoE over QCA4B customer VLANs
+    0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+    0704-net-ppe-handle-routed-QCA4B-and-RTL837x-bridge-PVIDs.patch - [PATCH] net: ppe: handle routed QCA4B and RTL837x bridge PVIDs
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: Akshay Kakatkar <me@kakatkarakshay.dev>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -868,3 +868,590 @@
+ {
+ 	ppe_ft_ref_put(ft->pub_ips, sizeof(*ft->pub_ips), index);
+ }
++
++/* The reserved L3 interfaces are allocated in regions past the
++ * per-port ones, each region based at the end of the one before it;
++ * ppe_flowtable_setup() checks the layout fits the interface tables.
++ * A PPPoE session slot owns one interface of the first region.
++ */
++static int ppe_ft_pppoe_l3_if(struct ppe_flowtable *ft, int index)
++{
++	return ft->ppe_dev->num_ports + index;
++}
++
++static int ppe_ft_pppoe_hw_l3_if(struct ppe_flowtable *ft, int index)
++{
++	struct ppe_ft_pppoe *session = &ft->pppoe[index];
++
++	return session->l3_if >= 0 ? session->l3_if :
++	       ppe_ft_pppoe_l3_if(ft, index);
++}
++
++/* PPP lifecycle topology recovered through the generic forward path. */
++struct ppe_ft_pppoe_topo {
++	u16 sid;
++	u8 peer[ETH_ALEN];
++	u8 local[ETH_ALEN];
++	int mtu;
++	int vlan_mtu;
++	int port;
++	int svid;
++	int cvid;
++	bool keep_svid;
++	bool keep_cvid;
++};
++
++static int ppe_ft_vlan_get(struct ppe_flowtable *ft, int port, int svid,
++			   int cvid, int mtu, bool keep_svid,
++			   bool keep_cvid);
++static void ppe_ft_vlan_put(struct ppe_flowtable *ft, int index);
++static int ppe_ft_vlan_l3_if(struct ppe_flowtable *ft, int index);
++static int ppe_ft_vlan_xlt(int index);
++static int ppe_ft_vlan_vsi(int index);
++
++enum ppe_ft_dsa_mode {
++	PPE_FT_DSA_VLAN,
++	PPE_FT_DSA_QCA4B,
++};
++
++/* Normalize transport identity once. QCA 802.1Q receives a C-tag and emits
++ * an S-tag; RTL uses S-tags in both directions; QCA4B uses a VP instead.
++ */
++struct ppe_ft_dsa_path {
++	struct dsa_port *dp;
++	bool qca4b_pvid;
++	int vid;
++	__be16 rx_proto;
++	__be16 tx_proto;
++};
++
++static int ppe_ft_dsa_resolve(struct net_device *dev,
++			      struct ppe_ft_dsa_path *path);
++
++/* The parser has one slot for each TPID, not two interchangeable tags. */
++static int ppe_ft_vlan_add(__be16 proto, u16 vid, int *svid, int *cvid)
++{
++	int *slot;
++
++	if (vid >= VLAN_VID_MASK)
++		return -EOPNOTSUPP;
++	if (proto == htons(ETH_P_8021AD))
++		slot = svid;
++	else if (proto == htons(ETH_P_8021Q))
++		slot = cvid;
++	else
++		return -EOPNOTSUPP;
++	if (*slot >= 0)
++		return -EOPNOTSUPP;
++	*slot = vid;
++
++	return 0;
++}
++
++static int ppe_ft_pppoe_path(struct net_device *ppp_dev,
++			     struct ppe_ft_pppoe_topo *topo)
++{
++	struct net_device_path_ctx ctx = {
++		.dev = ppp_dev,
++	};
++	struct net_device_path_stack stack = {};
++	bool have_pppoe = false;
++	int i, ret;
++
++	topo->port = -1;
++	topo->svid = -1;
++	topo->cvid = -1;
++	topo->mtu = ppp_dev->mtu;
++	topo->vlan_mtu = ppp_dev->mtu;
++
++	rcu_read_lock();
++	ret = dev_fill_forward_path(&ctx, &stack);
++	if (ret)
++		goto out_unlock;
++
++	for (i = 0; i < stack.num_paths; i++) {
++		const struct net_device_path *path = &stack.path[i];
++
++		switch (path->type) {
++		case DEV_PATH_PPPOE:
++			if (have_pppoe || path->encap.proto != htons(ETH_P_PPP_SES)) {
++				ret = -EOPNOTSUPP;
++				goto out_unlock;
++			}
++			have_pppoe = true;
++			topo->sid = path->encap.id;
++			ether_addr_copy(topo->peer, path->encap.h_dest);
++			break;
++		case DEV_PATH_VLAN:
++			/* The path walks from the inner to the outer VLAN. */
++			if (path->encap.proto == htons(ETH_P_8021Q) &&
++			    topo->svid >= 0) {
++				ret = -EOPNOTSUPP;
++				goto out_unlock;
++			}
++			ret = ppe_ft_vlan_add(path->encap.proto, path->encap.id,
++					      &topo->svid, &topo->cvid);
++			if (ret)
++				goto out_unlock;
++			topo->vlan_mtu = path->dev->mtu;
++			break;
++		case DEV_PATH_DSA:
++		{
++			struct ppe_ft_dsa_path dsa;
++			int dsa_mode;
++
++			dsa_mode = ppe_ft_dsa_resolve((struct net_device *)path->dev,
++						      &dsa);
++			if (dsa_mode < 0) {
++				ret = dsa_mode;
++				goto out_unlock;
++			}
++			if (dsa.qca4b_pvid) {
++				ret = -EOPNOTSUPP;
++				goto out_unlock;
++			}
++			if (dsa_mode == PPE_FT_DSA_VLAN) {
++				ret = ppe_ft_vlan_add(dsa.rx_proto, dsa.vid,
++						      &topo->svid, &topo->cvid);
++				if (ret)
++					goto out_unlock;
++				/* CPU delivery needs the transport identity and the
++				 * original customer tag, independent of switch family.
++				 */
++				topo->keep_svid = topo->svid >= 0;
++				topo->keep_cvid = topo->cvid >= 0;
++			}
++			topo->vlan_mtu = path->dev->mtu;
++			if (is_valid_ether_addr(path->dev->dev_addr))
++				ether_addr_copy(topo->local, path->dev->dev_addr);
++			break;
++		}
++		case DEV_PATH_ETHERNET: {
++			struct edma_port_priv *port_priv;
++
++			if (topo->port >= 0 || !edma_port_dev_check(path->dev)) {
++				ret = -EOPNOTSUPP;
++				goto out_unlock;
++			}
++			port_priv = netdev_priv(path->dev);
++			topo->port = port_priv->ppe_port->port_id;
++			if (!is_valid_ether_addr(topo->local))
++				ether_addr_copy(topo->local, path->dev->dev_addr);
++			break;
++		}
++		default:
++			ret = -EOPNOTSUPP;
++			goto out_unlock;
++		}
++	}
++
++	if (!have_pppoe || topo->port < 0 ||
++	    !is_valid_ether_addr(topo->peer) ||
++	    !is_valid_ether_addr(topo->local)) {
++		dev_err(&ppp_dev->dev,
++			"PPE PPPoE path incomplete: paths=%d pppoe=%d port=%d svid=%d cvid=%d peer=%pM local=%pM\n",
++			stack.num_paths, have_pppoe, topo->port, topo->svid,
++			topo->cvid, topo->peer, topo->local);
++		ret = -EINVAL;
++	}
++	/* Linux demuxes CPU-punted PPPoE control on the lower VLAN device. */
++	topo->keep_cvid = topo->cvid >= 0;
++	if (topo->svid >= 0)
++		topo->keep_svid = true;
++
++out_unlock:
++	rcu_read_unlock();
++	return ret;
++}
++
++static bool ppe_ft_pppoe_match(const void *entry, const void *key)
++{
++	const struct ppe_ft_pppoe *session = entry, *want = key;
++
++	return session->sid == want->sid &&
++	       ether_addr_equal(session->peer, want->peer);
++}
++
++/* Withdraw the session and restore VLAN routing before releasing its L3.
++ * A failed write/readback retains every dependency for quarantine.
++ */
++static int ppe_ft_pppoe_deactivate(struct ppe_flowtable *ft, int index)
++{
++	struct ppe_ft_pppoe *session = &ft->pppoe[index];
++	int ret;
++
++	if (!session->hw_active)
++		return 0;
++	ret = ppe_pppoe_session_set(ft->ppe_dev, index, false,
++				    0, NULL, 0, 0);
++	if (ret)
++		return ret;
++	if (session->vsi_bound) {
++		ret = ppe_ing_xlt_l3_if_set(ft->ppe_dev,
++					    ppe_ft_vlan_xlt(session->vlan), -1);
++		if (ret)
++			return ret;
++		ret = ppe_vsi_l3_if_set(ft->ppe_dev,
++					ppe_ft_vlan_vsi(session->vlan),
++					ppe_ft_vlan_l3_if(ft, session->vlan));
++		if (ret)
++			return ret;
++		ft->vlans[session->vlan].pppoe = -1;
++		session->vsi_bound = false;
++	}
++	ret = ppe_l3_if_clear(ft->ppe_dev,
++			      ppe_ft_pppoe_hw_l3_if(ft, index));
++	if (ret)
++		return ret;
++	ppe_ft_my_mac_put(ft, session->my_mac);
++	session->my_mac = -1;
++	session->l3_if = -1;
++	session->hw_active = false;
++	return 0;
++}
++
++/* Activate a connected session when its first eligible IP flow arrives.
++ * The PPP notifier runs before LCP/IPCP and must not call this helper.
++ * Must be called with the flowtable lock held.
++ */
++static int ppe_ft_pppoe_activate(struct ppe_flowtable *ft, int index, int vp)
++{
++	struct ppe_ft_pppoe *session = &ft->pppoe[index];
++	int vlan = -1, l3_if, mac, ret, cleanup_ret, i;
++
++	if (session->poisoned)
++		return -EIO;
++	if (!session->connected)
++		return -ENOTCONN;
++	if (session->hw_active)
++		return session->vp == vp ? 0 : -EEXIST;
++
++	/* QCA receive parsing replaces the physical source with a VP. Keep
++	 * that exact mapping alive for as long as the PPPoE row can match it.
++	 * The caller already holds its flow's VP reference.
++	 */
++	if (vp >= 0) {
++		/* QCA4B carries its transport identity outside the VLAN slots. */
++		if (session->svid >= 0)
++			return -EOPNOTSUPP;
++		ret = ppe_vp_ref_qca4b(ft->ppe_dev, vp, session->port);
++		if (ret)
++			return ret;
++	}
++
++	if (session->svid >= 0 || session->cvid >= 0) {
++		vlan = ppe_ft_vlan_get(ft, vp >= 0 ? vp : session->port,
++				       session->svid,
++				       session->cvid, session->vlan_mtu,
++				       session->keep_svid,
++				       session->keep_cvid);
++		if (vlan < 0) {
++			dev_err(ft->ppe_dev->dev,
++				"PPPoE VLAN activation failed: slot=%d port=%u svid=%d cvid=%d ret=%d\n",
++				index, session->port, session->svid,
++				session->cvid, vlan);
++			ret = vlan;
++			goto err_vp;
++		}
++		/* A VSI has one L3 selector. Do not redirect another session or
++		 * an already installed plain-IP flow into this session's L3.
++		 */
++		if (ft->vlans[vlan].pppoe >= 0 ||
++		    ft->vlans[vlan].source_vp >= 0) {
++			ret = -EEXIST;
++			goto err_vlan;
++		}
++		for (i = 0; i < ft->ppe_dev->variant->num_flow_entries; i++) {
++			struct ppe_ft_flow *flow = ft->flow_owners[i];
++
++			if (flow && flow->vlan == vlan && flow->ingress_pppoe < 0) {
++				ret = -EBUSY;
++				goto err_vlan;
++			}
++		}
++	}
++
++	mac = ppe_ft_my_mac_get(ft, session->local);
++	if (mac < 0) {
++		ret = mac;
++		goto err_vlan;
++	}
++	/* Reserve the dependencies before touching hardware, including writes
++	 * that may fail after changing a row. The lock hides partial setup.
++	 */
++	session->vlan = vlan;
++	session->vp = vp;
++	l3_if = ppe_ft_pppoe_l3_if(ft, index);
++	session->l3_if = l3_if;
++	session->my_mac = mac;
++	session->hw_active = true;
++	ret = ppe_l3_if_set(ft->ppe_dev, l3_if,
++			    session->local, session->mtu, session->sid);
++	if (ret)
++		goto err_cleanup;
++	ret = ppe_l3_if_my_mac_set(ft->ppe_dev, l3_if,
++				   mac, true);
++	if (ret)
++		goto err_cleanup;
++
++	ret = ppe_pppoe_session_set(ft->ppe_dev, index, true,
++				    session->sid, session->peer,
++				    l3_if,
++				    vp >= 0 ? vp : session->port);
++	if (ret)
++		goto err_cleanup;
++
++	if (vlan >= 0) {
++		/* Match the routed PPPoE WAN path: XLT/VSI, session lookup and
++		 * the flow source check must select the same terminating L3.
++		 * CPU tag restoration still belongs to the unchanged VLAN VSI.
++		 */
++		ft->vlans[vlan].pppoe = index;
++		session->vsi_bound = true;
++		ret = ppe_vsi_l3_if_set(ft->ppe_dev, ppe_ft_vlan_vsi(vlan),
++					l3_if);
++		if (ret)
++			goto err_cleanup;
++		/* VSI selection alone did not establish a source L3 on tagged
++		 * PPPoE ingress. Set the explicit XLT source-interface action
++		 * used by QSDK, keeping the S/C key and physical source intact.
++		 */
++		ret = ppe_ing_xlt_l3_if_set(ft->ppe_dev, ppe_ft_vlan_xlt(vlan),
++					    l3_if);
++		if (ret)
++			goto err_cleanup;
++	}
++
++	dev_info(ft->ppe_dev->dev,
++		 "PPE PPPoE hardware active: slot=%d port=%u svid=%d cvid=%d keep=%u/%u cpu-egress-core-ref=%u vp=%d l3-if=%d\n",
++		 index, session->port, session->svid, session->cvid,
++		 session->keep_svid, session->keep_cvid,
++		 ft->core_egress_refs[0], vp, l3_if);
++	return 0;
++
++err_cleanup:
++	cleanup_ret = ppe_ft_pppoe_deactivate(ft, index);
++	if (cleanup_ret) {
++		session->poisoned = true;
++		dev_err(ft->ppe_dev->dev,
++			"quarantining partial PPPoE session %d: setup=%d cleanup=%d\n",
++			index, ret, cleanup_ret);
++		return ret;
++	}
++	session->vlan = -1;
++	session->vp = -1;
++	session->l3_if = -1;
++err_vlan:
++	ppe_ft_vlan_put(ft, vlan);
++err_vp:
++	ppe_vp_put(ft->ppe_dev, vp);
++	return ret;
++}
++
++/* Flow rules only reference connected metadata, then lazily activate it. */
++static int ppe_ft_pppoe_get(struct ppe_flowtable *ft,
++			    struct net_device *ppp_dev, u16 sid,
++			    const u8 *peer, const u8 *local,
++			    int port, int svid, int cvid, int vp)
++{
++	int i, ret;
++
++	for (i = 0; i < PPE_FT_PPPOE_SESSIONS; i++) {
++		struct ppe_ft_pppoe *session = &ft->pppoe[i];
++
++		if (!session->ref.refcnt || session->sid != sid ||
++		    !ether_addr_equal(session->peer, peer))
++			continue;
++		if (session->poisoned)
++			return -EIO;
++		if (!session->connected)
++			return -ENOTCONN;
++		if (ppp_dev && session->ppp_dev != ppp_dev)
++			continue;
++		if (session->port != port ||
++		    session->svid != svid || session->cvid != cvid ||
++		    (local && !ether_addr_equal(session->local, local)))
++			return -EEXIST;
++		ret = ppe_ft_pppoe_activate(ft, i, vp);
++		if (ret)
++			return ret;
++
++		session->ref.refcnt++;
++		return i;
++	}
++
++	return -ENOENT;
++}
++
++static void ppe_ft_pppoe_put(struct ppe_flowtable *ft, int index)
++{
++	struct ppe_ft_pppoe *session;
++	int vlan, ret;
++
++	if (!ppe_ft_ref_put(ft->pppoe, sizeof(*ft->pppoe), index))
++		return;
++	session = &ft->pppoe[index];
++
++	WARN_ON_ONCE(session->connected);
++	ret = ppe_ft_pppoe_deactivate(ft, index);
++	if (ret) {
++		session->ref.refcnt = 1;
++		session->connected = false;
++		session->ppp_dev = NULL;
++		session->poisoned = true;
++		dev_err(ft->ppe_dev->dev,
++			"quarantining PPPoE session %d on final put: %d\n",
++			index, ret);
++		return;
++	}
++
++	vlan = session->vlan;
++	ppe_vp_put(ft->ppe_dev, session->vp);
++	memset(session, 0, sizeof(*session));
++	ppe_ft_vlan_put(ft, vlan);
++}
++
++static int ppe_ft_pppoe_connect(struct ppe_flowtable *ft,
++				struct net_device *ppp_dev)
++{
++	struct ppe_ft_pppoe_topo topo = {};
++	struct ppe_ft_pppoe want = {};
++	struct ppe_ft_pppoe *session;
++	bool is_new;
++	int i, ret;
++
++	ret = ppe_ft_pppoe_path(ppp_dev, &topo);
++	if (ret)
++		return ret == -EOPNOTSUPP ? 0 : ret;
++
++	mutex_lock(&ft->lock);
++	want.sid = topo.sid;
++	want.mtu = topo.mtu;
++	want.vlan_mtu = topo.vlan_mtu;
++	want.port = topo.port;
++	want.vp = -1;
++	want.vlan = -1;
++	want.l3_if = -1;
++	want.my_mac = -1;
++	want.svid = topo.svid;
++	want.cvid = topo.cvid;
++	want.keep_svid = topo.keep_svid;
++	want.keep_cvid = topo.keep_cvid;
++	want.ppp_dev = ppp_dev;
++	want.connected = true;
++	ether_addr_copy(want.peer, topo.peer);
++	ether_addr_copy(want.local, topo.local);
++
++	i = ppe_ft_ref_get(ft->pppoe, sizeof(*ft->pppoe),
++			   PPE_FT_PPPOE_SESSIONS, ppe_ft_pppoe_match,
++			   &want, &is_new);
++	if (i < 0) {
++		ret = i;
++		goto out_unlock;
++	}
++
++	if (!is_new) {
++		session = &ft->pppoe[i];
++		if (session->poisoned) {
++			ret = -EIO;
++			goto out_ref;
++		}
++		if (session->port != topo.port || session->svid != topo.svid ||
++		    session->cvid != topo.cvid ||
++		    session->keep_svid != topo.keep_svid ||
++		    session->keep_cvid != topo.keep_cvid ||
++		    session->mtu != topo.mtu ||
++		    session->vlan_mtu != topo.vlan_mtu ||
++		    !ether_addr_equal(session->local, topo.local)) {
++			ret = -EEXIST;
++			goto out_ref;
++		}
++		if (session->connected) {
++			ret = session->ppp_dev == ppp_dev ? 0 : -EEXIST;
++			goto out_ref;
++		}
++	} else {
++		session = &ft->pppoe[i];
++	}
++
++	if (is_new) {
++		want.ref.refcnt = 1;
++		*session = want;
++	} else {
++		session->ppp_dev = ppp_dev;
++		session->connected = true;
++	}
++	mutex_unlock(&ft->lock);
++	return 0;
++
++out_ref:
++	ppe_ft_ref_put(ft->pppoe, sizeof(*ft->pppoe), i);
++out_unlock:
++	mutex_unlock(&ft->lock);
++	return ret;
++}
++
++static int ppe_ft_pppoe_disconnect(struct ppe_flowtable *ft,
++				   struct net_device *ppp_dev)
++{
++	int i, vlan, ret = -ENOENT;
++
++	mutex_lock(&ft->lock);
++	for (i = 0; i < PPE_FT_PPPOE_SESSIONS; i++) {
++		struct ppe_ft_pppoe *session = &ft->pppoe[i];
++
++		if (!session->connected || session->ppp_dev != ppp_dev)
++			continue;
++
++		session->connected = false;
++		session->ppp_dev = NULL;
++		ret = ppe_ft_pppoe_deactivate(ft, i);
++		if (ret) {
++			/* Retain a phantom lifecycle reference and dependencies so
++			 * an entry whose invalidation failed cannot be reused.
++			 */
++			session->poisoned = true;
++			dev_err(ft->ppe_dev->dev,
++				"quarantining PPPoE session %d: %d\n", i, ret);
++		} else {
++			vlan = session->vlan;
++			session->vlan = -1;
++			session->hw_active = false;
++			ppe_ft_vlan_put(ft, vlan);
++			ppe_ft_pppoe_put(ft, i);
++		}
++		break;
++	}
++	mutex_unlock(&ft->lock);
++
++	return ret;
++}
++
++static int ppe_ft_ppp_event(struct notifier_block *nb,
++			    unsigned long event, void *ptr)
++{
++	struct ppe_flowtable *ft = container_of(nb, struct ppe_flowtable,
++						 ppp_nb);
++	struct net_device *ppp_dev = ptr;
++	int ret;
++
++	switch (event) {
++	case PPP_CHANNEL_CONNECT:
++		ret = ppe_ft_pppoe_connect(ft, ppp_dev);
++		break;
++	case PPP_CHANNEL_DISCONNECT:
++		ret = ppe_ft_pppoe_disconnect(ft, ppp_dev);
++		if (ret == -ENOENT)
++			return NOTIFY_DONE;
++		break;
++	default:
++		return NOTIFY_DONE;
++	}
++
++	if (ret)
++		netdev_warn(ppp_dev,
++			    "PPE PPPoE lifecycle event %lu failed: %d\n",
++			    event, ret);
++
++	return NOTIFY_DONE;
++}

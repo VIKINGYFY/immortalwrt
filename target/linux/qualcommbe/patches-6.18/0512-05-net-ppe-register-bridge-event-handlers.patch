@@ -1,68 +1,128 @@
 From: Kenneth Kasilag <kenneth@kasilag.me>
-Date: Thu, 24 Dec 2026 12:59:42 +0800
-Subject: [PATCH] net: ppe: connect switchdev and bridge notifications
+Date: Fri, 01 Jan 2027 21:28:46 +0800
+Subject: [PATCH] net: ppe: register bridge event handlers
 
-Subscribe to bridge and FDB changes and balance notifier and workqueue
-lifetime with bridge setup and teardown.
+Connect netdevice, FDB and switchdev events to the bridge state and
+release workers and notifiers on teardown.
 
 Split from:
-  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
-  0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
-  0502-net-ethernet-qualcomm-ppe-trap-bpdu-to-cpu.patch - [PATCH] net: ethernet: qualcomm: ppe: trap BPDUs to the CPU port
-  0503-net-ethernet-qualcomm-ppe-report-learned-fdb-to-bridge.patch - [PATCH] net: ethernet: qualcomm: ppe: report learned FDB entries to the bridge
-  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
-  0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
-  0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
-  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+  0500-01-net-ppe-map-bridge-ports-and-vlans-to-vsis.patch
+    [PATCH] net: ppe: map bridge ports and VLANs to VSIs
+  0512-04-net-ppe-apply-bridge-port-and-multicast-policy.patch
+    [PATCH] net: ppe: apply bridge port and multicast policy
 
 Merged from:
-  0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
-  0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
-  0502-net-ethernet-qualcomm-ppe-trap-bpdu-to-cpu.patch - [PATCH] net: ethernet: qualcomm: ppe: trap BPDUs to the CPU port
-  0503-net-ethernet-qualcomm-ppe-report-learned-fdb-to-bridge.patch - [PATCH] net: ethernet: qualcomm: ppe: report learned FDB entries to the bridge
-  0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
-  0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
-  0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
-  0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+  0500-01-net-ppe-map-bridge-ports-and-vlans-to-vsis.patch
+    [PATCH] net: ppe: map bridge ports and VLANs to VSIs
+  0512-04-net-ppe-apply-bridge-port-and-multicast-policy.patch
+    [PATCH] net: ppe: apply bridge port and multicast policy
+  0512-05-net-ppe-connect-switchdev-and-bridge-notifications.patch
+    [PATCH] net: ppe: connect switchdev and bridge notifications
 
-Previous sources (0500-02-net-ppe-bridge-membership.patch):
-  Previous merged from (0500-02-net-ppe-bridge-membership.patch):
-    0500-02-net-ethernet-qualcomm-ppe-add-l2-bridge-config-helpers.patch
-    0500-03-net-ethernet-qualcomm-ppe-prepare-edma-for-bridge-offload.patch
-    0500-04-net-ethernet-qualcomm-ppe-add-switchdev-bridge-offload.patch
-
-Previous sources (0505-01-net-ppe-bridge-vlan-domains.patch):
+Previous sources (0500-01-net-ppe-map-bridge-ports-and-vlans-to-vsis.patch):
+  Split from:
+    0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+    0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+    0502-net-ethernet-qualcomm-ppe-trap-bpdu-to-cpu.patch - [PATCH] net: ethernet: qualcomm: ppe: trap BPDUs to the CPU port
+    0503-net-ethernet-qualcomm-ppe-report-learned-fdb-to-bridge.patch - [PATCH] net: ethernet: qualcomm: ppe: report learned FDB entries to the bridge
+    0504-net-ethernet-qualcomm-ppe-offload-bridge-port-flags.patch - [PATCH] net: ethernet: qualcomm: ppe: offload bridge port flags
+    0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+    0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch - [PATCH] net: ethernet: qualcomm: ppe: age out learned FDB entries
+    0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
   Merged from:
-    0505-01-net-ethernet-qualcomm-ppe-add-vlan-config-helpers.patch
-    0505-02-net-ethernet-qualcomm-ppe-offload-vlan-aware-bridges.patch
-  Based on work by:
-    Kenneth Kasilag <kenneth@kasilag.me>
+    0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+    0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+    0502-net-ethernet-qualcomm-ppe-trap-bpdu-to-cpu.patch - [PATCH] net: ethernet: qualcomm: ppe: trap BPDUs to the CPU port
+    0503-net-ethernet-qualcomm-ppe-report-learned-fdb-to-bridge.patch - [PATCH] net: ethernet: qualcomm: ppe: report learned FDB entries to the bridge
+    0504-net-ethernet-qualcomm-ppe-offload-bridge-port-flags.patch - [PATCH] net: ethernet: qualcomm: ppe: offload bridge port flags
+    0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+    0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch - [PATCH] net: ethernet: qualcomm: ppe: age out learned FDB entries
+    0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+  Previous sources (0500-02-net-ppe-bridge-membership.patch):
+    Previous merged from (0500-02-net-ppe-bridge-membership.patch):
+      0500-02-net-ethernet-qualcomm-ppe-add-l2-bridge-config-helpers.patch
+      0500-03-net-ethernet-qualcomm-ppe-prepare-edma-for-bridge-offload.patch
+      0500-04-net-ethernet-qualcomm-ppe-add-switchdev-bridge-offload.patch
+  Previous sources (0505-01-net-ppe-bridge-vlan-domains.patch):
+    Merged from:
+      0505-01-net-ethernet-qualcomm-ppe-add-vlan-config-helpers.patch
+      0505-02-net-ethernet-qualcomm-ppe-offload-vlan-aware-bridges.patch
+    Based on work by:
+      Kenneth Kasilag <kenneth@kasilag.me>
+  Previous sources (0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch):
+    Based on work by:
+      Kenneth Kasilag <kenneth@kasilag.me>
+  Previous sources (0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch):
+    Based on work by:
+      Kenneth Kasilag <kenneth@kasilag.me>
 
-Previous sources (0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch):
-  Based on work by:
-    Kenneth Kasilag <kenneth@kasilag.me>
-
-Previous sources (0677-net-ppe-mppe-bridge-vlan-nexthop.patch):
+Previous sources (0512-04-net-ppe-apply-bridge-port-and-multicast-policy.patch):
+  Split from:
+    0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+    0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+    0504-net-ethernet-qualcomm-ppe-offload-bridge-port-flags.patch - [PATCH] net: ethernet: qualcomm: ppe: offload bridge port flags
+    0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+    0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch - [PATCH] net: ethernet: qualcomm: ppe: age out learned FDB entries
+    0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+    0505-04-net-ethernet-qualcomm-ppe-offload-tx-flooding.patch - [PATCH] net: ethernet: qualcomm: ppe: offload TX flooding of VLAN-unaware bridges
+    0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
+    0689-net-ppe-preserve-linux-bridge-transmit-destinations.patch - [PATCH] net: ethernet: qualcomm: ppe: preserve bridge transmit destinations
+    0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
   Merged from:
-    0677-net-ppe-mppe-bridge-vlan-nexthop.patch - net: ppe: encode MPPE bridge VLAN next hops
-    0690-net-ppe-validate-active-bridge-vlan-mode.patch - net: ethernet: qualcomm: ppe: validate active bridge VLAN mode
-  Previous split from (0677-net-ppe-mppe-bridge-vlan-nexthop.patch):
-    0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+    0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+    0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+    0504-net-ethernet-qualcomm-ppe-offload-bridge-port-flags.patch - [PATCH] net: ethernet: qualcomm: ppe: offload bridge port flags
+    0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+    0505-02-net-ethernet-qualcomm-ppe-age-out-learned-fdb-entries.patch - [PATCH] net: ethernet: qualcomm: ppe: age out learned FDB entries
+    0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+    0505-04-net-ethernet-qualcomm-ppe-offload-tx-flooding.patch - [PATCH] net: ethernet: qualcomm: ppe: offload TX flooding of VLAN-unaware bridges
+    0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
+    0689-net-ppe-preserve-linux-bridge-transmit-destinations.patch - [PATCH] net: ethernet: qualcomm: ppe: preserve bridge transmit destinations
+    0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+  Previous sources (0505-04-net-ethernet-qualcomm-ppe-offload-tx-flooding.patch):
+    Based on work by:
+      Kenneth Kasilag <kenneth@kasilag.me>
+  Previous sources (0677-net-ppe-mppe-bridge-vlan-nexthop.patch):
+    Merged from:
+      0677-net-ppe-mppe-bridge-vlan-nexthop.patch - net: ppe: encode MPPE bridge VLAN next hops
+      0690-net-ppe-validate-active-bridge-vlan-mode.patch - net: ethernet: qualcomm: ppe: validate active bridge VLAN mode
+    Previous split from (0677-net-ppe-mppe-bridge-vlan-nexthop.patch):
+      0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+  Previous sources (0691-net-ppe-verify-bridge-vsi-retirement.patch):
+    Merged from:
+      0691-net-ppe-verify-bridge-vsi-retirement.patch - net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+      0693-net-ppe-preserve-mac-tx-across-bridge-detach.patch - net: ethernet: qualcomm: ppe: preserve MAC TX on bridge detach
 
-Previous sources (0691-net-ppe-verify-bridge-vsi-retirement.patch):
+Previous sources (0512-05-net-ppe-connect-switchdev-and-bridge-notifications.patch):
+  Split from:
+    0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+    0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+    0502-net-ethernet-qualcomm-ppe-trap-bpdu-to-cpu.patch - [PATCH] net: ethernet: qualcomm: ppe: trap BPDUs to the CPU port
+    0503-net-ethernet-qualcomm-ppe-report-learned-fdb-to-bridge.patch - [PATCH] net: ethernet: qualcomm: ppe: report learned FDB entries to the bridge
+    0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+    0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+    0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
+    0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
   Merged from:
-    0691-net-ppe-verify-bridge-vsi-retirement.patch - net: ethernet: qualcomm: ppe: verify bridge VSI retirement
-    0693-net-ppe-preserve-mac-tx-across-bridge-detach.patch - net: ethernet: qualcomm: ppe: preserve MAC TX on bridge detach
+    0500-02-net-ppe-bridge-membership.patch - [PATCH] net: ethernet: qualcomm: implement bridge membership and switchdev setup
+    0501-net-ethernet-qualcomm-ppe-handle-fdb-events.patch - [PATCH] net: ethernet: qualcomm: ppe: handle FDB events for offloaded bridges
+    0502-net-ethernet-qualcomm-ppe-trap-bpdu-to-cpu.patch - [PATCH] net: ethernet: qualcomm: ppe: trap BPDUs to the CPU port
+    0503-net-ethernet-qualcomm-ppe-report-learned-fdb-to-bridge.patch - [PATCH] net: ethernet: qualcomm: ppe: report learned FDB entries to the bridge
+    0505-01-net-ppe-bridge-vlan-domains.patch - [PATCH] net: ethernet: qualcomm: implement VLAN-aware bridge domains
+    0505-03-net-ethernet-qualcomm-ppe-offload-multicast-groups.patch - [PATCH] net: ethernet: qualcomm: ppe: offload multicast groups
+    0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
+    0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
 
 Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/ethernet/qualcomm/ppe/ppe_bridge.c
 +++ b/drivers/net/ethernet/qualcomm/ppe/ppe_bridge.c
-@@ -1526,4 +1526,404 @@ static int ppe_bridge_attr_set(struct ne
+@@ -1525,3 +1525,405 @@
+ 		return -EOPNOTSUPP;
  	}
  }
- 
++
 +static int ppe_bridge_netdev_event(struct notifier_block *nb,
 +				   unsigned long event, void *ptr)
 +{
@@ -463,4 +523,4 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +		dev_err(ppe_dev->dev, "failed to clear BPDU trap\n");
 +	ppe_dev->bridge = NULL;
 +	kfree(pb);
- }
++}

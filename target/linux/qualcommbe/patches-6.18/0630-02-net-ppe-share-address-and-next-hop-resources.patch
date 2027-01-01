@@ -1,0 +1,433 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Fri, 01 Jan 2027 21:28:46 +0800
+Subject: [PATCH] net: ppe: share address and next-hop resources
+
+Parse rewrite actions and hold reference-counted router addresses,
+public IPs and next hops for installed rules.
+
+Split from:
+  0507-net-ppe-bind-ipv4-and-ipv6-netfilter-flowtables.patch
+    [PATCH] net: ppe: bind IPv4 and IPv6 netfilter flowtables
+  0630-01-net-ppe-define-per-flow-ownership-and-accounting-state.patch
+    [PATCH] net: ppe: define per-flow ownership and accounting state
+
+Merged from:
+  0507-net-ppe-bind-ipv4-and-ipv6-netfilter-flowtables.patch
+    [PATCH] net: ppe: bind IPv4 and IPv6 netfilter flowtables
+  0630-01-net-ppe-define-per-flow-ownership-and-accounting-state.patch
+    [PATCH] net: ppe: define per-flow ownership and accounting state
+
+Previous sources (0507-net-ppe-bind-ipv4-and-ipv6-netfilter-flowtables.patch):
+  Split from:
+    0507-net-ppe-flowtable-lifecycle.patch - [PATCH] net: ethernet: qualcomm: bind diagnose and expire netfilter flowtables
+    0508-net-ethernet-qualcomm-ppe-offload-ipv6-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload IPv6 flows
+  Merged from:
+    0507-net-ppe-flowtable-lifecycle.patch - [PATCH] net: ethernet: qualcomm: bind diagnose and expire netfilter flowtables
+    0508-net-ethernet-qualcomm-ppe-offload-ipv6-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload IPv6 flows
+  Previous sources (0507-net-ppe-flowtable-lifecycle.patch):
+    Previous merged from (0507-net-ppe-flowtable-lifecycle.patch):
+      0507-01-net-ethernet-qualcomm-ppe-offload-netfilter-flowtables.patch
+      0507-02-net-ethernet-qualcomm-ppe-expose-flowtable-diagnostics.patch
+      0507-03-net-ethernet-qualcomm-ppe-bind-netfilter-flowtables.patch
+      0507-04-net-ethernet-qualcomm-ppe-expire-flows-of-link-down-ports.patch
+
+Previous sources (0630-01-net-ppe-define-per-flow-ownership-and-accounting-state.patch):
+  Original-author: Akshay Kakatkar <me@kakatkarakshay.dev>
+  Split from:
+    0530-net-ethernet-qualcomm-ppe-keep-dsa-tag-on-punted-frames.patch - [PATCH] net: ethernet: qualcomm: ppe: keep the DSA tag on punted frames
+    0612-net-ethernet-qualcomm-ppe-share-identical-next-hops.patch - [PATCH] net: ethernet: qualcomm: ppe: share identical next hops
+    0617-net-ethernet-qualcomm-ppe-report-ipv4-ipv6-flow-counts.patch - [PATCH] net: ethernet: qualcomm: ppe: report IPv4 and IPv6 flow counts
+    0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+    0633-net-ethernet-qualcomm-ppe-model-and-compose-service-and-customer-vlan-tags.patch - [PATCH] net: qualcomm: ppe: compose service and customer VLAN tags
+    0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch - [PATCH] net: ethernet: qualcomm: ppe: harden QCA4B lifecycle
+    0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+    0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - [PATCH] net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+    0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+    0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+    0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+    0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - [PATCH] net: ppe: offload cross-tree RTL837x bridge forwarding
+    0699-net-ppe-keep-rtl837x-conduit-vlan-parsing-active.patch - [PATCH] net: ppe: keep RTL837x conduit VLAN parsing active
+    0704-net-ppe-handle-routed-QCA4B-and-RTL837x-bridge-PVIDs.patch - [PATCH] net: ppe: handle routed QCA4B and RTL837x bridge PVIDs
+  Merged from:
+    0530-net-ethernet-qualcomm-ppe-keep-dsa-tag-on-punted-frames.patch - [PATCH] net: ethernet: qualcomm: ppe: keep the DSA tag on punted frames
+    0612-net-ethernet-qualcomm-ppe-share-identical-next-hops.patch - [PATCH] net: ethernet: qualcomm: ppe: share identical next hops
+    0617-net-ethernet-qualcomm-ppe-report-ipv4-ipv6-flow-counts.patch - [PATCH] net: ethernet: qualcomm: ppe: report IPv4 and IPv6 flow counts
+    0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+    0633-net-ethernet-qualcomm-ppe-model-and-compose-service-and-customer-vlan-tags.patch - [PATCH] net: qualcomm: ppe: compose service and customer VLAN tags
+    0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch - [PATCH] net: ethernet: qualcomm: ppe: harden QCA4B lifecycle
+    0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+    0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - [PATCH] net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+    0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+    0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+    0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+    0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - [PATCH] net: ppe: offload cross-tree RTL837x bridge forwarding
+    0699-net-ppe-keep-rtl837x-conduit-vlan-parsing-active.patch - [PATCH] net: ppe: keep RTL837x conduit VLAN parsing active
+    0704-net-ppe-handle-routed-QCA4B-and-RTL837x-bridge-PVIDs.patch - [PATCH] net: ppe: handle routed QCA4B and RTL837x bridge PVIDs
+  Previous sources (0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch):
+    Quarantine a QCA4B VP when ATH or hardware rollback cannot restore the
+    previous state. Invalidate flows referencing a QCA4B VP when its MAC, MTU,
+    or bridge topology changes so stale hardware rows cannot survive
+    reconfigure.
+  Previous sources (0648-net-ppe-flow-ownership-readback.patch):
+    Previous merged from (0648-net-ppe-flow-ownership-readback.patch):
+      0648-net-ethernet-qualcomm-ppe-add-indexed-flow-readback.patch
+      0649-net-ethernet-qualcomm-ppe-enforce-flow-index-ownership.patch
+  Previous sources (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    Merged from:
+      0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - net: ppe: own flow identity and retirement lifecycle
+      0682-net-ppe-read-flow-byte-counters-consistently.patch - net: ppe: read flow byte counters consistently
+    Previous split from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    Previous merged from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+      0683-net-ppe-drain-flow-blocks-outside-rcu-walks.patch - net: ppe: drain flow blocks outside RCU hash walks
+    Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+      0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+      0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+  Previous sources (0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch):
+    Merged from:
+      0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+      0674-net-ppe-drop-quarantined-egress-reference.patch - net: ppe: release quarantined flow egress references
+  Previous sources (0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch):
+    Link: https://github.com/everything411/qsdk/tree/21a8d13393aa8c7d2abf806e62a8dac2ba7af52f
+  Previous sources (0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch):
+    Previous split from (0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch):
+      0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+  Previous sources (0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch):
+    Merged from:
+      0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - net: ppe: offload cross-tree RTL837x bridge forwarding
+      0681-net-ppe-retire-bridge-flows-on-fdb-changes.patch - net: ppe: retire bridge flows after learned FDB changes
+    Previous split from (0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch):
+      0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+    Previous split from (0681-net-ppe-retire-bridge-flows-on-fdb-changes.patch):
+      0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: Akshay Kakatkar <me@kakatkarakshay.dev>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -551,3 +551,320 @@
+ 	ft->resource_last_errno[stage] = ret;
+ 	return ret;
+ }
++
++static void ppe_ft_flow_count_inc(struct ppe_flowtable *ft,
++				  struct ppe_ft_flow *flow)
++{
++	lockdep_assert_held(&ft->lock);
++	list_add_tail(&flow->active_node, &ft->active_flows);
++	if (flow->entry.is_ipv6)
++		atomic_inc(&ft->ipv6_flows);
++	else
++		atomic_inc(&ft->ipv4_flows);
++}
++
++static void ppe_ft_flow_count_dec(struct ppe_flowtable *ft,
++				  struct ppe_ft_flow *flow)
++{
++	lockdep_assert_held(&ft->lock);
++	list_del_init(&flow->active_node);
++	if (flow->entry.is_ipv6)
++		atomic_dec(&ft->ipv6_flows);
++	else
++		atomic_dec(&ft->ipv4_flows);
++}
++
++/* The mangle words of an offloaded rule, collected before translation.
++ * The Ethernet buffer overlays the destination and source addresses as
++ * they appear in the header.
++ */
++static int ppe_ft_mangle_eth(const struct flow_action_entry *act, void *eth)
++{
++	const void *src = &act->mangle.val;
++	void *dest = eth + act->mangle.offset;
++
++	/* A mangle mask leaves half of a shared word untouched: the eth
++	 * rewrite splits the middle word into eth_dst[4:5] and eth_src[0:1].
++	 * Copy only the half the mask writes, or a full-word mangle of one
++	 * half zeroes the other.
++	 */
++	switch (act->mangle.mask) {
++	case 0xffff0000:
++		if (act->mangle.offset != 4)
++			return -EOPNOTSUPP;
++		memcpy(dest, src, 2);
++		break;
++	case 0x0000ffff:
++		if (act->mangle.offset != 4)
++			return -EOPNOTSUPP;
++		memcpy(dest + 2, src + 2, 2);
++		break;
++	case 0:
++		if (act->mangle.offset != 0 && act->mangle.offset != 8)
++			return -EOPNOTSUPP;
++		memcpy(dest, src, 4);
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	return 0;
++}
++
++static int ppe_ft_mangle_ipv4(const struct flow_action_entry *act,
++			      struct ppe_ft_data *data)
++{
++	__be32 val = (__force __be32)act->mangle.val;
++
++	if (act->mangle.mask)
++		return -EOPNOTSUPP;
++
++	switch (act->mangle.offset) {
++	case offsetof(struct iphdr, saddr):
++		data->sip = val;
++		break;
++	case offsetof(struct iphdr, daddr):
++		data->dip = val;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	return 0;
++}
++
++static int ppe_ft_mangle_ports(const struct flow_action_entry *act,
++			       struct ppe_ft_data *data)
++{
++	u32 val = ntohl(act->mangle.val);
++
++	if (act->mangle.offset)
++		return -EOPNOTSUPP;
++
++	if (act->mangle.mask == ~htonl(0xffff))
++		data->dport = cpu_to_be16(val);
++	else if (act->mangle.mask == ~htonl(0xffff0000))
++		data->sport = cpu_to_be16(val >> 16);
++	else
++		return -EOPNOTSUPP;
++
++	return 0;
++}
++
++/* Return entry @index of a refcounted table whose entries are @esize
++ * bytes each and embed struct ppe_ft_ref as their first member.
++ */
++static void *ppe_ft_ref_entry(void *table, size_t esize, int index)
++{
++	return (char *)table + index * esize;
++}
++
++/* Take a reference on the table entry matching the key, returning its
++ * index. A free entry's index is returned with *is_new set instead
++ * when no entry matches: the caller programs the hardware and commits
++ * the entry with its first reference. -ENOSPC when the table is full.
++ * Must be called with the flowtable lock held.
++ */
++static int ppe_ft_ref_get(void *table, size_t esize, int num,
++			  bool (*match)(const void *entry, const void *key),
++			  const void *key, bool *is_new)
++{
++	int i, free = -1;
++
++	*is_new = false;
++
++	for (i = 0; i < num; i++) {
++		struct ppe_ft_ref *ref = ppe_ft_ref_entry(table, esize, i);
++
++		if (!ref->refcnt) {
++			if (free < 0)
++				free = i;
++			continue;
++		}
++
++		if (match(ref, key)) {
++			ref->refcnt++;
++			return i;
++		}
++	}
++
++	if (free < 0)
++		return -ENOSPC;
++
++	*is_new = true;
++	return free;
++}
++
++/* Drop a reference; true when the last one went and the caller must
++ * release the hardware entry. Must be called with the flowtable lock
++ * held.
++ */
++static bool ppe_ft_ref_put(void *table, size_t esize, int index)
++{
++	struct ppe_ft_ref *ref;
++
++	if (index < 0)
++		return false;
++
++	ref = ppe_ft_ref_entry(table, esize, index);
++	if (!ref->refcnt || --ref->refcnt)
++		return false;
++
++	return true;
++}
++
++static bool ppe_ft_my_mac_match(const void *entry, const void *key)
++{
++	const struct ppe_ft_my_mac *slot = entry;
++
++	return !slot->poisoned && ether_addr_equal(slot->addr, key);
++}
++
++/* Get a refcounted router MAC slot for the address, programming the
++ * hardware entry on first use. Must be called with the flowtable lock
++ * held.
++ */
++static int ppe_ft_my_mac_get(struct ppe_flowtable *ft, const u8 *addr)
++{
++	bool is_new;
++	int i, ret;
++
++	i = ppe_ft_ref_get(ft->my_macs, sizeof(*ft->my_macs),
++			   PPE_MY_MAC_TBL_ENTRIES, ppe_ft_my_mac_match,
++			   addr, &is_new);
++	if (i < 0 || !is_new)
++		return ppe_ft_resource_result(ft, PPE_FT_RES_MY_MAC, i);
++
++	ret = ppe_my_mac_set(ft->ppe_dev, i, addr, true);
++	if (ret)
++		return ppe_ft_resource_result(ft, PPE_FT_RES_MY_MAC, ret);
++
++	ether_addr_copy(ft->my_macs[i].addr, addr);
++	ft->my_macs[i].ref.refcnt = 1;
++
++	return i;
++}
++
++static void ppe_ft_my_mac_put(struct ppe_flowtable *ft, int index)
++{
++	struct ppe_ft_my_mac *slot;
++	int ret;
++
++	if (!ppe_ft_ref_put(ft->my_macs, sizeof(*ft->my_macs), index))
++		return;
++
++	slot = &ft->my_macs[index];
++	ret = ppe_my_mac_set(ft->ppe_dev, index, slot->addr, false);
++	if (ret) {
++		slot->poisoned = true;
++		slot->ref.refcnt = 1;
++		dev_err(ft->ppe_dev->dev,
++			"quarantining MY_MAC slot %d: %d\n",
++			index, ret);
++		return;
++	}
++
++	memset(slot, 0, sizeof(*slot));
++}
++
++static bool ppe_ft_pub_ip_match(const void *entry, const void *key)
++{
++	const struct ppe_ft_pub_ip *slot = entry;
++
++	return slot->ip == *(const __be32 *)key;
++}
++
++static bool ppe_ft_nexthop_match(const void *entry, const void *key)
++{
++	const struct ppe_ft_nexthop *slot = entry;
++	const struct ppe_flow_nexthop *nh = key;
++
++	return slot->key.vlan_only == nh->vlan_only &&
++	       slot->key.port == nh->port && slot->key.l3_if == nh->l3_if &&
++	       ether_addr_equal(slot->key.mac, nh->mac) &&
++	       slot->key.svid == nh->svid && slot->key.cvid == nh->cvid &&
++	       slot->key.pub_ip_index == nh->pub_ip_index &&
++	       slot->key.dnat_ip == nh->dnat_ip;
++}
++
++/* Get a shared next-hop slot, programming the complete row on first use.
++ * Must be called with the flowtable lock held.
++ */
++static int ppe_ft_nexthop_get(struct ppe_flowtable *ft,
++			      const struct ppe_flow_nexthop *nh)
++{
++	struct ppe_ft_nexthop *slot;
++	bool is_new;
++	int i, ret;
++
++	i = ppe_ft_ref_get(ft->nexthops, sizeof(*ft->nexthops),
++			   ft->ppe_dev->variant->num_nexthop_entries,
++			   ppe_ft_nexthop_match, nh, &is_new);
++	if (i < 0)
++		return i;
++	if (!is_new) {
++		ft->nexthop_reuses++;
++		return i;
++	}
++
++	ret = ppe_nexthop_set(ft->ppe_dev, i, nh);
++	if (ret)
++		return ret;
++
++	slot = &ft->nexthops[i];
++	slot->key = *nh;
++	slot->ref.refcnt = 1;
++	ft->nexthop_active++;
++	ft->nexthop_allocs++;
++
++	return i;
++}
++
++/* Release a shared next-hop slot after its last hardware flow is gone. The
++ * table has no VALID bit; a later first user overwrites all four words.
++ */
++static void ppe_ft_nexthop_put(struct ppe_flowtable *ft, int index)
++{
++	struct ppe_ft_nexthop *slot;
++
++	if (!ppe_ft_ref_put(ft->nexthops, sizeof(*ft->nexthops), index))
++		return;
++
++	slot = &ft->nexthops[index];
++	memset(slot, 0, sizeof(*slot));
++	ft->nexthop_active--;
++	ft->nexthop_frees++;
++}
++
++/* Get a refcounted public IP slot for the address, programming the
++ * hardware entry on first use. Must be called with the flowtable lock
++ * held.
++ */
++static int ppe_ft_pub_ip_get(struct ppe_flowtable *ft, __be32 ip)
++{
++	bool is_new;
++	int i, ret;
++
++	i = ppe_ft_ref_get(ft->pub_ips, sizeof(*ft->pub_ips),
++			   PPE_PUB_IP_TBL_ENTRIES, ppe_ft_pub_ip_match,
++			   &ip, &is_new);
++	if (i < 0 || !is_new)
++		return i;
++
++	ret = ppe_pub_ip_set(ft->ppe_dev, i, ip);
++	if (ret)
++		return ret;
++
++	ft->pub_ips[i].ip = ip;
++	ft->pub_ips[i].ref.refcnt = 1;
++
++	return i;
++}
++
++/* Only router MAC slots have a validity bit to clear: a stale public
++ * IP is unreachable once no next hop references it.
++ */
++static void ppe_ft_pub_ip_put(struct ppe_flowtable *ft, int index)
++{
++	ppe_ft_ref_put(ft->pub_ips, sizeof(*ft->pub_ips), index);
++}

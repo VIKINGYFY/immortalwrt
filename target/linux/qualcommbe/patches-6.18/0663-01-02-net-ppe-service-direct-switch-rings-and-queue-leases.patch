@@ -1,0 +1,473 @@
+From: JiaY-shi <shi05275@163.com>
+Date: Fri, 01 Jan 2027 21:28:46 +0800
+Subject: [PATCH] net: ppe: service Direct Switch rings and queue leases
+
+Handle refill, completion and interrupt polling. Configure the queue
+resources assigned to a transport ring.
+
+Split from:
+  0663-01-net-ppe-own-direct-switch-ring-and-queue-transport.patch
+    [PATCH] net: ppe: own Direct Switch ring and queue transport
+
+Previous sources (0663-01-net-ppe-own-direct-switch-ring-and-queue-transport.patch):
+  Split from:
+    0663-net-ppe-direct-switch-transport.patch - [PATCH] net: ethernet: qualcomm: implement Direct Switch ring transport
+    0673-net-ppe-ds-producer-lifecycle.patch - [PATCH] net: ethernet: qualcomm: quiesce and resume Direct Switch producers
+    0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+    0701-net-ppe-flush-Direct-Switch-queues-before-ring-teardown.patch - [PATCH] net: ppe: flush Direct Switch queues before ring teardown
+  Merged from:
+    0663-net-ppe-direct-switch-transport.patch - [PATCH] net: ethernet: qualcomm: implement Direct Switch ring transport
+    0673-net-ppe-ds-producer-lifecycle.patch - [PATCH] net: ethernet: qualcomm: quiesce and resume Direct Switch producers
+    0688-net-ppe-ds-add-optional-ring-progress-statistics.patch - [PATCH] net: ppe: add optional Direct Switch progress statistics
+    0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+    0701-net-ppe-flush-Direct-Switch-queues-before-ring-teardown.patch - [PATCH] net: ppe: flush Direct Switch queues before ring teardown
+    0702-net-ppe-pin-Direct-Switch-nodes-to-PCIe-paths.patch - [PATCH] net: ppe: pin Direct Switch nodes to PCIe paths
+  Previous sources (0663-net-ppe-direct-switch-transport.patch):
+    Merged from:
+      0663-net-ethernet-qualcomm-ppe-add-direct-switch-ring-transport.patch
+      0664-net-ethernet-qualcomm-ppe-coalesce-DS-index-retries.patch
+      0665-net-ethernet-qualcomm-ppe-wake-stalled-DS-refill.patch
+      0666-net-ethernet-qualcomm-ppe-expose-DS-availability.patch
+    Based on work by:
+      JiaY-shi <shi05275@163.com>
+    Link: https://git.codelinaro.org/clo/qsdk/oss/lklm/nss-dp/-/tree/23928147cfb6f55638cc0a27f700831623ed679c
+    Link: https://git.codelinaro.org/clo/qsdk/oss/lklm/nss-ppe/-/tree/d53eff24bf257a8bb1b2f68beb3aa06332bfd567
+  Previous sources (0673-net-ppe-ds-producer-lifecycle.patch):
+    Merged from:
+      0673-net-ppe-ds-producer-lifecycle.patch - net: ethernet: qualcomm: quiesce and resume Direct Switch producers
+      0676-net-ppe-support-three-ipq9574-ds-nodes.patch - net: ppe: provide three Direct Switch nodes on IPQ9574
+    Previous merged from (0673-net-ppe-ds-producer-lifecycle.patch):
+      0673-net-ethernet-qualcomm-ppe-detach-quarantined-DS-clients.patch
+      0674-net-ethernet-qualcomm-ppe-continue-bounded-DS-producers.patch
+  Previous sources (0701-net-ppe-flush-Direct-Switch-queues-before-ring-teardown.patch):
+    Based on the recovery sequence in QSDK win_qsdk.common.1.0.r51:
+      nss-dp 2320bbdf0896f7d9d1ebfb518839b1b1472fa937
+      nss-ppe c21e61f095df6d2a9ac056e7780220409506f34b
+      qca-ssdk 046f4cf1e0659ec5f97f604890457c52b0f1521a
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
+@@ -334,3 +334,420 @@
+ 	spin_unlock_irqrestore(&ds->index_lock, flags);
+ }
+ EXPORT_SYMBOL_GPL(qcom_ppe_ds_refill_ready);
++
++static int ppe_ds_refill(struct qcom_ppe_ds *ds, unsigned int budget)
++{
++	u16 cons = ppe_ds_read(ds, EDMA_REG_RXFILL_CONS_IDX(ds->ring));
++	u16 mask = ds->cfg.ppe2tcl_count - 1;
++	unsigned int needed, count, i;
++	struct edma_rxfill_desc *desc;
++
++	if (cons >= ds->cfg.ppe2tcl_count) {
++		WRITE_ONCE(ds->faulted, true);
++		return -EIO;
++	}
++	needed = (cons - ds->fill_prod - 1) & mask;
++	needed = min3(needed, budget, (unsigned int)PPE_DS_BATCH);
++	if (!needed)
++		return 0;
++	count = ds->cfg.ops->refill(ds->cfg.priv, ds->buffers, needed,
++				  ds->cfg.buffer_size);
++	if (count > needed) {
++		WRITE_ONCE(ds->faulted, true);
++		return -EIO;
++	}
++	for (i = 0; i < count; i++) {
++		/* The client must return DMA-mapped buffers with valid cookies.
++		 * Refuse a truncated DMA address; leave ownership with the
++		 * client on protocol violations instead of publishing it.
++		 */
++		if (!ds->buffers[i].addr ||
++		    ds->buffers[i].addr > U32_MAX - ds->cfg.buffer_size + 1) {
++			WRITE_ONCE(ds->faulted, true);
++			return -ERANGE;
++		}
++	}
++	for (i = 0; i < count; i++) {
++		desc = &ds->fill[ds->fill_prod];
++		desc->word0 = cpu_to_le32(lower_32_bits(ds->buffers[i].addr));
++		desc->word1 = cpu_to_le32((u32)ds->cfg.buffer_size << 16);
++		desc->word2 = lower_32_bits(ds->buffers[i].cookie);
++		desc->word3 = upper_32_bits(ds->buffers[i].cookie);
++		ds->fill_prod = (ds->fill_prod + 1) & mask;
++	}
++	dma_wmb();
++	ppe_ds_write(ds, EDMA_REG_RXFILL_PROD_IDX(ds->ring), ds->fill_prod);
++	atomic64_add(count, &ds->refilled);
++	WRITE_ONCE(ds->refill_short, count < needed);
++	if (count < needed)
++		atomic64_inc(&ds->refill_failures);
++	return count;
++}
++
++static int ppe_ds_complete(struct qcom_ppe_ds *ds, unsigned int budget)
++{
++	u16 prod = ppe_ds_read(ds, EDMA_REG_TXCMPL_PROD_IDX(ds->ring));
++	u16 mask = ds->cfg.reo2ppe_count - 1;
++	unsigned int count, i;
++	struct edma_txcmpl_desc *desc;
++
++	if (prod >= ds->cfg.reo2ppe_count) {
++		WRITE_ONCE(ds->faulted, true);
++		return -EIO;
++	}
++	count = min3((unsigned int)((prod - ds->complete_cons) & mask),
++		     budget, (unsigned int)PPE_DS_BATCH);
++	dma_rmb();
++	for (i = 0; i < count; i++) {
++		desc = &ds->complete[ds->complete_cons];
++		ds->cookies[i] = (u64)desc->word0 | (u64)desc->word1 << 32;
++		ds->complete_cons = (ds->complete_cons + 1) & mask;
++	}
++	if (!count)
++		return 0;
++	ds->cfg.ops->release(ds->cfg.priv, ds->cookies, count);
++	dma_wmb();
++	ppe_ds_write(ds, EDMA_REG_TXCMPL_CONS_IDX(ds->ring), ds->complete_cons);
++	atomic64_add(count, &ds->released);
++	return count;
++}
++
++/* RXDESC is aliased to a WLAN source ring. Its non-empty interrupt stays
++ * asserted until TCL consumes the entries, even after we publish its HP.
++ * Keep that interrupt masked while ownership is with WLAN, as QSDK does.
++ * A bounded retry hands off indices and retries a depleted buffer pool
++ * without an IRQ for each stalled entry or a tight NAPI loop. The same
++ * timer batches TX completions while uplink traffic is active; an empty
++ * completion poll restores the level interrupt for the next burst.
++ * The callback only schedules NAPI and never takes a WLAN window lock.
++ */
++static enum hrtimer_restart ppe_ds_poll_retry(struct hrtimer *timer)
++{
++	struct qcom_ppe_ds *ds = container_of(timer, struct qcom_ppe_ds, poll_timer);
++
++	if (READ_ONCE(ds->running) && !READ_ONCE(ds->faulted)) {
++		atomic64_inc(&ds->poll_retries);
++		napi_schedule(&ds->napi);
++	}
++	return HRTIMER_NORESTART;
++}
++
++static int ppe_ds_poll(struct napi_struct *napi, int budget)
++{
++	struct qcom_ppe_ds *ds = container_of(napi, struct qcom_ppe_ds, napi);
++	unsigned long flags;
++	int filled, done;
++
++	qcom_ppe_ds_sync(ds);
++	done = ppe_ds_complete(ds, budget);
++	filled = ppe_ds_refill(ds, budget);
++	if (done < 0 || filled < 0 || READ_ONCE(ds->faulted)) {
++		ppe_ds_mask(ds);
++		napi_complete_done(napi, 0);
++		spin_lock_irqsave(&ppe_ds_fault_lock, flags);
++		if (ds->cfg.ops && ds->cfg.ops->fault)
++			ds->cfg.ops->fault(ds->cfg.priv);
++		spin_unlock_irqrestore(&ppe_ds_fault_lock, flags);
++		return 0;
++	}
++	if (done == budget || (filled == budget && !ds->refill_short) ||
++	    (ds->cfg.ops->more_reo && ds->cfg.ops->more_reo(ds->cfg.priv)))
++		return budget;
++
++	if (napi_complete_done(napi, done)) {
++		bool retry_rx, defer_tx = done > 0;
++
++		spin_lock_irqsave(&ds->index_lock, flags);
++		if (READ_ONCE(ds->running) && !READ_ONCE(ds->faulted)) {
++			ppe_ds_read(ds, EDMA_REG_RXDESC_INT_STAT(ds->ring));
++			ppe_ds_read(ds, EDMA_REG_TX_INT_STAT(ds->ring));
++			ppe_ds_read(ds, EDMA_REG_RXFILL_INT_STAT(ds->ring));
++			/* Rearm RX only after the consumer catches the producer.
++			 * Arrivals racing an empty-ring check assert the level IRQ
++			 * when it is unmasked; pending entries instead get a retry.
++			 */
++			retry_rx = ds->rx_prod != ds->rx_cons || ds->refill_short;
++			ppe_ds_write(ds, EDMA_REG_RXDESC_INT_MASK(ds->ring), !retry_rx);
++			/* Repeated short uplink batches otherwise generate an IRQ
++			 * and a full WLAN/EDMA index handoff every few packets.
++			 * Keep TX masked for one bounded poll interval after work.
++			 * If the next poll is empty, unmasking the level IRQ also
++			 * catches completions racing the empty-ring check.
++			 */
++			ppe_ds_write(ds, EDMA_REG_TX_INT_MASK(ds->ring), !defer_tx);
++			if (defer_tx)
++				atomic64_inc(&ds->tx_deferred);
++			if (retry_rx || defer_tx)
++				hrtimer_start(&ds->poll_timer,
++					      ns_to_ktime(READ_ONCE(ds_rx_retry_us) * NSEC_PER_USEC),
++					      HRTIMER_MODE_REL);
++			if (!ds->refill_short)
++				ppe_ds_write(ds, EDMA_REG_RXFILL_INT_MASK(ds->ring),
++					     PPE_DS_RXFILL_LOW_IRQ);
++		}
++		spin_unlock_irqrestore(&ds->index_lock, flags);
++	}
++	return done;
++}
++
++static irqreturn_t ppe_ds_interrupt(int irq, void *priv)
++{
++	struct qcom_ppe_ds *ds = priv;
++
++	if (unlikely(READ_ONCE(ds_ring_stats))) {
++		int i;
++
++		for (i = 0; i < PPE_DS_IRQ_COUNT; i++)
++			if (irq == ds->provider->irqs[ds->ring - 1][i]) {
++				atomic64_inc(&ds->irq_count[i]);
++				break;
++			}
++	}
++
++	/* index_lock can lead into the WLAN PCI window lock. Taking it in
++	 * hard IRQ context would invert a window-lock holder interrupted here.
++	 * Stop masks these IRQs, synchronizes them and then disables NAPI.
++	 */
++	ppe_ds_mask(ds);
++	if (READ_ONCE(ds->running) && !READ_ONCE(ds->faulted))
++		napi_schedule_irqoff(&ds->napi);
++	return IRQ_HANDLED;
++}
++
++void ppe_ds_dma_error(struct ppe_device *ppe_dev)
++{
++	struct ppe_ds_provider *provider;
++	struct qcom_ppe_ds *ds;
++	unsigned long flags;
++	u16 cons;
++	int i;
++
++	spin_lock_irqsave(&ppe_ds_fault_lock, flags);
++	provider = ppe_ds_provider;
++	if (!provider || provider->ppe_dev != ppe_dev)
++		goto unlock;
++	for (i = 0; i < provider->num_nodes; i++) {
++		ds = provider->nodes[i];
++		if (!ds || !READ_ONCE(ds->running))
++			continue;
++		WRITE_ONCE(ds->faulted, true);
++		ppe_ds_mask(ds);
++		/* Halt new submissions immediately; retain every mapping until
++		 * process-context teardown confirms that DMA has quiesced.
++		 */
++		ppe_ds_update(ds, EDMA_REG_RXDESC_CTRL(ds->ring), EDMA_RXDESC_RX_EN, 0);
++		ppe_ds_update(ds, EDMA_REG_RXFILL_RING_EN(ds->ring), EDMA_RXFILL_RING_EN, 0);
++		ppe_ds_update(ds, EDMA_REG_TXDESC_CTRL(ds->ring), EDMA_TXDESC_TX_ENABLE, 0);
++		cons = ppe_ds_read(ds, EDMA_REG_RXFILL_CONS_IDX(ds->ring));
++		dev_err(ppe_dev->dev,
++			"DS DMA fault ring %u: RX %pad/%pad FILL %pad TX %pad/%pad CMPL %pad; indices rx %u/%u fill %u/%u tx %u/%u cmpl %u/%u\n",
++			ds->ring, &ds->cfg.ppe2tcl, &ds->rx_secondary_dma,
++			&ds->fill_dma, &ds->cfg.reo2ppe, &ds->tx_secondary_dma,
++			&ds->complete_dma,
++			ppe_ds_read(ds, EDMA_REG_RXDESC_PROD_IDX(ds->ring)),
++			ppe_ds_read(ds, EDMA_REG_RXDESC_CONS_IDX(ds->ring)),
++			ds->fill_prod, cons,
++			ppe_ds_read(ds, EDMA_REG_TXDESC_PROD_IDX(ds->ring)),
++			ppe_ds_read(ds, EDMA_REG_TXDESC_CONS_IDX(ds->ring)),
++			ppe_ds_read(ds, EDMA_REG_TXCMPL_PROD_IDX(ds->ring)),
++			ds->complete_cons);
++		if (cons < ds->cfg.ppe2tcl_count)
++			dev_err(ppe_dev->dev, "DS fill[%u] %08x %08x %08x %08x\n",
++				cons, ds->fill[cons].word0, ds->fill[cons].word1,
++				ds->fill[cons].word2, ds->fill[cons].word3);
++		if (cons < ds->cfg.ppe2tcl_count) {
++			u16 last = (cons - 1) & (ds->cfg.ppe2tcl_count - 1);
++			struct edma_rxfill_desc *fill = &ds->fill[last];
++
++			/* CONS points at the next buffer, not the consumed one. */
++			dev_err(ppe_dev->dev, "DS last fill[%u] %08x %08x %08x %08x\n",
++				last, fill->word0, fill->word1, fill->word2, fill->word3);
++		}
++		dev_err(ppe_dev->dev, "DS RX ctrl %08x secondary[0] %32phN\n",
++			ppe_ds_read(ds, EDMA_REG_RXDESC_CTRL(ds->ring)),
++			ds->rx_secondary);
++		if (ds->cfg.ops->fault)
++			ds->cfg.ops->fault(ds->cfg.priv);
++	}
++unlock:
++	spin_unlock_irqrestore(&ppe_ds_fault_lock, flags);
++}
++
++/* Only touch the eight unicast queues leased to this ring. The CPU RSS
++ * queues and the other DS nodes must continue forwarding during recovery.
++ */
++static int ppe_ds_enqueue(struct qcom_ppe_ds *ds, bool enable)
++{
++	struct regmap *map = ds->provider->ppe_dev->regmap;
++	u32 disable = enable ? 0 : PPE_ENQ_OPR_TBL_ENQ_DISABLE;
++	u32 reg, val;
++	int q, ret;
++
++	lockdep_assert_held(&ppe_ds_lock);
++	for (q = ds->queue; q < ds->queue + PPE_DS_QUEUES; q++) {
++		reg = PPE_ENQ_OPR_TBL_ADDR + q * PPE_ENQ_OPR_TBL_INC;
++		ret = regmap_update_bits(map, reg, PPE_ENQ_OPR_TBL_ENQ_DISABLE,
++					 disable);
++		if (ret)
++			return ret;
++		ret = regmap_read(map, reg, &val);
++		if (ret)
++			return ret;
++		if ((val & PPE_ENQ_OPR_TBL_ENQ_DISABLE) != disable)
++			return -EIO;
++	}
++
++	return 0;
++}
++
++/* QM has one flush command register for all nodes. Issue a single-queue
++ * command on CPU port 0, preserving the hardware wait-time field.
++ */
++static int ppe_ds_flush_queue(struct regmap *map, int queue)
++{
++	u32 val;
++	int ret;
++
++	ret = regmap_read_poll_timeout(map, PPE_QM_FLUSH_CFG, val,
++				       !(val & PPE_FLUSH_BUSY), 10, 10000);
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(map, PPE_QM_FLUSH_CFG,
++				 PPE_FLUSH_QID | PPE_FLUSH_DST_PORT |
++				 PPE_FLUSH_ALL_QUEUES | PPE_FLUSH_BUSY,
++				 FIELD_PREP(PPE_FLUSH_QID, queue) | PPE_FLUSH_BUSY);
++	if (ret)
++		return ret;
++
++	ret = regmap_read_poll_timeout(map, PPE_QM_FLUSH_CFG, val,
++				       !(val & PPE_FLUSH_BUSY), 10, 10000);
++	if (ret)
++		return ret;
++
++	return val & PPE_FLUSH_STATUS ? 0 : -EIO;
++}
++
++static int ppe_ds_flush_queues(struct qcom_ppe_ds *ds)
++{
++	struct regmap *map = ds->provider->ppe_dev->regmap;
++	int q, ret, restore;
++	u32 gate;
++
++	guard(mutex)(&ppe_ds_lock);
++	ret = ppe_ds_enqueue(ds, false);
++	if (ret)
++		return ret;
++
++	ret = regmap_read(map, PPE_CLK_GATING_CTRL, &gate);
++	if (ret)
++		return ret;
++	ret = regmap_clear_bits(map, PPE_CLK_GATING_CTRL, PPE_QM_CLK_GATE_EN);
++	if (ret)
++		return ret;
++
++	for (q = ds->queue; q < ds->queue + PPE_DS_QUEUES; q++) {
++		ret = ppe_ds_flush_queue(map, q);
++		if (ret) {
++			dev_err(ds->cfg.wlan_dev, "PPE DS queue %d flush failed: %d\n",
++				q, ret);
++			break;
++		}
++	}
++
++	restore = regmap_update_bits(map, PPE_CLK_GATING_CTRL,
++				     PPE_QM_CLK_GATE_EN, gate & PPE_QM_CLK_GATE_EN);
++	if (!ret && !restore)
++		ds->provider->queue_flushes[ds->ring - 1]++;
++
++	return ret ?: restore;
++}
++
++static int ppe_ds_queue_mapping(struct qcom_ppe_ds *ds, bool active)
++{
++	struct ppe_device *ppe = ds->provider->ppe_dev;
++	u32 bitmap[PPE_RING_TO_QUEUE_BITMAP_WORD_CNT];
++	u32 mask = GENMASK(ds->queue + PPE_DS_QUEUES - 1 - 32,
++			   ds->queue - 32);
++	u32 qmap = active ? ds->ring * 0x01010101 : 0;
++	u32 value, reg;
++	int i, ret;
++
++	/* Each queue belongs to exactly one backpressure ring. Remove the DS
++	 * range from the default CPU-ring bitmap before enabling its own map.
++	 */
++	ret = regmap_bulk_read(ppe->regmap, PPE_RING_Q_MAP_TBL_ADDR,
++			       bitmap, ARRAY_SIZE(bitmap));
++	if (ret)
++		return ret;
++	if (active)
++		bitmap[1] &= ~mask;
++	else
++		bitmap[1] |= mask;
++	ret = ppe_ring_queue_map_set(ppe, 0, bitmap);
++	if (ret)
++		return ret;
++	memset(bitmap, 0, sizeof(bitmap));
++	if (active)
++		bitmap[1] = mask;
++	ret = ppe_ring_queue_map_set(ppe, ds->ring, bitmap);
++	if (ret)
++		return ret;
++	for (i = 0; i < PPE_DS_QUEUES / 4; i++) {
++		reg = EDMA_BASE_OFFSET + EDMA_QID2RID_TABLE_MEM(ds->queue / 4 + i);
++		ret = regmap_write(ppe->regmap, reg, qmap);
++		if (ret)
++			return ret;
++	}
++	reg = EDMA_BASE_OFFSET + EDMA_REG_RXDESC2FILL_MAP_0_ADDR;
++	ret = regmap_update_bits(ppe->regmap, reg, 7 << (ds->ring * 3),
++				 active ? ds->ring << (ds->ring * 3) : 0);
++	if (ret)
++		return ret;
++	reg = EDMA_BASE_OFFSET + EDMA_REG_TXDESC2CMPL_MAP_0_ADDR;
++	value = active ? ds->ring << (ds->ring * 5) : 0;
++	return regmap_update_bits(ppe->regmap, reg, 31 << (ds->ring * 5), value);
++}
++
++static void ppe_ds_configure(struct qcom_ppe_ds *ds)
++{
++	u16 r = ds->ring;
++
++	ppe_ds_mask(ds);
++	/* QSDK and the CPU path only change each enable bit. Preserve all
++	 * other control fields instead of writing the whole register.
++	 */
++	ppe_ds_update(ds, EDMA_REG_RXDESC_CTRL(r), EDMA_RXDESC_RX_EN, 0);
++	ppe_ds_update(ds, EDMA_REG_RXFILL_RING_EN(r), EDMA_RXFILL_RING_EN, 0);
++	ppe_ds_update(ds, EDMA_REG_TXDESC_CTRL(r), EDMA_TXDESC_TX_ENABLE, 0);
++	ppe_ds_write(ds, EDMA_REG_RXDESC_DISABLE(r), 0);
++	ppe_ds_write(ds, EDMA_REG_RXFILL_DISABLE(r), 0);
++	ppe_ds_write(ds, EDMA_REG_RXDESC_BA(r), lower_32_bits(ds->cfg.ppe2tcl));
++	ppe_ds_write(ds, EDMA_REG_RXDESC_PREHEADER_BA(r), lower_32_bits(ds->rx_secondary_dma));
++	ppe_ds_write(ds, EDMA_REG_RXDESC_RING_SIZE(r), ds->cfg.ppe2tcl_count);
++	ds->rx_prod = ppe_ds_read(ds, EDMA_REG_RXDESC_PROD_IDX(r));
++	ds->rx_cons = ds->rx_prod;
++	ppe_ds_write(ds, EDMA_REG_RXDESC_CONS_IDX(r), ds->rx_prod);
++	ppe_ds_write(ds, EDMA_REG_RXDESC_FC_THRE(r), PPE_DS_FC_THRESH);
++	ppe_ds_write(ds, EDMA_REG_RX_MOD_TIMER(r), EDMA_RX_MOD_TIMER_INIT);
++	ppe_ds_write(ds, EDMA_REG_RX_INT_CTRL(r), EDMA_RX_NE_INT_EN);
++	ppe_ds_write(ds, EDMA_REG_RXFILL_BA(r), lower_32_bits(ds->fill_dma));
++	ppe_ds_write(ds, EDMA_REG_RXFILL_RING_SIZE(r), ds->cfg.ppe2tcl_count);
++	ds->fill_prod = ppe_ds_read(ds, EDMA_REG_RXFILL_CONS_IDX(r));
++	ppe_ds_write(ds, EDMA_REG_RXFILL_PROD_IDX(r), ds->fill_prod);
++	ppe_ds_write(ds, EDMA_REG_RXFILL_FC_THRE(r), PPE_DS_FC_THRESH);
++	ppe_ds_write(ds, EDMA_REG_RXFILL_UGT_THRE(r), PPE_DS_RXFILL_LOW);
++	ppe_ds_write(ds, EDMA_REG_TXDESC_BA(r), lower_32_bits(ds->cfg.reo2ppe));
++	ppe_ds_write(ds, EDMA_REG_TXDESC_BA2(r), lower_32_bits(ds->tx_secondary_dma));
++	ppe_ds_write(ds, EDMA_REG_TXDESC_RING_SIZE(r), ds->cfg.reo2ppe_count);
++	ds->tx_cons = ppe_ds_read(ds, EDMA_REG_TXDESC_CONS_IDX(r));
++	ds->tx_prod = ds->tx_cons;
++	ppe_ds_write(ds, EDMA_REG_TXDESC_PROD_IDX(r), ds->tx_prod);
++	ppe_ds_write(ds, EDMA_REG_TXCMPL_BA(r), lower_32_bits(ds->complete_dma));
++	ppe_ds_write(ds, EDMA_REG_TXCMPL_RING_SIZE(r), ds->cfg.reo2ppe_count);
++	ds->complete_cons = ppe_ds_read(ds, EDMA_REG_TXCMPL_PROD_IDX(r));
++	ppe_ds_write(ds, EDMA_REG_TXCMPL_CONS_IDX(r), ds->complete_cons);
++	ppe_ds_write(ds, EDMA_REG_TXCMPL_CTRL(r), EDMA_TXCMPL_RETMODE_OPAQUE);
++	ppe_ds_write(ds, EDMA_REG_TX_MOD_TIMER(r), EDMA_TX_MOD_TIMER);
++	ppe_ds_write(ds, EDMA_REG_TX_INT_CTRL(r), EDMA_TX_NE_INT_EN);
++}

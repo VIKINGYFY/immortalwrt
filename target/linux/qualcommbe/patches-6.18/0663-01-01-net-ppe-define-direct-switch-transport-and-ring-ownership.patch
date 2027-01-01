@@ -1,0 +1,505 @@
+From: JiaY-shi <shi05275@163.com>
+Date: Fri, 01 Jan 2027 21:28:46 +0800
+Subject: [PATCH] net: ppe: define Direct Switch transport and ring ownership
+
+Publish the wireless transport API and provider state. Validate DMA
+rings and synchronize producer and consumer indices.
+
+Link: https://github.com/VIKINGYFY/immortalwrt/issues/247
+
+Split from:
+  0663-01-net-ppe-own-direct-switch-ring-and-queue-transport.patch
+    [PATCH] net: ppe: own Direct Switch ring and queue transport
+  0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch
+    [PATCH] net: ppe: select Direct Switch queues per destination flow
+
+Merged from:
+  0663-01-net-ppe-own-direct-switch-ring-and-queue-transport.patch
+    [PATCH] net: ppe: own Direct Switch ring and queue transport
+  0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch
+    [PATCH] net: ppe: select Direct Switch queues per destination flow
+
+Previous sources (0663-01-net-ppe-own-direct-switch-ring-and-queue-transport.patch):
+  Split from:
+    0663-net-ppe-direct-switch-transport.patch - [PATCH] net: ethernet: qualcomm: implement Direct Switch ring transport
+    0673-net-ppe-ds-producer-lifecycle.patch - [PATCH] net: ethernet: qualcomm: quiesce and resume Direct Switch producers
+    0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+    0701-net-ppe-flush-Direct-Switch-queues-before-ring-teardown.patch - [PATCH] net: ppe: flush Direct Switch queues before ring teardown
+  Merged from:
+    0663-net-ppe-direct-switch-transport.patch - [PATCH] net: ethernet: qualcomm: implement Direct Switch ring transport
+    0673-net-ppe-ds-producer-lifecycle.patch - [PATCH] net: ethernet: qualcomm: quiesce and resume Direct Switch producers
+    0688-net-ppe-ds-add-optional-ring-progress-statistics.patch - [PATCH] net: ppe: add optional Direct Switch progress statistics
+    0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+    0701-net-ppe-flush-Direct-Switch-queues-before-ring-teardown.patch - [PATCH] net: ppe: flush Direct Switch queues before ring teardown
+    0702-net-ppe-pin-Direct-Switch-nodes-to-PCIe-paths.patch - [PATCH] net: ppe: pin Direct Switch nodes to PCIe paths
+  Previous sources (0663-net-ppe-direct-switch-transport.patch):
+    Merged from:
+      0663-net-ethernet-qualcomm-ppe-add-direct-switch-ring-transport.patch
+      0664-net-ethernet-qualcomm-ppe-coalesce-DS-index-retries.patch
+      0665-net-ethernet-qualcomm-ppe-wake-stalled-DS-refill.patch
+      0666-net-ethernet-qualcomm-ppe-expose-DS-availability.patch
+    Based on work by:
+      JiaY-shi <shi05275@163.com>
+    Link: https://git.codelinaro.org/clo/qsdk/oss/lklm/nss-dp/-/tree/23928147cfb6f55638cc0a27f700831623ed679c
+    Link: https://git.codelinaro.org/clo/qsdk/oss/lklm/nss-ppe/-/tree/d53eff24bf257a8bb1b2f68beb3aa06332bfd567
+  Previous sources (0673-net-ppe-ds-producer-lifecycle.patch):
+    Merged from:
+      0673-net-ppe-ds-producer-lifecycle.patch - net: ethernet: qualcomm: quiesce and resume Direct Switch producers
+      0676-net-ppe-support-three-ipq9574-ds-nodes.patch - net: ppe: provide three Direct Switch nodes on IPQ9574
+    Previous merged from (0673-net-ppe-ds-producer-lifecycle.patch):
+      0673-net-ethernet-qualcomm-ppe-detach-quarantined-DS-clients.patch
+      0674-net-ethernet-qualcomm-ppe-continue-bounded-DS-producers.patch
+  Previous sources (0701-net-ppe-flush-Direct-Switch-queues-before-ring-teardown.patch):
+    Based on the recovery sequence in QSDK win_qsdk.common.1.0.r51:
+      nss-dp 2320bbdf0896f7d9d1ebfb518839b1b1472fa937
+      nss-ppe c21e61f095df6d2a9ac056e7780220409506f34b
+      qca-ssdk 046f4cf1e0659ec5f97f604890457c52b0f1521a
+
+Previous sources (0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
+@@ -0,0 +1,336 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Native PPE Direct Switch ring transport.
++ *
++ * The EDMA v2 resource layout and ring aliasing follow the Qualcomm QSDK
++ * nss-dp EDMA v2 PPE-DS implementation. PPE RXDESC aliases WLAN PPE2TCL;
++ * PPE TXDESC aliases WLAN REO2PPE. CPU work is limited to index handoff,
++ * batched buffer refill and completion, never per-packet skb transmission.
++ */
++
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/dma-direct.h>
++#include <linux/etherdevice.h>
++#include <linux/hrtimer.h>
++#include <linux/interrupt.h>
++#include <linux/ktime.h>
++#include <linux/iommu.h>
++#include <linux/module.h>
++#include <linux/netdevice.h>
++#include <linux/of_irq.h>
++#include <linux/regmap.h>
++#include <linux/seq_file.h>
++#include <linux/soc/qcom/ipq-wifi.h>
++#include <linux/soc/qcom/ppe-ds.h>
++
++#include "edma.h"
++#include "ppe.h"
++#include "ppe_config.h"
++#include "ppe_ds.h"
++#include "ppe_flowtable.h"
++#include "ppe_regs.h"
++#include "ppe_vp.h"
++
++#define PPE_DS_MAX_NODES	3
++#define PPE_DS_BATCH		64
++#define PPE_DS_QUEUES		8
++#define PPE_DS_QUEUE_BASE	32
++#define PPE_DS_QUEUE_PROFILE	9
++/* Reserve the first three QSDK enqueue VPs (34..63, profiles 30..1).
++ * These are queue selectors only. The WLAN destination VP stays >= 64.
++ */
++#define PPE_DS_ENQ_BASE		34
++#define PPE_DS_PROFILE_BASE	30
++#define PPE_DS_FC_THRESH		(32 | (64 << 12))
++#define PPE_DS_RXFILL_LOW_IRQ	BIT(0)
++#define PPE_DS_RXFILL_LOW		128
++
++static unsigned int ds_rx_retry_us = 250;
++
++static int ppe_ds_set_rx_retry(const char *val, const struct kernel_param *kp)
++{
++	unsigned int delay;
++	int ret;
++
++	ret = kstrtouint(val, 0, &delay);
++	if (ret)
++		return ret;
++	if (delay < 100 || delay > 1000)
++		return -EINVAL;
++	WRITE_ONCE(*(unsigned int *)kp->arg, delay);
++	return 0;
++}
++
++static const struct kernel_param_ops ppe_ds_rx_retry_ops = {
++	.set = ppe_ds_set_rx_retry,
++	.get = param_get_uint,
++};
++module_param_cb(ds_rx_retry_us, &ppe_ds_rx_retry_ops, &ds_rx_retry_us, 0644);
++MODULE_PARM_DESC(ds_rx_retry_us, "Direct Switch index/refill and completion poll delay (100-1000 us)");
++
++/* Optional instrumentation only: no change to ring or IRQ scheduling. */
++static bool ds_ring_stats;
++module_param(ds_ring_stats, bool, 0644);
++MODULE_PARM_DESC(ds_ring_stats, "Sample Direct Switch ring progress and interrupt sources");
++
++struct ppe_ds_ring_stats {
++	u64 last_progress_ns;
++	u64 stall_samples;
++	u32 pending, high_water;
++	u32 consecutive, longest;
++};
++
++enum ppe_ds_irq {
++	PPE_DS_RX,
++	PPE_DS_FILL,
++	PPE_DS_COMPLETE,
++	PPE_DS_IRQ_COUNT,
++};
++
++struct ppe_ds_provider {
++	struct ppe_device *ppe_dev;
++	struct qcom_ppe_ds *nodes[PPE_DS_MAX_NODES];
++	int irqs[PPE_DS_MAX_NODES][PPE_DS_IRQ_COUNT];
++	u32 queue_flushes[PPE_DS_MAX_NODES];
++	u8 num_nodes;
++	bool removing;
++};
++
++struct qcom_ppe_ds {
++	struct ppe_ds_provider *provider;
++	struct qcom_ppe_ds_config cfg;
++	struct device_link *link;
++	struct mutex lock; /* Serialize registration, VP changes and stop. */
++	spinlock_t index_lock; /* Serialize cross-engine index publication. */
++	struct net_device *napi_dev;
++	struct napi_struct napi;
++	struct hrtimer poll_timer;
++	struct edma_rxfill_desc *fill;
++	struct edma_txcmpl_desc *complete;
++	void *rx_secondary;
++	void *tx_secondary;
++	dma_addr_t fill_dma, complete_dma;
++	dma_addr_t rx_secondary_dma, tx_secondary_dma;
++	struct qcom_ppe_ds_buffer buffers[PPE_DS_BATCH];
++	u64 cookies[PPE_DS_BATCH];
++	u16 ring, queue, fill_prod, complete_cons;
++	u16 rx_prod, rx_cons, tx_prod, tx_cons;
++	u8 requested_irqs;
++	u8 allocated_vps;
++	u8 profile;
++	bool profile_active;
++	u32 saved_queues[4];
++	bool running, faulted, ever_started, stopped, napi_enabled;
++	bool refill_short;
++	bool detached;
++	atomic64_t down_desc, up_desc, refilled, released;
++	atomic64_t index_updates, refill_failures;
++	atomic64_t poll_retries, refill_wakes, tx_deferred;
++	atomic64_t irq_count[PPE_DS_IRQ_COUNT];
++	/* Protected by index_lock; timestamps use the monotonic clock. */
++	struct ppe_ds_ring_stats down_stats, up_stats;
++	u64 sample_ns, samples, interval[4];
++};
++
++/* Registration and supplier teardown are serialized. A registered WLAN
++ * pins the PPE module and has a managed supplier link for forced unbind.
++ */
++static DEFINE_MUTEX(ppe_ds_lock);
++/* The EDMA error IRQ must not race consumer removal, or acquire any
++ * lock used while invoking WLAN MMIO callbacks.
++ */
++static DEFINE_SPINLOCK(ppe_ds_fault_lock);
++static struct ppe_ds_provider *ppe_ds_provider;
++
++bool qcom_ppe_ds_available(void)
++{
++	bool available;
++
++	mutex_lock(&ppe_ds_lock);
++	available = ppe_ds_provider && !ppe_ds_provider->removing;
++	mutex_unlock(&ppe_ds_lock);
++	return available;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_available);
++
++static u32 ppe_ds_read(struct qcom_ppe_ds *ds, u32 reg)
++{
++	u32 value = 0;
++
++	if (regmap_read(ds->provider->ppe_dev->regmap,
++			EDMA_BASE_OFFSET + reg, &value))
++		WRITE_ONCE(ds->faulted, true);
++	return value;
++}
++
++static void ppe_ds_write(struct qcom_ppe_ds *ds, u32 reg, u32 value)
++{
++	if (regmap_write(ds->provider->ppe_dev->regmap,
++			 EDMA_BASE_OFFSET + reg, value))
++		WRITE_ONCE(ds->faulted, true);
++}
++
++static void ppe_ds_update(struct qcom_ppe_ds *ds, u32 reg, u32 mask, u32 value)
++{
++	if (regmap_update_bits(ds->provider->ppe_dev->regmap,
++			       EDMA_BASE_OFFSET + reg, mask, value))
++		WRITE_ONCE(ds->faulted, true);
++}
++
++static void ppe_ds_mask(struct qcom_ppe_ds *ds)
++{
++	ppe_ds_write(ds, EDMA_REG_RXDESC_INT_MASK(ds->ring), 0);
++	ppe_ds_write(ds, EDMA_REG_RXFILL_INT_MASK(ds->ring), 0);
++	ppe_ds_write(ds, EDMA_REG_TX_INT_MASK(ds->ring), 0);
++}
++
++/* Shared rings cannot use independent IOVAs or bounce buffers. The native
++ * transport presently requires identity DMA on both engines. Validate the
++ * DMA topology instead of assuming a WLAN DMA address is a CPU physical
++ * address. Non-identity platforms retain the ordinary data path.
++ */
++static bool ppe_ds_identity_dma(struct device *dev)
++{
++	const struct bus_dma_region *map;
++
++	if (get_dma_ops(dev) || iommu_get_domain_for_dev(dev) ||
++	    dma_get_mask(dev) < DMA_BIT_MASK(32))
++		return false;
++	map = dev->dma_range_map;
++	if (!map)
++		return true;
++	for (; map->size; map++)
++		if (map->cpu_start != map->dma_start)
++			return false;
++	return true;
++}
++
++static bool ppe_ds_ring_valid(dma_addr_t addr, u16 count)
++{
++	return count >= 256 && is_power_of_2(count) && IS_ALIGNED(addr, 8) &&
++	       addr && addr <= U32_MAX - (u32)count * 32 + 1;
++}
++
++/* A stationary empty ring is idle, not stalled. Start a fresh age when
++ * work first appears; only consumer progress clears a pending-work streak.
++ */
++static void ppe_ds_ring_sample(struct ppe_ds_ring_stats *stats, u16 pending,
++			       bool progressed, u64 now)
++{
++	if (!pending || !stats->pending || progressed) {
++		stats->consecutive = 0;
++		stats->last_progress_ns = now;
++	} else {
++		stats->stall_samples++;
++		if (stats->consecutive < U32_MAX)
++			stats->consecutive++;
++		stats->longest = max(stats->longest, stats->consecutive);
++	}
++	stats->pending = pending;
++	stats->high_water = max_t(u32, stats->high_water, pending);
++}
++
++/* Called under index_lock. Ordering is between two DMA engines, not just
++ * between the CPU and one device: publish an index only after observing the
++ * producer's writeback; never inspect or translate packet descriptors.
++ */
++static void ppe_ds_sync_locked(struct qcom_ppe_ds *ds)
++{
++	const struct qcom_ppe_ds_ops *ops = ds->cfg.ops;
++	u16 tcl_cons, reo_prod, rx_prod, tx_cons;
++
++	tcl_cons = ops->get_tcl_cons(ds->cfg.priv);
++	reo_prod = ops->get_reo_prod(ds->cfg.priv);
++	rx_prod = ppe_ds_read(ds, EDMA_REG_RXDESC_PROD_IDX(ds->ring));
++	tx_cons = ppe_ds_read(ds, EDMA_REG_TXDESC_CONS_IDX(ds->ring));
++	if (tcl_cons >= ds->cfg.ppe2tcl_count ||
++	    rx_prod >= ds->cfg.ppe2tcl_count ||
++	    reo_prod >= ds->cfg.reo2ppe_count ||
++	    tx_cons >= ds->cfg.reo2ppe_count || READ_ONCE(ds->faulted)) {
++		WRITE_ONCE(ds->faulted, true);
++		ppe_ds_mask(ds);
++		if (ds->cfg.ops->fault)
++			ds->cfg.ops->fault(ds->cfg.priv);
++		return;
++	}
++
++	if (unlikely(READ_ONCE(ds_ring_stats))) {
++		u64 now = ktime_get_ns(), delta = now - ds->sample_ns;
++		u16 down = (rx_prod - tcl_cons) & (ds->cfg.ppe2tcl_count - 1);
++		u16 up = (reo_prod - tx_cons) & (ds->cfg.reo2ppe_count - 1);
++		int bucket = delta < 32000 ? 0 : delta < 250000 ? 1 :
++			     delta < 1000000 ? 2 : 3;
++
++		if (ds->sample_ns)
++			ds->interval[bucket]++;
++		ppe_ds_ring_sample(&ds->down_stats, down,
++				   tcl_cons != ds->rx_cons, now);
++		ppe_ds_ring_sample(&ds->up_stats, up,
++				   tx_cons != ds->tx_cons, now);
++		ds->sample_ns = now;
++		ds->samples++;
++	} else {
++		/* Do not count a disabled interval as a stall on re-enable. */
++		ds->sample_ns = 0;
++		ds->down_stats.pending = 0;
++		ds->up_stats.pending = 0;
++	}
++
++	dma_rmb();
++	if (rx_prod != ds->rx_prod) {
++		atomic64_add((rx_prod - ds->rx_prod) &
++			     (ds->cfg.ppe2tcl_count - 1), &ds->down_desc);
++		ops->set_tcl_prod(ds->cfg.priv, rx_prod);
++		ds->rx_prod = rx_prod;
++	}
++	if (tx_cons != ds->tx_cons) {
++		ops->set_reo_cons(ds->cfg.priv, tx_cons);
++		ds->tx_cons = tx_cons;
++	}
++	dma_wmb();
++	if (tcl_cons != ds->rx_cons) {
++		ppe_ds_write(ds, EDMA_REG_RXDESC_CONS_IDX(ds->ring), tcl_cons);
++		ds->rx_cons = tcl_cons;
++	}
++	if (reo_prod != ds->tx_prod) {
++		atomic64_add((reo_prod - ds->tx_prod) &
++			     (ds->cfg.reo2ppe_count - 1), &ds->up_desc);
++		ppe_ds_write(ds, EDMA_REG_TXDESC_PROD_IDX(ds->ring), reo_prod);
++		ds->tx_prod = reo_prod;
++	}
++	atomic64_inc(&ds->index_updates);
++}
++
++void qcom_ppe_ds_sync(struct qcom_ppe_ds *ds)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&ds->index_lock, flags);
++	if (READ_ONCE(ds->running) && !READ_ONCE(ds->faulted))
++		ppe_ds_sync_locked(ds);
++	spin_unlock_irqrestore(&ds->index_lock, flags);
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_sync);
++
++/* The WLAN pool can recover while RXFILL's level IRQ is masked after a
++ * short refill. Wake only that stalled refill, once per completed WLAN
++ * batch, rather than waiting for the index retry timer. The client must
++ * publish its free buffers and drop its pool/ring locks before calling.
++ */
++void qcom_ppe_ds_refill_ready(struct qcom_ppe_ds *ds)
++{
++	unsigned long flags;
++
++	if (!READ_ONCE(ds->refill_short))
++		return;
++
++	spin_lock_irqsave(&ds->index_lock, flags);
++	if (READ_ONCE(ds->running) && !READ_ONCE(ds->faulted) &&
++	    READ_ONCE(ds->refill_short) && napi_schedule_prep(&ds->napi)) {
++		ppe_ds_mask(ds);
++		atomic64_inc(&ds->refill_wakes);
++		__napi_schedule(&ds->napi);
++	}
++	spin_unlock_irqrestore(&ds->index_lock, flags);
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_refill_ready);
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_ds.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _QCOM_PPE_DS_INTERNAL_H
++#define _QCOM_PPE_DS_INTERNAL_H
++
++struct ppe_device;
++
++int ppe_ds_setup(struct ppe_device *ppe_dev);
++void ppe_ds_prepare_remove(struct ppe_device *ppe_dev);
++void ppe_ds_destroy(struct ppe_device *ppe_dev);
++void ppe_ds_dma_error(struct ppe_device *ppe_dev);
++
++#endif
+--- /dev/null
++++ b/include/linux/soc/qcom/ppe-ds.h
+@@ -0,0 +1,85 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_SOC_QCOM_PPE_DS_H
++#define _LINUX_SOC_QCOM_PPE_DS_H
++
++#include <linux/device.h>
++#include <linux/dma-mapping.h>
++#include <linux/types.h>
++
++struct qcom_ppe_ds;
++struct net_device;
++
++/* Buffer addresses must be mapped bidirectionally in the shared DMA domain.
++ * The WLAN owns buffers and cookies until both DMA engines have stopped.
++ */
++struct qcom_ppe_ds_buffer {
++	dma_addr_t addr;
++	u64 cookie;
++};
++
++/* Indices are descriptor indices, not WLAN SRNG word offsets. Callbacks run
++ * in atomic context and must not call back into this API or sleep.
++ */
++struct qcom_ppe_ds_ops {
++	int (*set_start_indices)(void *priv, u16 tcl_index, u16 reo_index);
++	u16 (*get_tcl_cons)(void *priv);
++	void (*set_tcl_prod)(void *priv, u16 index);
++	u16 (*get_reo_prod)(void *priv);
++	/* Request another bounded NAPI pass for unpublished WLAN entries. */
++	bool (*more_reo)(void *priv);
++	void (*set_reo_cons)(void *priv, u16 index);
++	unsigned int (*refill)(void *priv, struct qcom_ppe_ds_buffer *buffers,
++			       unsigned int count, unsigned int size);
++	void (*release)(void *priv, const u64 *cookies, unsigned int count);
++	void (*fault)(void *priv);
++};
++
++struct qcom_ppe_ds_config {
++	struct device *wlan_dev;
++	const struct qcom_ppe_ds_ops *ops;
++	void *priv;
++	dma_addr_t ppe2tcl;
++	dma_addr_t reo2ppe;
++	u16 ppe2tcl_count;
++	u16 reo2ppe_count;
++	u16 buffer_size;
++};
++
++/* Register/stop/unregister run in process context. Shared primary rings
++ * remain WLAN-owned. Registration never starts DMA. WLAN must disable peer
++ * routing before stop, and stop its own DMA before unregister/freeing rings.
++ * On a stop failure retain the handle, callbacks, rings and buffer mappings;
++ * a hardware reset is required before those resources can be reclaimed.
++ */
++struct qcom_ppe_ds *qcom_ppe_ds_register(const struct qcom_ppe_ds_config *cfg);
++/* Probe the supported transport in process context before allocating WLAN
++ * rings. Availability never starts DMA; register validates and pins it.
++ */
++bool qcom_ppe_ds_available(void);
++int qcom_ppe_ds_start(struct qcom_ppe_ds *ds);
++int qcom_ppe_ds_stop(struct qcom_ppe_ds *ds);
++int qcom_ppe_ds_unregister(struct qcom_ppe_ds *ds);
++/* Process-context, permanent callback/MMIO isolation after a failed stop.
++ * The caller must retain every DMA allocation; detach does not prove idle.
++ */
++void qcom_ppe_ds_detach(struct qcom_ppe_ds *ds);
++void qcom_ppe_ds_sync(struct qcom_ppe_ds *ds);
++/* Notify after publishing returned WLAN TX buffers, outside client locks
++ * and transport callbacks. Only a stalled refill is scheduled; DMA and
++ * descriptor ownership remain unchanged. The registered handle stays live.
++ */
++void qcom_ppe_ds_refill_ready(struct qcom_ppe_ds *ds);
++u16 qcom_ppe_ds_queue(struct qcom_ppe_ds *ds);
++/* Hold a VP reference while WLAN has a matching transmit-table entry.
++ * Allocation initially delivers to the CPU. Route to DS only after the
++ * WLAN table is ready; restore CPU delivery before removing that table.
++ */
++int qcom_ppe_ds_vp_alloc(struct qcom_ppe_ds *ds, struct net_device *dev);
++int qcom_ppe_ds_vp_route(struct qcom_ppe_ds *ds, int vp, bool direct);
++/* Publish or withdraw an authorized unicast destination on a shared VP.
++ * The caller holds the WLAN VP lease until withdrawal completes.
++ */
++int qcom_ppe_ds_peer_set(struct qcom_ppe_ds *ds, int vp, const u8 *addr, bool add);
++int qcom_ppe_ds_vp_free(struct qcom_ppe_ds *ds, int vp);
++
++#endif

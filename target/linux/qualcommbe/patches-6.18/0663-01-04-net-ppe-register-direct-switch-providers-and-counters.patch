@@ -1,0 +1,264 @@
+From: JiaY-shi <shi05275@163.com>
+Date: Fri, 01 Jan 2027 21:28:46 +0800
+Subject: [PATCH] net: ppe: register Direct Switch providers and counters
+
+Expose ring statistics and coordinate provider registration, removal and
+shutdown.
+
+Link: https://github.com/VIKINGYFY/immortalwrt/issues/247
+
+Split from:
+  0663-01-net-ppe-own-direct-switch-ring-and-queue-transport.patch
+    [PATCH] net: ppe: own Direct Switch ring and queue transport
+  0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch
+    [PATCH] net: ppe: select Direct Switch queues per destination flow
+
+Merged from:
+  0663-01-net-ppe-own-direct-switch-ring-and-queue-transport.patch
+    [PATCH] net: ppe: own Direct Switch ring and queue transport
+  0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch
+    [PATCH] net: ppe: select Direct Switch queues per destination flow
+
+Previous sources (0663-01-net-ppe-own-direct-switch-ring-and-queue-transport.patch):
+  Split from:
+    0663-net-ppe-direct-switch-transport.patch - [PATCH] net: ethernet: qualcomm: implement Direct Switch ring transport
+    0673-net-ppe-ds-producer-lifecycle.patch - [PATCH] net: ethernet: qualcomm: quiesce and resume Direct Switch producers
+    0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+    0701-net-ppe-flush-Direct-Switch-queues-before-ring-teardown.patch - [PATCH] net: ppe: flush Direct Switch queues before ring teardown
+  Merged from:
+    0663-net-ppe-direct-switch-transport.patch - [PATCH] net: ethernet: qualcomm: implement Direct Switch ring transport
+    0673-net-ppe-ds-producer-lifecycle.patch - [PATCH] net: ethernet: qualcomm: quiesce and resume Direct Switch producers
+    0688-net-ppe-ds-add-optional-ring-progress-statistics.patch - [PATCH] net: ppe: add optional Direct Switch progress statistics
+    0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+    0701-net-ppe-flush-Direct-Switch-queues-before-ring-teardown.patch - [PATCH] net: ppe: flush Direct Switch queues before ring teardown
+    0702-net-ppe-pin-Direct-Switch-nodes-to-PCIe-paths.patch - [PATCH] net: ppe: pin Direct Switch nodes to PCIe paths
+  Previous sources (0663-net-ppe-direct-switch-transport.patch):
+    Merged from:
+      0663-net-ethernet-qualcomm-ppe-add-direct-switch-ring-transport.patch
+      0664-net-ethernet-qualcomm-ppe-coalesce-DS-index-retries.patch
+      0665-net-ethernet-qualcomm-ppe-wake-stalled-DS-refill.patch
+      0666-net-ethernet-qualcomm-ppe-expose-DS-availability.patch
+    Based on work by:
+      JiaY-shi <shi05275@163.com>
+    Link: https://git.codelinaro.org/clo/qsdk/oss/lklm/nss-dp/-/tree/23928147cfb6f55638cc0a27f700831623ed679c
+    Link: https://git.codelinaro.org/clo/qsdk/oss/lklm/nss-ppe/-/tree/d53eff24bf257a8bb1b2f68beb3aa06332bfd567
+  Previous sources (0673-net-ppe-ds-producer-lifecycle.patch):
+    Merged from:
+      0673-net-ppe-ds-producer-lifecycle.patch - net: ethernet: qualcomm: quiesce and resume Direct Switch producers
+      0676-net-ppe-support-three-ipq9574-ds-nodes.patch - net: ppe: provide three Direct Switch nodes on IPQ9574
+    Previous merged from (0673-net-ppe-ds-producer-lifecycle.patch):
+      0673-net-ethernet-qualcomm-ppe-detach-quarantined-DS-clients.patch
+      0674-net-ethernet-qualcomm-ppe-continue-bounded-DS-producers.patch
+  Previous sources (0701-net-ppe-flush-Direct-Switch-queues-before-ring-teardown.patch):
+    Based on the recovery sequence in QSDK win_qsdk.common.1.0.r51:
+      nss-dp 2320bbdf0896f7d9d1ebfb518839b1b1472fa937
+      nss-ppe c21e61f095df6d2a9ac056e7780220409506f34b
+      qca-ssdk 046f4cf1e0659ec5f97f604890457c52b0f1521a
+
+Previous sources (0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
+@@ -1327,3 +1327,198 @@
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(qcom_ppe_ds_vp_free);
++
++static int ppe_ds_stats_show(struct seq_file *seq, void *unused)
++{
++	struct ppe_ds_provider *provider = seq->private;
++	struct qcom_ppe_ds *ds;
++	struct ppe_ds_ring_stats down, up;
++	unsigned long flags;
++	u64 samples, intervals[4], now, down_age, up_age;
++	int i;
++
++	mutex_lock(&ppe_ds_lock);
++	for (i = 0; i < provider->num_nodes; i++) {
++		seq_printf(seq, "queue_base:%d queue_flushes:%u\n",
++			   PPE_DS_QUEUE_BASE + i * PPE_DS_QUEUES, provider->queue_flushes[i]);
++		ds = provider->nodes[i];
++		if (!ds) {
++			seq_printf(seq, "node:%d unregistered\n", i);
++			continue;
++		}
++		seq_printf(seq, "node:%d flow_profile:%u enq_vp:%u profile_active:%u\n",
++			   i, ds->profile, PPE_DS_ENQ_BASE + i, READ_ONCE(ds->profile_active));
++		seq_printf(seq, "node:%d ring:%u queue:%u running:%u faulted:%u "
++			   "down_desc:%lld up_desc:%lld refill:%lld release:%lld "
++			   "sync:%lld refill_fail:%lld poll_retry:%lld refill_wake:%lld "
++			   "tx_deferred:%lld wlan:%s\n",
++			   i, ds->ring, ds->queue,
++			   READ_ONCE(ds->running), READ_ONCE(ds->faulted),
++			   atomic64_read(&ds->down_desc), atomic64_read(&ds->up_desc),
++			   atomic64_read(&ds->refilled), atomic64_read(&ds->released),
++			   atomic64_read(&ds->index_updates), atomic64_read(&ds->refill_failures),
++			   atomic64_read(&ds->poll_retries), atomic64_read(&ds->refill_wakes),
++			   atomic64_read(&ds->tx_deferred), dev_name(ds->cfg.wlan_dev));
++		spin_lock_irqsave(&ds->index_lock, flags);
++		down = ds->down_stats;
++		up = ds->up_stats;
++		samples = ds->samples;
++		memcpy(intervals, ds->interval, sizeof(intervals));
++		spin_unlock_irqrestore(&ds->index_lock, flags);
++		now = ktime_get_ns();
++		down_age = down.pending && down.last_progress_ns ?
++			   div_u64(now - down.last_progress_ns, NSEC_PER_USEC) : 0;
++		up_age = up.pending && up.last_progress_ns ?
++			 div_u64(now - up.last_progress_ns, NSEC_PER_USEC) : 0;
++		seq_printf(seq, "  ring_stats:%u samples:%llu irq_rx:%lld irq_fill:%lld irq_complete:%lld "
++			   "interval_lt32us:%llu lt250us:%llu lt1ms:%llu ge1ms:%llu\n",
++			   READ_ONCE(ds_ring_stats), samples,
++			   atomic64_read(&ds->irq_count[PPE_DS_RX]),
++			   atomic64_read(&ds->irq_count[PPE_DS_FILL]),
++			   atomic64_read(&ds->irq_count[PPE_DS_COMPLETE]),
++			   intervals[0], intervals[1], intervals[2], intervals[3]);
++		seq_printf(seq, "  down_pending:%u down_high:%u down_stall_samples:%llu "
++			   "down_streak:%u down_longest:%u down_age_us:%llu "
++			   "up_pending:%u up_high:%u up_stall_samples:%llu "
++			   "up_streak:%u up_longest:%u up_age_us:%llu\n",
++			   down.pending, down.high_water, down.stall_samples,
++			   down.consecutive, down.longest, down_age,
++			   up.pending, up.high_water, up.stall_samples,
++			   up.consecutive, up.longest, up_age);
++
++	}
++	mutex_unlock(&ppe_ds_lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ppe_ds_stats);
++
++int ppe_ds_setup(struct ppe_device *ppe_dev)
++{
++	static const char * const irq_names[] = { "rxdesc", "rxfill", "txcmpl" };
++	struct ppe_sc_cfg sc = { .next_service_code = 12 };
++	struct ppe_ds_provider *provider;
++	struct device_node *np;
++	unsigned long flags;
++	char name[24];
++	int node, i, ret = 0;
++
++	if (!ppe_dev->variant->num_ds_nodes)
++		return 0;
++	provider = kzalloc(sizeof(*provider), GFP_KERNEL);
++	if (!provider)
++		return -ENOMEM;
++	provider->ppe_dev = ppe_dev;
++	/* Ring 0 is reserved; IPQ9574 host RX fill rings start at 4, leaving
++	 * rings 1..3 for three discrete radios. IPQ5332 exposes two DS rings.
++	 */
++	provider->num_nodes = ppe_dev->variant->num_ds_nodes;
++	/* QSDK's SPF-bypass service retains L3/flow lookup, but prevents
++	 * bridge forwarding of unauthorised/missing wireless flows.
++	 */
++	set_bit(PPE_SC_BYPASS_EGRESS_VLAN_MEMBER_CHECK, sc.bitmaps.egress);
++	set_bit(PPE_SC_BYPASS_EGRESS_SOURCE_FLTR, sc.bitmaps.egress);
++	set_bit(PPE_SC_BYPASS_EGRESS_BRIDGING_FWD, sc.bitmaps.egress);
++	set_bit(PPE_SC_BYPASS_EGRESS_L2_SOURCE_SECURITY, sc.bitmaps.egress);
++	ret = ppe_sc_config_set(ppe_dev, 12, sc);
++	if (ret)
++		goto free_provider;
++	/* Isolate DS queue offsets from the CPU RSS profile. Both priority and
++	 * RSS must stay within this node's eight assigned queues.
++	 */
++	for (i = 0; i < 16; i++) {
++		ret = ppe_queue_ucast_offset_pri_set(ppe_dev, PPE_DS_QUEUE_PROFILE, i, 0);
++		if (ret)
++			goto free_provider;
++	}
++	for (i = 0; i < 256; i++) {
++		ret = ppe_queue_ucast_offset_hash_set(ppe_dev, PPE_DS_QUEUE_PROFILE, i, i & 7);
++		if (ret)
++			goto free_provider;
++	}
++	np = of_get_child_by_name(ppe_dev->dev->of_node, "ethernet-dma");
++	if (!np) {
++		ret = -ENODEV;
++		goto free_provider;
++	}
++	for (node = 0; node < provider->num_nodes; node++) {
++		for (i = 0; i < PPE_DS_IRQ_COUNT; i++) {
++			snprintf(name, sizeof(name), "%s_%u", irq_names[i], node + 1);
++			ret = of_irq_get_byname(np, name);
++			if (ret < 0)
++				goto put_node;
++			provider->irqs[node][i] = ret;
++		}
++	}
++	mutex_lock(&ppe_ds_lock);
++	if (ppe_ds_provider) {
++		ret = -EBUSY;
++	} else {
++		spin_lock_irqsave(&ppe_ds_fault_lock, flags);
++		ppe_ds_provider = provider;
++		spin_unlock_irqrestore(&ppe_ds_fault_lock, flags);
++		ret = 0;
++	}
++	mutex_unlock(&ppe_ds_lock);
++put_node:
++	of_node_put(np);
++	if (ret)
++		goto free_provider;
++	debugfs_create_file("direct_switch", 0400, ppe_dev->debugfs_root,
++			    provider, &ppe_ds_stats_fops);
++	return 0;
++free_provider:
++	kfree(provider);
++	return ret;
++}
++
++void ppe_ds_prepare_remove(struct ppe_device *ppe_dev)
++{
++	struct ppe_ds_provider *provider;
++	int i;
++
++	mutex_lock(&ppe_ds_lock);
++	provider = ppe_ds_provider;
++	if (provider && provider->ppe_dev == ppe_dev) {
++		provider->removing = true;
++		/* Managed consumers are gone; disarm any orphan before VP and
++		 * port teardown. Debugfs still owns the provider until destroy.
++		 */
++		for (i = 0; i < provider->num_nodes; i++)
++			if (provider->nodes[i])
++				ppe_ds_detach(provider->nodes[i]);
++	}
++	mutex_unlock(&ppe_ds_lock);
++}
++
++void ppe_ds_destroy(struct ppe_device *ppe_dev)
++{
++	struct ppe_ds_provider *provider;
++	unsigned long flags;
++	bool retained = false;
++	int i;
++
++	mutex_lock(&ppe_ds_lock);
++	provider = ppe_ds_provider;
++	if (!provider || provider->ppe_dev != ppe_dev)
++		goto unlock;
++	spin_lock_irqsave(&ppe_ds_fault_lock, flags);
++	ppe_ds_provider = NULL;
++	spin_unlock_irqrestore(&ppe_ds_fault_lock, flags);
++	/* Managed links have already unbound every consumer. Leftover handles
++	 * own unproven DMA, not a live WLAN control path. Detach them while
++	 * supplier MMIO is still valid, before devres can release it.
++	 */
++	for (i = 0; i < provider->num_nodes; i++) {
++		if (!provider->nodes[i])
++			continue;
++		ppe_ds_detach(provider->nodes[i]);
++		retained = true;
++	}
++	provider->ppe_dev = NULL;
++	if (retained)
++		dev_err(ppe_dev->dev, "PPE DS DMA quarantined until hardware reset\n");
++	else
++		kfree(provider);
++unlock:
++	mutex_unlock(&ppe_ds_lock);
++}

@@ -1,0 +1,838 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Fri, 01 Jan 2027 21:28:46 +0800
+Subject: [PATCH] net: ppe: encode and transact hardware flow entries
+
+Pack host and flow keys, including the optional downlink queue override.
+Add, validate, read and retire entries with their hardware counters.
+
+Link: https://github.com/VIKINGYFY/immortalwrt/issues/247
+
+Split from:
+  0506-net-ppe-manage-ipv4-and-ipv6-hardware-flow-entries.patch
+    [PATCH] net: ppe: manage IPv4 and IPv6 hardware flow entries
+  0509-net-ethernet-qualcomm-ppe-offload-pppoe-flows.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload PPPoE flows
+  0510-net-ethernet-qualcomm-ppe-offload-flows-of-vlan-uplinks.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload flows of VLAN uplinks
+  0513-net-ppe-validate-hardware-table-transactions-and-counters.patch
+    [PATCH] net: ppe: validate hardware table transactions and counters
+  0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch
+    [PATCH] net: ppe: select Direct Switch queues per destination flow
+
+Merged from:
+  0506-net-ppe-manage-ipv4-and-ipv6-hardware-flow-entries.patch
+    [PATCH] net: ppe: manage IPv4 and IPv6 hardware flow entries
+  0509-net-ethernet-qualcomm-ppe-offload-pppoe-flows.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload PPPoE flows
+  0510-net-ethernet-qualcomm-ppe-offload-flows-of-vlan-uplinks.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload flows of VLAN uplinks
+  0513-net-ppe-validate-hardware-table-transactions-and-counters.patch
+    [PATCH] net: ppe: validate hardware table transactions and counters
+  0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch
+    [PATCH] net: ppe: select Direct Switch queues per destination flow
+
+Previous sources (0506-net-ppe-manage-ipv4-and-ipv6-hardware-flow-entries.patch):
+  Split from:
+    0506-net-ppe-l3-hardware-engine.patch - [PATCH] net: ethernet: qualcomm: implement L3 hardware flow tables
+    0507-net-ppe-flowtable-lifecycle.patch - [PATCH] net: ethernet: qualcomm: bind diagnose and expire netfilter flowtables
+    0508-net-ethernet-qualcomm-ppe-offload-ipv6-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload IPv6 flows
+  Merged from:
+    0506-net-ppe-l3-hardware-engine.patch - [PATCH] net: ethernet: qualcomm: implement L3 hardware flow tables
+    0507-net-ppe-flowtable-lifecycle.patch - [PATCH] net: ethernet: qualcomm: bind diagnose and expire netfilter flowtables
+    0508-net-ethernet-qualcomm-ppe-offload-ipv6-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload IPv6 flows
+  Previous sources (0506-net-ppe-l3-hardware-engine.patch):
+    Previous merged from (0506-net-ppe-l3-hardware-engine.patch):
+      0506-net-ppe-l3-hardware-engine.patch - net: ethernet: qualcomm: implement L3 hardware flow tables
+      0523-net-ethernet-qualcomm-ppe-use-source-IP-flow-keys.patch - net: ethernet: qualcomm: ppe: use source IP flow keys
+      0506-01-net-ethernet-qualcomm-ppe-add-l3-flow-engine-registers.patch
+      0506-02-net-ethernet-qualcomm-ppe-add-l3-flow-engine.patch
+  Previous sources (0507-net-ppe-flowtable-lifecycle.patch):
+    Previous merged from (0507-net-ppe-flowtable-lifecycle.patch):
+      0507-01-net-ethernet-qualcomm-ppe-offload-netfilter-flowtables.patch
+      0507-02-net-ethernet-qualcomm-ppe-expose-flowtable-diagnostics.patch
+      0507-03-net-ethernet-qualcomm-ppe-bind-netfilter-flowtables.patch
+      0507-04-net-ethernet-qualcomm-ppe-expire-flows-of-link-down-ports.patch
+
+Previous sources (0513-net-ppe-validate-hardware-table-transactions-and-counters.patch):
+  Original-author: JiaY-shi <shi05275@163.com>
+  Split from:
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+    0528-net-ethernet-qualcomm-ppe-program-flow-path-mtu.patch - [PATCH] net: ethernet: qualcomm: ppe: program the flow path MTU
+    0633-net-ethernet-qualcomm-ppe-model-and-compose-service-and-customer-vlan-tags.patch - [PATCH] net: qualcomm: ppe: compose service and customer VLAN tags
+    0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+    0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+    0651-01-net-ppe-l3-indexed-transactions.patch - [PATCH] net: ppe: serialize indexed L3 hardware transactions
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+    0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+    0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
+    0684-net-ppe-retain-unknown-mutation-ownership.patch - [PATCH] net: ppe: retain ownership after ambiguous table mutations
+    0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+    0705-net-ppe-trap-tcp-control-packets-on-flow-hits.patch - [PATCH] net: ppe: trap TCP control packets on flow hits
+    0706-net-ppe-bound-flow-byte-accounting-by-packet-deltas.patch - [PATCH] net: ppe: bound flow byte accounting by packet deltas
+  Merged from:
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+    0528-net-ethernet-qualcomm-ppe-program-flow-path-mtu.patch - [PATCH] net: ethernet: qualcomm: ppe: program the flow path MTU
+    0633-net-ethernet-qualcomm-ppe-model-and-compose-service-and-customer-vlan-tags.patch - [PATCH] net: qualcomm: ppe: compose service and customer VLAN tags
+    0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+    0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+    0651-01-net-ppe-l3-indexed-transactions.patch - [PATCH] net: ppe: serialize indexed L3 hardware transactions
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+    0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+    0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
+    0684-net-ppe-retain-unknown-mutation-ownership.patch - [PATCH] net: ppe: retain ownership after ambiguous table mutations
+    0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+    0705-net-ppe-trap-tcp-control-packets-on-flow-hits.patch - [PATCH] net: ppe: trap TCP control packets on flow hits
+    0706-net-ppe-bound-flow-byte-accounting-by-packet-deltas.patch - [PATCH] net: ppe: bound flow byte accounting by packet deltas
+  Previous sources (0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch):
+    Merged from:
+      0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+      0590-net-ethernet-qualcomm-ppe-use-ipq5332-mppe-config.patch - net: ethernet: qualcomm: ppe: use IPQ5332 MPPE config
+  Previous sources (0526-02-net-ppe-dsa-l3-binding.patch):
+    Original-author: Akshay Kakatkar <me@kakatkarakshay.dev>
+    Merged from:
+      0526-02-net-ppe-dsa-l3-binding.patch - net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+      0621-net-ethernet-qualcomm-ppe-support-PPPoE-over-DSA.patch - net: ethernet: qualcomm: ppe: support PPPoE over DSA
+    Previous merged from (0526-02-net-ppe-dsa-l3-binding.patch):
+      0526-02-net-ethernet-qualcomm-ppe-offload-flows-to-dsa-user-ports.patch
+      0526-03-net-ethernet-qualcomm-ppe-write-complete-L3-binding-rows.patch
+    Link: https://github.com/openwrt/openwrt/commit/142104bb90b3d7685b2a96f04f29b76cbd1e5ee9
+  Previous sources (0528-net-ethernet-qualcomm-ppe-program-flow-path-mtu.patch):
+    Original-author: Akshay Kakatkar <me@kakatkarakshay.dev>
+    Link: https://github.com/everything411/qsdk/blob/4d49909b60dd04642026da43018d26c813e079b5/qca/src/qca-ssdk/include/hsl/hppe/hppe_flow_reg.h
+    Link: https://github.com/everything411/qsdk/blob/4d49909b60dd04642026da43018d26c813e079b5/qca/src/qca-ssdk/src/adpt/hppe/adpt_hppe_flow.c
+    Link: https://github.com/everything411/qsdk/blob/4d49909b60dd04642026da43018d26c813e079b5/qca/src/qca-nss-ppe/drv/ppe_drv/ppe_drv_flow.c
+  Previous sources (0648-net-ppe-flow-ownership-readback.patch):
+    Previous merged from (0648-net-ppe-flow-ownership-readback.patch):
+      0648-net-ethernet-qualcomm-ppe-add-indexed-flow-readback.patch
+      0649-net-ethernet-qualcomm-ppe-enforce-flow-index-ownership.patch
+  Previous sources (0651-01-net-ppe-l3-indexed-transactions.patch):
+    Split from:
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    Merged from:
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+      0662-net-ethernet-qualcomm-ppe-serialize-L3-table-rows.patch - net: ethernet: qualcomm: ppe: serialize complete L3 rows
+    Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+      0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+      0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+  Previous sources (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    Merged from:
+      0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - net: ppe: own flow identity and retirement lifecycle
+      0682-net-ppe-read-flow-byte-counters-consistently.patch - net: ppe: read flow byte counters consistently
+    Previous split from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    Previous merged from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+      0683-net-ppe-drain-flow-blocks-outside-rcu-walks.patch - net: ppe: drain flow blocks outside RCU hash walks
+    Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+      0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+      0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+  Previous sources (0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch):
+    Link: https://github.com/everything411/qsdk/tree/21a8d13393aa8c7d2abf806e62a8dac2ba7af52f
+  Previous sources (0677-net-ppe-mppe-bridge-vlan-nexthop.patch):
+    Merged from:
+      0677-net-ppe-mppe-bridge-vlan-nexthop.patch - net: ppe: encode MPPE bridge VLAN next hops
+      0690-net-ppe-validate-active-bridge-vlan-mode.patch - net: ethernet: qualcomm: ppe: validate active bridge VLAN mode
+    Previous split from (0677-net-ppe-mppe-bridge-vlan-nexthop.patch):
+      0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+  Previous sources (0691-net-ppe-verify-bridge-vsi-retirement.patch):
+    Merged from:
+      0691-net-ppe-verify-bridge-vsi-retirement.patch - net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+      0693-net-ppe-preserve-mac-tx-across-bridge-detach.patch - net: ethernet: qualcomm: ppe: preserve MAC TX on bridge detach
+
+Previous sources (0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: Akshay Kakatkar <me@kakatkarakshay.dev>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow.c
+@@ -0,0 +1,552 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (c) 2026 Kenneth Kasilag <kenneth@kasilag.me> */
++
++/* Low level accessors of the PPE L3 flow engine.
++ *
++ * The flow engine forwards IPv4 and IPv6 5-tuple flows in hardware,
++ * optionally applying NAT to the IPv4 ones: packets addressed to a
++ * router MAC of the MY_MAC table
++ * take the L3 route path, and a hit in the hardware flow table forwards
++ * the packet through its next hop entry, which rewrites the MACs, the
++ * VLAN and the translated addresses. Flow misses take the ordinary
++ * path to the CPU. One IP address of a flow is stored inline, the
++ * other lives in a separately allocated host-table entry whose returned
++ * index is referenced by the flow entry.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/etherdevice.h>
++#include <linux/errno.h>
++#include <linux/regmap.h>
++#include <linux/string.h>
++#include <net/tcp.h>
++
++#include "ppe.h"
++#include "ppe_config.h"
++#include "ppe_flow.h"
++#include "ppe_regs.h"
++#include "ppe_vp.h"
++
++/* Issue an operation and return the hardware-selected table index. */
++static int ppe_flow_op_issue(struct ppe_device *ppe_dev, u32 op_type,
++			     bool by_index, int index,
++			     struct ppe_flow_op_result *result)
++{
++	u32 val, cmd_id;
++	int ret;
++
++	lockdep_assert_held(&ppe_dev->flow_lock);
++	if (ppe_dev->flow_pending)
++		return -EBUSY;
++
++	cmd_id = ppe_dev->flow_cmd_id;
++	ppe_dev->flow_cmd_id = (cmd_id + 1) % 16;
++	val = FIELD_PREP(PPE_FLOW_OP_CMD_ID, cmd_id) |
++	      FIELD_PREP(PPE_FLOW_OP_TYPE, op_type) |
++	      FIELD_PREP(PPE_FLOW_OP_HASH_BLOCK_BITMAP, 0x3);
++	if (by_index)
++		val |= PPE_FLOW_OP_MODE |
++		       FIELD_PREP(PPE_FLOW_OP_ENTRY_INDEX, index);
++
++	if (result) {
++		result->command = val;
++		result->result_reg = PPE_FLOW_TBL_OP_RSLT_ADDR;
++	}
++	ret = regmap_write(ppe_dev->regmap, PPE_FLOW_TBL_OP_ADDR, val);
++	if (ret)
++		return ret;
++	/* Do not discard ownership merely because a completion read fails. */
++	ppe_dev->flow_pending_command = val;
++	ppe_dev->flow_pending_result_reg = PPE_FLOW_TBL_OP_RSLT_ADDR;
++	ppe_dev->flow_pending_index = by_index ? index : -1;
++	WRITE_ONCE(ppe_dev->flow_pending, true);
++	if (result)
++		result->pending = true;
++	/* Poll for completion without sleeping first. The engine normally
++	 * finishes within a few microseconds, and keeping the flow_lock owner
++	 * on the CPU lets other installers optimistically spin on the mutex
++	 * instead of blocking in uninterruptible sleep, which would otherwise
++	 * inflate the load average during a burst of new connections. Only a
++	 * slow or stuck engine falls back to the sleeping poll below.
++	 */
++	ret = regmap_read_poll_timeout(ppe_dev->regmap,
++				       PPE_FLOW_TBL_OP_RSLT_ADDR, val,
++		FIELD_GET(PPE_FLOW_OP_RSLT_CMD_ID, val) == cmd_id &&
++		FIELD_GET(PPE_FLOW_OP_RSLT_VALID_CNT, val), 0, 50);
++	if (ret == -ETIMEDOUT)
++		ret = regmap_read_poll_timeout(ppe_dev->regmap,
++					       PPE_FLOW_TBL_OP_RSLT_ADDR, val,
++			FIELD_GET(PPE_FLOW_OP_RSLT_CMD_ID, val) == cmd_id &&
++			FIELD_GET(PPE_FLOW_OP_RSLT_VALID_CNT, val), 10, 10000);
++	if (ret)
++		return ret;
++	if (result) {
++		result->result = val;
++		result->result_valid = true;
++	}
++	if (val & PPE_FLOW_OP_RSLT_FAIL) {
++		WRITE_ONCE(ppe_dev->flow_pending, false);
++		if (result)
++			result->pending = false;
++		return -ENOENT;
++	}
++	/* A wrapped command ID alone cannot prove an indexed retirement. */
++	if (by_index && FIELD_GET(PPE_FLOW_OP_RSLT_ENTRY_INDEX, val) != index)
++		return -EIO;
++	if (FIELD_GET(PPE_FLOW_OP_RSLT_ENTRY_INDEX, val) >=
++	    ppe_dev->variant->num_flow_entries)
++		return -ERANGE;
++	WRITE_ONCE(ppe_dev->flow_pending, false);
++	if (result)
++		result->pending = false;
++	return FIELD_GET(PPE_FLOW_OP_RSLT_ENTRY_INDEX, val);
++}
++
++/* The read engine is separate from the add/delete result queue. */
++static int ppe_flow_read_op_issue(struct ppe_device *ppe_dev, int index)
++{
++	u32 val, cmd_id;
++	int ret;
++
++	cmd_id = ppe_dev->flow_cmd_id;
++	ppe_dev->flow_cmd_id = (cmd_id + 1) % 16;
++	val = FIELD_PREP(PPE_FLOW_OP_CMD_ID, cmd_id) |
++	      FIELD_PREP(PPE_FLOW_OP_TYPE, PPE_FDB_OP_TYPE_GET) |
++	      FIELD_PREP(PPE_FLOW_OP_HASH_BLOCK_BITMAP, 0x3) |
++	      PPE_FLOW_OP_MODE |
++	      FIELD_PREP(PPE_FLOW_OP_ENTRY_INDEX, index);
++
++	ret = regmap_write(ppe_dev->regmap, PPE_FLOW_TBL_RD_OP_ADDR, val);
++	if (ret)
++		return ret;
++
++	ret = regmap_read_poll_timeout(ppe_dev->regmap,
++				       PPE_FLOW_TBL_RD_OP_RSLT_ADDR, val,
++		FIELD_GET(PPE_FLOW_OP_RSLT_CMD_ID, val) == cmd_id &&
++		FIELD_GET(PPE_FLOW_OP_RSLT_VALID_CNT, val), 0, 50);
++	if (ret == -ETIMEDOUT)
++		ret = regmap_read_poll_timeout(ppe_dev->regmap,
++					       PPE_FLOW_TBL_RD_OP_RSLT_ADDR, val,
++			FIELD_GET(PPE_FLOW_OP_RSLT_CMD_ID, val) == cmd_id &&
++			FIELD_GET(PPE_FLOW_OP_RSLT_VALID_CNT, val), 10, 10000);
++	if (ret)
++		return ret;
++	if (val & PPE_FLOW_OP_RSLT_FAIL)
++		return -ENOENT;
++	if (FIELD_GET(PPE_FLOW_OP_RSLT_ENTRY_INDEX, val) != index)
++		return -EIO;
++
++	return 0;
++}
++
++static int ppe_host_op_issue(struct ppe_device *ppe_dev, u32 op_type,
++			     bool by_index, int index,
++			     struct ppe_flow_op_result *result)
++{
++	u32 val, cmd_id;
++	int ret;
++
++	lockdep_assert_held(&ppe_dev->flow_lock);
++	if (ppe_dev->flow_pending)
++		return -EBUSY;
++
++	cmd_id = ppe_dev->flow_cmd_id;
++	ppe_dev->flow_cmd_id = (cmd_id + 1) % 16;
++	val = FIELD_PREP(PPE_HOST_OP_CMD_ID, cmd_id) |
++	      FIELD_PREP(PPE_HOST_OP_TYPE, op_type) |
++	      FIELD_PREP(PPE_HOST_OP_HASH_BLOCK_BITMAP, 0x3);
++	if (by_index)
++		val |= PPE_HOST_OP_MODE |
++		       FIELD_PREP(PPE_HOST_OP_ENTRY_INDEX, index);
++
++	if (result) {
++		result->command = val;
++		result->result_reg = PPE_HOST_TBL_OP_RSLT_ADDR;
++	}
++	ret = regmap_write(ppe_dev->regmap, PPE_HOST_TBL_OP_ADDR, val);
++	if (ret)
++		return ret;
++	/* Do not discard ownership merely because a completion read fails. */
++	ppe_dev->flow_pending_command = val;
++	ppe_dev->flow_pending_result_reg = PPE_HOST_TBL_OP_RSLT_ADDR;
++	ppe_dev->flow_pending_index = by_index ? index : -1;
++	WRITE_ONCE(ppe_dev->flow_pending, true);
++	if (result)
++		result->pending = true;
++	/* Fast non-sleeping poll first, sleeping fallback for a stuck engine;
++	 * see ppe_flow_op_issue() for the load-average rationale.
++	 */
++	ret = regmap_read_poll_timeout(ppe_dev->regmap,
++				       PPE_HOST_TBL_OP_RSLT_ADDR, val,
++		FIELD_GET(PPE_HOST_OP_RSLT_CMD_ID, val) == cmd_id &&
++		FIELD_GET(PPE_HOST_OP_RSLT_VALID_CNT, val), 0, 50);
++	if (ret == -ETIMEDOUT)
++		ret = regmap_read_poll_timeout(ppe_dev->regmap,
++					       PPE_HOST_TBL_OP_RSLT_ADDR, val,
++			FIELD_GET(PPE_HOST_OP_RSLT_CMD_ID, val) == cmd_id &&
++			FIELD_GET(PPE_HOST_OP_RSLT_VALID_CNT, val), 10, 10000);
++	if (ret)
++		return ret;
++	if (result) {
++		result->result = val;
++		result->result_valid = true;
++	}
++	if (val & PPE_HOST_OP_RSLT_FAIL) {
++		WRITE_ONCE(ppe_dev->flow_pending, false);
++		if (result)
++			result->pending = false;
++		return -ENOENT;
++	}
++	/* A wrapped command ID alone cannot prove an indexed retirement. */
++	if (by_index && FIELD_GET(PPE_HOST_OP_RSLT_ENTRY_INDEX, val) != index)
++		return -EIO;
++	if (FIELD_GET(PPE_HOST_OP_RSLT_ENTRY_INDEX, val) >=
++	    ppe_dev->variant->num_host_entries)
++		return -ERANGE;
++	WRITE_ONCE(ppe_dev->flow_pending, false);
++	if (result)
++		result->pending = false;
++	return FIELD_GET(PPE_HOST_OP_RSLT_ENTRY_INDEX, val);
++}
++
++/* Split an IPv6 address into CPU-order words, least significant first. */
++static void ppe_flow_ip6_words(const struct in6_addr *addr, u32 *ip)
++{
++	int i;
++
++	for (i = 0; i < 4; i++)
++		ip[i] = be32_to_cpu(addr->s6_addr32[3 - i]);
++}
++
++static void ppe_host_entry_pack(const struct ppe_flow_entry *flow, u32 *host)
++{
++	host[0] = PPE_HOST_W0_VALID;
++	if (flow->is_ipv6) {
++		u32 sip[4];
++
++		ppe_flow_ip6_words(&flow->sip.ip6, sip);
++		host[0] |= FIELD_PREP(PPE_HOST_W0_KEY_TYPE,
++				      PPE_HOST_KEY_TYPE_IPV6);
++		host[0] |= FIELD_PREP(PPE_HOST_V6_W0_IP_ADDR_0,
++				      sip[0] & GENMASK(9, 0));
++		host[1] = sip[0] >> 10 | sip[1] << 22;
++		host[2] = sip[1] >> 10 | sip[2] << 22;
++		host[3] = sip[2] >> 10 | sip[3] << 22;
++		host[4] = FIELD_PREP(PPE_HOST_V6_W4_IP_ADDR_4, sip[3] >> 10);
++	} else {
++		host[1] = be32_to_cpu(flow->sip.ip4);
++	}
++}
++
++static void ppe_flow_entry_pack(const struct ppe_flow_entry *flow, u32 *val)
++{
++	u16 dport = be16_to_cpu(flow->dport);
++	u32 pmtu, pmtu_lo, pmtu_hi;
++
++	/* Match QWRT: index the source host, keep the destination inline,
++	 * add disabled, then enable after every dependency exists.
++	 */
++	val[0] = 0;
++	val[0] |= FIELD_PREP(PPE_FLOW_W0_HOST_INDEX, flow->host_index);
++	val[0] |= FIELD_PREP(PPE_FLOW_W0_PROTOCOL_TYPE, flow->proto);
++	val[0] |= FIELD_PREP(PPE_FLOW_W0_AGE, 3);
++	if (flow->src_l3_if_valid) {
++		val[0] |= PPE_FLOW_W0_SRC_L3_IF_VALID;
++		val[0] |= FIELD_PREP(PPE_FLOW_W0_SRC_L3_IF, flow->src_l3_if);
++	}
++	val[0] |= FIELD_PREP(PPE_FLOW_W0_FWD_TYPE, flow->fwd_type);
++	if (flow->fwd_type == PPE_FLOW_FWD_TYPE_BRIDGE) {
++		val[1] = FIELD_PREP(PPE_FLOW_W1_BRIDGE_PORT, flow->bridge_port);
++		if (flow->bridge_nexthop_valid)
++			val[1] |= PPE_FLOW_W1_BRIDGE_NH_VALID |
++				  FIELD_PREP(PPE_FLOW_W1_BRIDGE_NEXT_HOP,
++					     flow->nexthop);
++	} else
++		val[1] = FIELD_PREP(PPE_FLOW_W1_NEXT_HOP, flow->nexthop);
++	val[1] |= FIELD_PREP(PPE_FLOW_W1_L4_PORT,
++			     be16_to_cpu(flow->nat_port));
++	val[1] |= FIELD_PREP(PPE_FLOW_W1_PRI_PROFILE_LO, flow->pri_profile & 1);
++	val[2] |= FIELD_PREP(PPE_FLOW_W2_PRI_PROFILE_HI, flow->pri_profile >> 1);
++	val[3] = FIELD_PREP(PPE_FLOW_W3_L4_SPORT,
++			    be16_to_cpu(flow->sport));
++	val[3] |= FIELD_PREP(PPE_FLOW_W3_L4_DPORT_LO,
++			     dport & GENMASK(3, 0));
++	val[4] = FIELD_PREP(PPE_FLOW_W4_L4_DPORT_HI, dport >> 4);
++	if (flow->is_ipv6) {
++		u32 dip[4];
++
++		ppe_flow_ip6_words(&flow->dip.ip6, dip);
++		val[0] |= PPE_FLOW_W0_ENTRY_TYPE;
++		val[4] |= FIELD_PREP(PPE_FLOW_V6_W4_IP_ADDR_0,
++				     dip[0] & GENMASK(19, 0));
++		val[5] = dip[0] >> 20 | dip[1] << 12;
++		val[6] = dip[1] >> 20 | dip[2] << 12;
++		val[7] = dip[2] >> 20 | dip[3] << 12;
++		val[8] = FIELD_PREP(PPE_FLOW_V6_W8_IP_ADDR_4, dip[3] >> 20);
++	} else {
++		u32 ip = be32_to_cpu(flow->dip.ip4);
++
++		val[2] |= FIELD_PREP(PPE_FLOW_W2_IP_ADDR_LO,
++				    ip & GENMASK(19, 0));
++		val[3] |= FIELD_PREP(PPE_FLOW_W3_IP_ADDR_HI, ip >> 20);
++	}
++
++	pmtu = min_t(u32, flow->pmtu, PPE_FLOW_PMTU_MAX);
++	pmtu_lo = pmtu & GENMASK(PPE_FLOW_PMTU_LO_BITS - 1, 0);
++	pmtu_hi = pmtu >> PPE_FLOW_PMTU_LO_BITS;
++	if (flow->is_ipv6) {
++		val[2] |= PPE_FLOW_V6_W2_PMTU_CHECK_L3;
++		val[2] |= FIELD_PREP(PPE_FLOW_V6_W2_PMTU_LO, pmtu_lo);
++		val[3] |= FIELD_PREP(PPE_FLOW_V6_W3_PMTU_HI, pmtu_hi);
++	} else {
++		val[4] |= PPE_FLOW_W4_PMTU_CHECK_L3;
++		val[4] |= FIELD_PREP(PPE_FLOW_W4_PMTU_LO, pmtu_lo);
++		val[5] |= FIELD_PREP(PPE_FLOW_W5_PMTU_HI, pmtu_hi);
++	}
++}
++
++int ppe_host_entry_add(struct ppe_device *ppe_dev,
++		       const struct ppe_flow_entry *flow,
++		       struct ppe_flow_op_result *result)
++{
++	u32 host[PPE_HOST_TBL_OP_DATA_WORDS] = {};
++	int ret;
++
++	memset(result, 0, sizeof(*result));
++	result->index = -1;
++	ppe_host_entry_pack(flow, host);
++	mutex_lock(&ppe_dev->flow_lock);
++	if (ppe_dev->flow_pending) {
++		mutex_unlock(&ppe_dev->flow_lock);
++		return -EBUSY;
++	}
++	ret = regmap_bulk_write(ppe_dev->regmap, PPE_HOST_TBL_OP_DATA_ADDR,
++				host, ARRAY_SIZE(host));
++	if (!ret)
++		ret = ppe_host_op_issue(ppe_dev, PPE_FDB_OP_TYPE_ADD, false, 0,
++					 result);
++	mutex_unlock(&ppe_dev->flow_lock);
++	if (ret >= ppe_dev->variant->num_host_entries)
++		return -ERANGE;
++	if (ret >= 0)
++		result->index = ret;
++	return ret;
++}
++
++int ppe_host_entry_del(struct ppe_device *ppe_dev, int index)
++{
++	int ret;
++
++	if (index < 0 || index >= ppe_dev->variant->num_host_entries)
++		return -EINVAL;
++
++	mutex_lock(&ppe_dev->flow_lock);
++	ret = ppe_host_op_issue(ppe_dev, PPE_FDB_OP_TYPE_DEL, true, index, NULL);
++	mutex_unlock(&ppe_dev->flow_lock);
++	return ret < 0 ? ret : 0;
++}
++
++int ppe_flow_entry_add(struct ppe_device *ppe_dev,
++		       const struct ppe_flow_entry *flow,
++		       struct ppe_flow_op_result *result)
++{
++	u32 qos[PPE_QOS_MAPPING_TBL_WORDS] = {};
++	u32 val[PPE_FLOW_TBL_OP_DATA_WORDS] = {};
++	u32 reg;
++	int ret;
++
++	memset(result, 0, sizeof(*result));
++	result->index = -1;
++	ppe_flow_entry_pack(flow, val);
++	mutex_lock(&ppe_dev->flow_lock);
++	if (ppe_dev->flow_pending) {
++		mutex_unlock(&ppe_dev->flow_lock);
++		return -EBUSY;
++	}
++	ret = regmap_bulk_write(ppe_dev->regmap, PPE_FLOW_TBL_OP_DATA_ADDR,
++				val, ARRAY_SIZE(val));
++	if (!ret)
++		ret = ppe_flow_op_issue(ppe_dev, PPE_FDB_OP_TYPE_ADD, false, 0,
++					 result);
++	if (ret >= 0 && ret < ppe_dev->variant->num_flow_entries) {
++		/* Preserve the installed row even when the side-table write fails.
++		 * Only the flowtable can retain or release all of its dependencies.
++		 */
++		result->index = ret;
++		reg = PPE_QOS_MAPPING_TBL_ADDR +
++		      PPE_QOS_MAPPING_TBL_INC * ret;
++		if (flow->priority_valid)
++			qos[0] = PPE_QOS_MAPPING_W0_INT_PRI_EN |
++				 FIELD_PREP(PPE_QOS_MAPPING_W0_INT_PRI,
++					    flow->priority);
++		ret = regmap_bulk_write(ppe_dev->regmap, reg, qos,
++					ARRAY_SIZE(qos));
++		if (!ret)
++			ret = result->index;
++	}
++	mutex_unlock(&ppe_dev->flow_lock);
++	if (ret >= ppe_dev->variant->num_flow_entries)
++		return -ERANGE;
++	return ret;
++}
++
++int ppe_flow_entry_enable(struct ppe_device *ppe_dev, int index, bool enable)
++{
++	u32 reg = PPE_FLOW_TBL_ADDR + PPE_FLOW_TBL_INC * index;
++	u32 valid = enable ? PPE_FLOW_W0_VALID : 0;
++	u32 val[PPE_FLOW_TBL_WORDS];
++	int ret;
++
++	if (index < 0 || index >= ppe_dev->variant->num_flow_entries)
++		return -EINVAL;
++
++	mutex_lock(&ppe_dev->flow_lock);
++	ret = regmap_bulk_read(ppe_dev->regmap, reg, val, ARRAY_SIZE(val));
++	if (!ret) {
++		val[0] &= ~PPE_FLOW_W0_VALID;
++		val[0] |= valid;
++		ret = regmap_bulk_write(ppe_dev->regmap, reg, val,
++					ARRAY_SIZE(val));
++	}
++	if (!ret) {
++		ret = regmap_read(ppe_dev->regmap, reg, &val[0]);
++		if (!ret && (val[0] & PPE_FLOW_W0_VALID) != valid)
++			ret = -EIO;
++	}
++	mutex_unlock(&ppe_dev->flow_lock);
++	return ret;
++}
++
++/**
++ * ppe_flow_entry_read - Read an encoded flow through the operation engine
++ * @ppe_dev: PPE device
++ * @index: Hardware flow table index
++ * @words: Returned encoded words
++ * @nwords: Number of words to read
++ *
++ * IPv6 entries span two flat table slots. The indexed read engine returns
++ * the original packed layout for both address families.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_flow_entry_read(struct ppe_device *ppe_dev, int index, u32 *words,
++			int nwords)
++{
++	int ret;
++
++	if (index < 0 || index >= ppe_dev->variant->num_flow_entries ||
++	    nwords <= 0 || nwords > PPE_FLOW_TBL_RD_RSLT_DATA_WORDS)
++		return -EINVAL;
++
++	mutex_lock(&ppe_dev->flow_lock);
++	ret = ppe_flow_read_op_issue(ppe_dev, index);
++	if (!ret)
++		ret = regmap_bulk_read(ppe_dev->regmap,
++				       PPE_FLOW_TBL_RD_RSLT_DATA_ADDR,
++				       words, nwords);
++	mutex_unlock(&ppe_dev->flow_lock);
++
++	return ret;
++}
++
++/**
++ * ppe_flow_entry_matches - Verify that a hardware slot still owns a flow
++ * @ppe_dev: PPE device
++ * @index: Hardware flow table index
++ * @flow: Software flow image to compare
++ *
++ * Hardware updates AGE on hits and sets DE_ACCE on exceptions. Keep
++ * checking VALID, the entire key and all programmed forwarding actions
++ * before attributing counters or issuing a delete by index.
++ *
++ * Return: 0 for a match, -ESTALE for a different flow, or another error.
++ */
++int ppe_flow_entry_matches(struct ppe_device *ppe_dev, int index,
++			   const struct ppe_flow_entry *flow)
++{
++	u32 expected[PPE_FLOW_TBL_OP_DATA_WORDS] = {};
++	u32 actual[PPE_FLOW_TBL_OP_DATA_WORDS] = {};
++	int nwords = flow->is_ipv6 ? 9 : PPE_FLOW_TBL_WORDS;
++	int ret;
++
++	ppe_flow_entry_pack(flow, expected);
++	expected[0] |= PPE_FLOW_W0_VALID;
++
++	ret = ppe_flow_entry_read(ppe_dev, index, actual, nwords);
++	if (ret)
++		return ret;
++
++	expected[0] &= ~PPE_FLOW_W0_AGE;
++	actual[0] &= ~PPE_FLOW_W0_AGE;
++	actual[1] &= ~PPE_FLOW_W1_DE_ACCE;
++
++	return memcmp(actual, expected, nwords * sizeof(*actual)) ?
++		-ESTALE : 0;
++}
++
++int ppe_flow_entry_del(struct ppe_device *ppe_dev, int index)
++{
++	u32 qos[PPE_QOS_MAPPING_TBL_WORDS] = {};
++	u32 reg;
++	int ret;
++
++	if (index < 0 || index >= ppe_dev->variant->num_flow_entries)
++		return -EINVAL;
++
++	mutex_lock(&ppe_dev->flow_lock);
++	ret = ppe_flow_op_issue(ppe_dev, PPE_FDB_OP_TYPE_DEL, true, index, NULL);
++	if (ret >= 0 || ret == -ENOENT) {
++		reg = PPE_QOS_MAPPING_TBL_ADDR +
++		      PPE_QOS_MAPPING_TBL_INC * index;
++		if (regmap_bulk_write(ppe_dev->regmap, reg, qos, ARRAY_SIZE(qos)))
++			dev_err(ppe_dev->dev,
++				"failed to clear QoS mapping for flow %d\n", index);
++	}
++	mutex_unlock(&ppe_dev->flow_lock);
++	return ret < 0 ? ret : 0;
++}
++
++/**
++ * ppe_flow_stats_get - Read the hit counters of a flow
++ * @ppe_dev: PPE device
++ * @index: Flow table index
++ * @packets: Returned hit packet count
++ * @bytes: Returned hit byte count
++ *
++ * The counters are free running and wrap, the caller tracks deltas.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_flow_stats_get(struct ppe_device *ppe_dev, int index, u32 *packets,
++		       u64 *bytes)
++{
++	u32 reg = PPE_FLOW_CNT_TBL_ADDR + PPE_FLOW_CNT_TBL_INC * index;
++	u32 pkts, lo, hi, hi2;
++	int ret, i;
++
++	if (index < 0 || index >= ppe_dev->variant->num_flow_entries)
++		return -EINVAL;
++
++	/* Read the row in order, bracketing it with the high byte. */
++	for (i = 0; i < 3; i++) {
++		ret = regmap_read(ppe_dev->regmap, reg + 8, &hi);
++		if (ret)
++			return ret;
++		ret = regmap_read(ppe_dev->regmap, reg, &pkts);
++		if (ret)
++			return ret;
++		ret = regmap_read(ppe_dev->regmap, reg + 4, &lo);
++		if (ret)
++			return ret;
++		ret = regmap_read(ppe_dev->regmap, reg + 8, &hi2);
++		if (ret)
++			return ret;
++		if ((hi & PPE_FLOW_CNT_W2_BYTE_CNT_HI) !=
++		    (hi2 & PPE_FLOW_CNT_W2_BYTE_CNT_HI))
++			continue;
++		*packets = pkts;
++		*bytes = (u64)FIELD_GET(PPE_FLOW_CNT_W2_BYTE_CNT_HI, hi) << 32 | lo;
++		return 0;
++	}
++	return -EAGAIN;
++}
+--- /dev/null
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow.h
+@@ -0,0 +1,129 @@
++/* SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Copyright (c) 2026 Kenneth Kasilag <kenneth@kasilag.me>
++ */
++
++/* Low level accessors of the PPE L3 flow engine: router MAC addresses,
++ * L3 interfaces, next hops, public NAT addresses and the hardware flow
++ * table itself.
++ */
++
++#ifndef __PPE_FLOW_H__
++#define __PPE_FLOW_H__
++
++#include <linux/if_ether.h>
++#include <linux/in6.h>
++#include <linux/types.h>
++
++struct ppe_device;
++
++/* Copied command completion, owned by one caller and never read back twice. */
++struct ppe_flow_op_result {
++	u32 command;
++	u32 result;
++	u32 result_reg;
++	int index;
++	bool result_valid;
++	bool pending; /* The command was issued without a definitive result. */
++};
++
++/**
++ * struct ppe_flow_nexthop - Next hop configuration of a flow.
++ * @port: Egress PPE port.
++ * @l3_if: Egress L3 interface, providing the source MAC rewrite.
++ * @mac: Destination MAC rewrite.
++ * @svid: Egress service VLAN tag, negative when absent.
++ * @cvid: Egress customer VLAN tag, negative when absent.
++ * @pub_ip_index: Index of the translated source address of SNAT flows.
++ * @dnat_ip: Translated destination address of DNAT flows.
++ */
++struct ppe_flow_nexthop {
++	bool vlan_only;
++	u8 port;
++	u8 l3_if;
++	u8 mac[ETH_ALEN];
++	int svid;
++	int cvid;
++	u8 pub_ip_index;
++	__be32 dnat_ip;
++};
++
++/**
++ * struct ppe_flow_entry - An IPv4 or IPv6 5-tuple flow.
++ * @sip: Source IP address of the matched packets.
++ * @dip: Destination IP address of the matched packets.
++ * @is_ipv6: Address family of the flow. An IPv6 flow occupies two
++ * flow table entries and two host table entries.
++ * @sport: Source L4 port.
++ * @dport: Destination L4 port.
++ * @proto: IP protocol, TCP or UDP.
++ * @fwd_type: Forward type of the flow (PPE_FLOW_FWD_TYPE_*). IPv6
++ * flows are never translated, only routed.
++ * @nexthop: Next hop entry index of the flow.
++ * @host_index: Source host-table index returned by hardware.
++ * @nat_port: Translated source port of SNAT flows, translated
++ * destination port of DNAT flows.
++ * @pmtu: Path MTU of the egress device of the flow.
++ * @priority: Internal priority selected by the flow QoS result.
++ * @priority_valid: Whether the rule carries an explicit priority action.
++ * @src_l3_if: Ingress routing interface selected by port, VLAN, PPPoE or VP.
++ * @src_l3_if_valid: Restrict hits to that ingress routing interface.
++ * @pri_profile: Enqueue selector, zero for normal destination queue lookup.
++ * @bridge_port: Egress physical or virtual port of a transparent bridge flow.
++ * @bridge_nexthop_valid: Use an MPPE VLAN-only next hop in bridge mode.
++ */
++struct ppe_flow_entry {
++	union {
++		__be32 ip4;
++		struct in6_addr ip6;
++	} sip, dip;
++	bool is_ipv6;
++	__be16 sport;
++	__be16 dport;
++	u8 proto;
++	u8 fwd_type;
++	u16 nexthop;
++	u16 host_index;
++	__be16 nat_port;
++	u16 pmtu;
++	u8 priority;
++	bool priority_valid;
++	u8 src_l3_if;
++	bool src_l3_if_valid;
++	u8 pri_profile;
++	u8 bridge_port;
++	bool bridge_nexthop_valid;
++};
++
++int ppe_flow_hw_init(struct ppe_device *ppe_dev);
++int ppe_my_mac_set(struct ppe_device *ppe_dev, int index, const u8 *addr,
++		   bool valid);
++int ppe_l3_if_set(struct ppe_device *ppe_dev, int index, const u8 *addr,
++		  int mtu, int pppoe_sid);
++int ppe_l3_if_my_mac_set(struct ppe_device *ppe_dev, int index,
++			 int my_mac, bool enable);
++int ppe_l3_if_clear(struct ppe_device *ppe_dev, int index);
++int ppe_vsi_l3_if_set(struct ppe_device *ppe_dev, int vsi, int l3_if);
++int ppe_port_l3_if_set(struct ppe_device *ppe_dev, int port, int l3_if);
++int ppe_pppoe_session_set(struct ppe_device *ppe_dev, int index,
++			  bool enable, u16 sid, const u8 *peer, int l3_if,
++			  int port);
++int ppe_pub_ip_set(struct ppe_device *ppe_dev, int index, __be32 addr);
++int ppe_nexthop_set(struct ppe_device *ppe_dev, int index,
++		    const struct ppe_flow_nexthop *nh);
++int ppe_host_entry_add(struct ppe_device *ppe_dev,
++		       const struct ppe_flow_entry *flow,
++		       struct ppe_flow_op_result *result);
++int ppe_host_entry_del(struct ppe_device *ppe_dev, int index);
++int ppe_flow_entry_add(struct ppe_device *ppe_dev,
++		       const struct ppe_flow_entry *flow,
++		       struct ppe_flow_op_result *result);
++int ppe_flow_entry_enable(struct ppe_device *ppe_dev, int index, bool enable);
++int ppe_flow_entry_read(struct ppe_device *ppe_dev, int index, u32 *words,
++			int nwords);
++int ppe_flow_entry_matches(struct ppe_device *ppe_dev, int index,
++			   const struct ppe_flow_entry *flow);
++int ppe_flow_entry_del(struct ppe_device *ppe_dev, int index);
++int ppe_flow_stats_get(struct ppe_device *ppe_dev, int index, u32 *packets,
++		       u64 *bytes);
++#endif

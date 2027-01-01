@@ -1,0 +1,520 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Fri, 01 Jan 2027 21:28:46 +0800
+Subject: [PATCH] net: ppe: retire flows and invalidate peer mappings
+
+Drain flow ownership, synchronize virtual ports and invalidate affected
+destinations when a Direct Switch peer or profile changes. Read
+statistics before releasing a flow.
+
+Link: https://github.com/VIKINGYFY/immortalwrt/issues/247
+
+Split from:
+  0507-net-ppe-bind-ipv4-and-ipv6-netfilter-flowtables.patch
+    [PATCH] net: ppe: bind IPv4 and IPv6 netfilter flowtables
+  0509-net-ethernet-qualcomm-ppe-offload-pppoe-flows.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload PPPoE flows
+  0510-net-ethernet-qualcomm-ppe-offload-flows-of-vlan-uplinks.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload flows of VLAN uplinks
+  0522-net-ppe-translate-tunnel-and-virtual-port-rules.patch
+    [PATCH] net: ppe: translate tunnel and virtual port rules
+  0523-net-ppe-diagnose-tunnel-flows-and-bind-upper-devices.patch
+    [PATCH] net: ppe: diagnose tunnel flows and bind upper devices
+  0630-08-net-ppe-drain-flows-and-report-hardware-resource-usage.patch
+    [PATCH] net: ppe: drain flows and report hardware resource usage
+  0707-net-ppe-space-repeated-hardware-add-rejections.patch
+    [PATCH] net: ppe: space repeated hardware add rejections
+  0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch
+    [PATCH] net: ppe: select Direct Switch queues per destination flow
+
+Merged from:
+  0507-net-ppe-bind-ipv4-and-ipv6-netfilter-flowtables.patch
+    [PATCH] net: ppe: bind IPv4 and IPv6 netfilter flowtables
+  0509-net-ethernet-qualcomm-ppe-offload-pppoe-flows.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload PPPoE flows
+  0510-net-ethernet-qualcomm-ppe-offload-flows-of-vlan-uplinks.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload flows of VLAN uplinks
+  0522-net-ppe-translate-tunnel-and-virtual-port-rules.patch
+    [PATCH] net: ppe: translate tunnel and virtual port rules
+  0523-net-ppe-diagnose-tunnel-flows-and-bind-upper-devices.patch
+    [PATCH] net: ppe: diagnose tunnel flows and bind upper devices
+  0630-08-net-ppe-drain-flows-and-report-hardware-resource-usage.patch
+    [PATCH] net: ppe: drain flows and report hardware resource usage
+  0707-net-ppe-space-repeated-hardware-add-rejections.patch
+    [PATCH] net: ppe: space repeated hardware add rejections
+  0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch
+    [PATCH] net: ppe: select Direct Switch queues per destination flow
+
+Previous sources (0507-net-ppe-bind-ipv4-and-ipv6-netfilter-flowtables.patch):
+  Split from:
+    0507-net-ppe-flowtable-lifecycle.patch - [PATCH] net: ethernet: qualcomm: bind diagnose and expire netfilter flowtables
+    0508-net-ethernet-qualcomm-ppe-offload-ipv6-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload IPv6 flows
+  Merged from:
+    0507-net-ppe-flowtable-lifecycle.patch - [PATCH] net: ethernet: qualcomm: bind diagnose and expire netfilter flowtables
+    0508-net-ethernet-qualcomm-ppe-offload-ipv6-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload IPv6 flows
+  Previous sources (0507-net-ppe-flowtable-lifecycle.patch):
+    Previous merged from (0507-net-ppe-flowtable-lifecycle.patch):
+      0507-01-net-ethernet-qualcomm-ppe-offload-netfilter-flowtables.patch
+      0507-02-net-ethernet-qualcomm-ppe-expose-flowtable-diagnostics.patch
+      0507-03-net-ethernet-qualcomm-ppe-bind-netfilter-flowtables.patch
+      0507-04-net-ethernet-qualcomm-ppe-expire-flows-of-link-down-ports.patch
+
+Previous sources (0522-net-ppe-translate-tunnel-and-virtual-port-rules.patch):
+  Split from:
+    0514-01-net-ppe-tunnel-transactions.patch - [PATCH] net: ethernet: qualcomm: implement tunnel encap and decap transactions
+    0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch - [PATCH] net: ethernet: qualcomm: implement IPIP6 and DS-Lite tunnel rows
+    0514-03-net-ethernet-qualcomm-ppe-offload-map-e-fmrs.patch - [PATCH] net: ethernet: qualcomm: ppe: offload MAP-E FMR flows
+    0514-04-net-ppe-tunnel-underlay-and-lwt.patch - [PATCH] net: ethernet: qualcomm: compose tunnel underlays and LWT routes
+    0518-net-ppe-virtual-port-forwarding.patch - [PATCH] net: ethernet: qualcomm: offload and deliver virtual port flows
+    0519-net-ppe-virtual-port-ingress.patch - [PATCH] net: ethernet: qualcomm: route and inject virtual port ingress
+    0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0524-net-ethernet-qualcomm-ppe-configure-ingress-virtual-port-L3.patch - [PATCH] net: ethernet: qualcomm: ppe: configure ingress virtual port L3
+    0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - [PATCH] net: ethernet: qualcomm: ppe: report flow rejection stages
+    0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+    0528-net-ethernet-qualcomm-ppe-program-flow-path-mtu.patch - [PATCH] net: ethernet: qualcomm: ppe: program the flow path MTU
+  Merged from:
+    0514-01-net-ppe-tunnel-transactions.patch - [PATCH] net: ethernet: qualcomm: implement tunnel encap and decap transactions
+    0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch - [PATCH] net: ethernet: qualcomm: implement IPIP6 and DS-Lite tunnel rows
+    0514-03-net-ethernet-qualcomm-ppe-offload-map-e-fmrs.patch - [PATCH] net: ethernet: qualcomm: ppe: offload MAP-E FMR flows
+    0514-04-net-ppe-tunnel-underlay-and-lwt.patch - [PATCH] net: ethernet: qualcomm: compose tunnel underlays and LWT routes
+    0518-net-ppe-virtual-port-forwarding.patch - [PATCH] net: ethernet: qualcomm: offload and deliver virtual port flows
+    0519-net-ppe-virtual-port-ingress.patch - [PATCH] net: ethernet: qualcomm: route and inject virtual port ingress
+    0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0524-net-ethernet-qualcomm-ppe-configure-ingress-virtual-port-L3.patch - [PATCH] net: ethernet: qualcomm: ppe: configure ingress virtual port L3
+    0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - [PATCH] net: ethernet: qualcomm: ppe: report flow rejection stages
+    0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+    0528-net-ethernet-qualcomm-ppe-program-flow-path-mtu.patch - [PATCH] net: ethernet: qualcomm: ppe: program the flow path MTU
+  Previous sources (0514-01-net-ppe-tunnel-transactions.patch):
+    Merged from:
+      0514-01-net-ethernet-qualcomm-ppe-recognize-tunnel-flow-rules.patch
+      0514-02-net-ethernet-qualcomm-ppe-add-tunnel-decap-transactions.patch
+      0514-03-net-ethernet-qualcomm-ppe-add-tunnel-encap-transactions.patch
+      0514-04-net-ethernet-qualcomm-ppe-add-dedicated-tunnel-ports.patch
+    Based on work by:
+      Kenneth Kasilag <kenneth@kasilag.me>
+  Previous sources (0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch):
+    Merged from:
+      0514-05-net-ethernet-qualcomm-ppe-build-ipip6-tunnel-rows.patch
+      0514-06-net-ethernet-qualcomm-ppe-offload-ds-lite-flows.patch
+    Based on work by:
+      Kenneth Kasilag <kenneth@kasilag.me>
+  Previous sources (0514-03-net-ethernet-qualcomm-ppe-offload-map-e-fmrs.patch):
+    Based on work by:
+      Kenneth Kasilag <kenneth@kasilag.me>
+  Previous sources (0514-04-net-ppe-tunnel-underlay-and-lwt.patch):
+    Merged from:
+      0514-04-net-ppe-tunnel-underlay-and-lwt.patch - net: ethernet: qualcomm: compose tunnel underlays and LWT routes
+      0682-net-ppe-avoid-rtnl-wait-in-tunnel-flow-add.patch - net: ppe: avoid waiting for RTNL during tunnel flow creation
+    Previous merged from (0514-04-net-ppe-tunnel-underlay-and-lwt.patch):
+      0514-08-net-ethernet-qualcomm-ppe-compose-tunnel-underlays.patch
+      0514-09-net-ethernet-qualcomm-ppe-offload-ip6-lwt-tunnels.patch
+  Previous sources (0518-net-ppe-virtual-port-forwarding.patch):
+    Previous merged from (0518-net-ppe-virtual-port-forwarding.patch):
+      0518-01-net-ethernet-qualcomm-ppe-offload-flows-to-virtual-ports.patch
+      0518-02-net-ethernet-qualcomm-ppe-deliver-virtual-port-flows-on-rx.patch
+  Previous sources (0519-net-ppe-virtual-port-ingress.patch):
+    Previous merged from (0519-net-ppe-virtual-port-ingress.patch):
+      0519-01-net-ethernet-qualcomm-ppe-route-virtual-port-ingress.patch
+      0519-02-net-ethernet-qualcomm-ppe-inject-virtual-port-uplink.patch
+  Previous sources (0520-net-ppe-virtual-port-redirect-ownership.patch):
+    Previous merged from (0520-net-ppe-virtual-port-redirect-ownership.patch):
+      0520-01-net-ethernet-qualcomm-ppe-intercept-virtual-port-uplink.patch
+      0520-02-net-ethernet-qualcomm-ppe-harden-virtual-port-rx-and-teardown.patch
+  Previous sources (0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch):
+    Original-author: JiaY-shi <shi05275@163.com>
+    Merged from:
+      0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+      0590-net-ethernet-qualcomm-ppe-use-ipq5332-mppe-config.patch - net: ethernet: qualcomm: ppe: use IPQ5332 MPPE config
+  Previous sources (0524-net-ethernet-qualcomm-ppe-configure-ingress-virtual-port-L3.patch):
+    Original-author: JiaY-shi <shi05275@163.com>
+  Previous sources (0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch):
+    Original-author: JiaY-shi <shi05275@163.com>
+    Merged from:
+      0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - net: ethernet: qualcomm: ppe: report flow rejection stages
+      0631-net-ethernet-qualcomm-ppe-label-drop-reason-counters.patch - net: ethernet: qualcomm: label PPE drop reason counters
+  Previous sources (0526-02-net-ppe-dsa-l3-binding.patch):
+    Original-author: Akshay Kakatkar <me@kakatkarakshay.dev>
+    Merged from:
+      0526-02-net-ppe-dsa-l3-binding.patch - net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+      0621-net-ethernet-qualcomm-ppe-support-PPPoE-over-DSA.patch - net: ethernet: qualcomm: ppe: support PPPoE over DSA
+    Previous merged from (0526-02-net-ppe-dsa-l3-binding.patch):
+      0526-02-net-ethernet-qualcomm-ppe-offload-flows-to-dsa-user-ports.patch
+      0526-03-net-ethernet-qualcomm-ppe-write-complete-L3-binding-rows.patch
+    Link: https://github.com/openwrt/openwrt/commit/142104bb90b3d7685b2a96f04f29b76cbd1e5ee9
+  Previous sources (0528-net-ethernet-qualcomm-ppe-program-flow-path-mtu.patch):
+    Original-author: Akshay Kakatkar <me@kakatkarakshay.dev>
+    Link: https://github.com/everything411/qsdk/blob/4d49909b60dd04642026da43018d26c813e079b5/qca/src/qca-ssdk/include/hsl/hppe/hppe_flow_reg.h
+    Link: https://github.com/everything411/qsdk/blob/4d49909b60dd04642026da43018d26c813e079b5/qca/src/qca-ssdk/src/adpt/hppe/adpt_hppe_flow.c
+    Link: https://github.com/everything411/qsdk/blob/4d49909b60dd04642026da43018d26c813e079b5/qca/src/qca-nss-ppe/drv/ppe_drv/ppe_drv_flow.c
+
+Previous sources (0523-net-ppe-diagnose-tunnel-flows-and-bind-upper-devices.patch):
+  Split from:
+    0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch - [PATCH] net: ethernet: qualcomm: implement IPIP6 and DS-Lite tunnel rows
+    0518-net-ppe-virtual-port-forwarding.patch - [PATCH] net: ethernet: qualcomm: offload and deliver virtual port flows
+    0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - [PATCH] net: ethernet: qualcomm: ppe: report flow rejection stages
+    0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+  Merged from:
+    0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch - [PATCH] net: ethernet: qualcomm: implement IPIP6 and DS-Lite tunnel rows
+    0518-net-ppe-virtual-port-forwarding.patch - [PATCH] net: ethernet: qualcomm: offload and deliver virtual port flows
+    0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - [PATCH] net: ethernet: qualcomm: ppe: report flow rejection stages
+    0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+
+Previous sources (0630-08-net-ppe-drain-flows-and-report-hardware-resource-usage.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+  Split from:
+    0612-net-ethernet-qualcomm-ppe-share-identical-next-hops.patch - [PATCH] net: ethernet: qualcomm: ppe: share identical next hops
+    0617-net-ethernet-qualcomm-ppe-report-ipv4-ipv6-flow-counts.patch - [PATCH] net: ethernet: qualcomm: ppe: report IPv4 and IPv6 flow counts
+    0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+    0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch - [PATCH] net: ethernet: qualcomm: ppe: harden QCA4B lifecycle
+    0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+    0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+    0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - [PATCH] net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+    0657-net-ppe-vp-uplink-lifecycle.patch - [PATCH] net: ethernet: qualcomm: manage virtual port uplink ownership
+    0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+    0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+    0684-net-ppe-retain-unknown-mutation-ownership.patch - [PATCH] net: ppe: retain ownership after ambiguous table mutations
+    0694-net-ppe-account-bridge-stats-before-flow-removal.patch - [PATCH] net: ethernet: qualcomm: ppe: account upper stats before flow removal
+  Merged from:
+    0612-net-ethernet-qualcomm-ppe-share-identical-next-hops.patch - [PATCH] net: ethernet: qualcomm: ppe: share identical next hops
+    0617-net-ethernet-qualcomm-ppe-report-ipv4-ipv6-flow-counts.patch - [PATCH] net: ethernet: qualcomm: ppe: report IPv4 and IPv6 flow counts
+    0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+    0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch - [PATCH] net: ethernet: qualcomm: ppe: harden QCA4B lifecycle
+    0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+    0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+    0651-04-net-ppe-physical-flow-resource-diagnostics.patch - [PATCH] net: ppe: report directional and physical flow resource budgets
+    0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - [PATCH] net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+    0657-net-ppe-vp-uplink-lifecycle.patch - [PATCH] net: ethernet: qualcomm: manage virtual port uplink ownership
+    0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+    0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+    0684-net-ppe-retain-unknown-mutation-ownership.patch - [PATCH] net: ppe: retain ownership after ambiguous table mutations
+    0694-net-ppe-account-bridge-stats-before-flow-removal.patch - [PATCH] net: ethernet: qualcomm: ppe: account upper stats before flow removal
+  Previous sources (0640-net-ethernet-qualcomm-ppe-harden-qca4b-lifecycle.patch):
+    Quarantine a QCA4B VP when ATH or hardware rollback cannot restore the
+    previous state. Invalidate flows referencing a QCA4B VP when its MAC, MTU,
+    or bridge topology changes so stale hardware rows cannot survive
+    reconfigure.
+  Previous sources (0648-net-ppe-flow-ownership-readback.patch):
+    Previous merged from (0648-net-ppe-flow-ownership-readback.patch):
+      0648-net-ethernet-qualcomm-ppe-add-indexed-flow-readback.patch
+      0649-net-ethernet-qualcomm-ppe-enforce-flow-index-ownership.patch
+  Previous sources (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    Merged from:
+      0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - net: ppe: own flow identity and retirement lifecycle
+      0682-net-ppe-read-flow-byte-counters-consistently.patch - net: ppe: read flow byte counters consistently
+    Previous split from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    Previous merged from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+      0683-net-ppe-drain-flow-blocks-outside-rcu-walks.patch - net: ppe: drain flow blocks outside RCU hash walks
+    Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+      0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+      0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+  Previous sources (0651-04-net-ppe-physical-flow-resource-diagnostics.patch):
+    Split from:
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    Merged from:
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+      0684-net-ppe-report-physical-flow-budget-in-diagnostics.patch - net: ppe: report physical flow budgets in resource diagnostics
+    Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+      0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+      0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+  Previous sources (0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch):
+    Merged from:
+      0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+      0674-net-ppe-drop-quarantined-egress-reference.patch - net: ppe: release quarantined flow egress references
+  Previous sources (0657-net-ppe-vp-uplink-lifecycle.patch):
+    Previous merged from (0657-net-ppe-vp-uplink-lifecycle.patch):
+      0657-net-ethernet-qualcomm-ppe-optimize-vp-uplink-tx.patch
+      0658-net-ethernet-qualcomm-ppe-protect-vp-uplink-handoff.patch
+      0659-net-ethernet-qualcomm-ppe-quiesce-vp-carrier-tx.patch
+      0661-net-ethernet-qualcomm-ppe-initialize-vp-network-header.patch
+  Previous sources (0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch):
+    Link: https://github.com/everything411/qsdk/tree/21a8d13393aa8c7d2abf806e62a8dac2ba7af52f
+
+Previous sources (0707-net-ppe-space-repeated-hardware-add-rejections.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+
+Previous sources (0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: Akshay Kakatkar <me@kakatkarakshay.dev>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -4644,3 +4644,266 @@
+ 
+ 	return ret;
+ }
++
++static void ppe_ft_flow_destroy_locked(struct ppe_flowtable *ft,
++				       struct ppe_ft_flow *flow)
++{
++	lockdep_assert_held(&ft->lock);
++
++	rhashtable_remove_fast(&ft->flows, &flow->node, ppe_ft_params);
++	ppe_ft_flow_count_dec(ft, flow);
++
++	if (ppe_ft_flow_hw_del(ft, flow, true)) {
++		ppe_ft_flow_deps_put(ft, flow);
++	} else {
++		ppe_ft_flow_quarantine(ft, flow);
++		flow = NULL;
++	}
++
++	kfree_rcu(flow, rcu);
++}
++
++static int ppe_ft_flow_destroy(struct ppe_flowtable *ft,
++			       struct flow_cls_offload *f)
++{
++	struct ppe_ft_flow *flow;
++
++	guard(mutex)(&ft->lock);
++	ppe_ft_retry_clear(ft, f->cookie);
++	flow = rhashtable_lookup_fast(&ft->flows, &f->cookie, ppe_ft_params);
++	if (!flow)
++		return -ENOENT;
++
++	ppe_ft_flow_destroy_locked(ft, flow);
++	return 0;
++}
++
++/* The active list and its objects are stable under ft->lock. Hardware
++ * retirement may sleep, so do not perform it inside an RCU hash walk.
++ * One pass releases a block without revisiting unrelated blocks after
++ * every removal. A NULL block drains all rules left at final teardown.
++ */
++static void ppe_ft_flow_drain(struct ppe_flowtable *ft,
++			      const struct flow_block *block)
++{
++	struct ppe_ft_flow *flow, *tmp;
++
++	guard(mutex)(&ft->lock);
++	list_for_each_entry_safe(flow, tmp, &ft->active_flows, active_node) {
++		if (block && flow->block != block)
++			continue;
++		if (block)
++			atomic_long_inc(&ft->destroy_calls);
++		ppe_ft_flow_destroy_locked(ft, flow);
++	}
++}
++
++static void ppe_ft_invalidate_locked(struct ppe_flowtable *ft,
++				     struct ppe_ft_flow *flow)
++{
++	lockdep_assert_held(&ft->lock);
++	if (ppe_ft_flow_hw_del(ft, flow, true)) {
++		ppe_ft_flow_forget(ft, flow);
++	} else {
++		rhashtable_remove_fast(&ft->flows, &flow->node, ppe_ft_params);
++		ppe_ft_flow_count_dec(ft, flow);
++		ppe_ft_flow_quarantine(ft, flow);
++	}
++	ft->topology_invalidated++;
++}
++
++/* The owner array is stable under ft->lock. A bounded indexed walk avoids
++ * restarting a mutable hash walk after every deletion. Quarantine entries
++ * keep their hardware leases but are never retired a second time here.
++ */
++void ppe_flowtable_vp_invalidate(struct ppe_device *ppe_dev, int vp)
++{
++	struct ppe_flowtable *ft = ppe_dev->flowtable;
++	struct ppe_ft_flow *flow;
++	int i;
++
++	if (!ft || vp < 0)
++		return;
++	mutex_lock(&ft->lock);
++	ft->topology_seq++;
++	for (i = 0; i < ppe_dev->variant->num_flow_entries; i++) {
++		flow = ft->flow_owners[i];
++		if (!flow || !list_empty(&flow->zombie_node) ||
++		    (flow->vp != vp && flow->ivp != vp))
++			continue;
++		ppe_ft_invalidate_locked(ft, flow);
++	}
++	mutex_unlock(&ft->lock);
++}
++
++/* Withdraw only the affected downlink rows. Normal flowtable refresh
++ * re-resolves the current destination, including a roam on the same VAP.
++ */
++static void ppe_ft_ds_invalidate(struct ppe_flowtable *ft, int vp,
++				 const u8 *addr, u8 profile)
++{
++	struct ppe_ft_flow *flow, *tmp;
++
++	lockdep_assert_held(&ft->lock);
++	list_for_each_entry_safe(flow, tmp, &ft->active_flows, active_node) {
++		if (vp >= 0 && flow->vp != vp)
++			continue;
++		if (addr) {
++			if (!ether_addr_equal(flow->rule.data.eth.dst, addr))
++				continue;
++		} else if (flow->entry.pri_profile != profile) {
++			continue;
++		}
++		ppe_ft_invalidate_locked(ft, flow);
++	}
++}
++
++int ppe_flowtable_ds_peer(struct ppe_device *ppe_dev, int vp, const u8 *addr,
++			  u8 profile, bool add)
++{
++	struct ppe_flowtable *ft = ppe_dev->flowtable;
++	struct ppe_ft_ds_peer *peer;
++	u32 old;
++
++	if (!ft)
++		return -ENODEV;
++	guard(mutex)(&ft->lock);
++	if (add && (ft->ds_blocked & BIT(profile)))
++		return -EIO;
++	peer = ppe_ft_ds_find(ft, vp, addr);
++	if (!peer) {
++		if (!add)
++			return 0;
++		peer = kzalloc_obj(*peer);
++		if (!peer)
++			return -ENOMEM;
++		peer->vp = vp;
++		ether_addr_copy(peer->addr, addr);
++		hash_add(ft->ds_peers, &peer->node, ether_addr_to_u64(addr));
++	}
++	old = peer->profiles;
++	if (add)
++		peer->profiles |= BIT(profile);
++	else
++		peer->profiles &= ~BIT(profile);
++	if (old == peer->profiles)
++		return 0;
++	if (!peer->profiles) {
++		hash_del(&peer->node);
++		kfree(peer);
++	}
++	ppe_ft_ds_invalidate(ft, vp, addr, profile);
++	return ft->ds_blocked & (old | BIT(profile)) ? -EIO : 0;
++}
++
++int ppe_flowtable_ds_flush(struct ppe_device *ppe_dev, int vp, u8 profile)
++{
++	struct ppe_flowtable *ft = ppe_dev->flowtable;
++	struct ppe_ft_ds_peer *peer;
++	struct hlist_node *tmp;
++	int bucket;
++
++	if (!ft)
++		return -ENODEV;
++	guard(mutex)(&ft->lock);
++	hash_for_each_safe(ft->ds_peers, bucket, tmp, peer, node) {
++		if (vp >= 0 && peer->vp != vp)
++			continue;
++		peer->profiles &= ~BIT(profile);
++		if (!peer->profiles) {
++			hash_del(&peer->node);
++			kfree(peer);
++		}
++	}
++	ppe_ft_ds_invalidate(ft, vp, NULL, profile);
++	return ft->ds_blocked & BIT(profile) ? -EIO : 0;
++}
++
++static int ppe_ft_flow_stats(struct ppe_flowtable *ft,
++			     struct flow_cls_offload *f)
++{
++	struct ppe_ft_flow *flow;
++	int ret;
++
++	/* Serialize the identity read with replacement and deletion. A counter
++	 * at an index is meaningful only while the complete row still matches.
++	 */
++	mutex_lock(&ft->lock);
++
++	flow = rhashtable_lookup_fast(&ft->flows, &f->cookie, ppe_ft_params);
++	if (!flow) {
++		mutex_unlock(&ft->lock);
++		return -ENOENT;
++	}
++
++	/* Leave a flow with unusable egress quiet so the flowtable can
++	 * expire it instead of refreshing its conntrack timeout.
++	 */
++	if (!ppe_ft_flow_egress_ready(ft, flow)) {
++		mutex_unlock(&ft->lock);
++		return 0;
++	}
++
++	if (ft->flow_owners[flow->index] != flow) {
++		atomic_long_inc(&ft->flow_stale_stats);
++		mutex_unlock(&ft->lock);
++		return 0;
++	}
++
++	ret = ppe_flow_entry_matches(ft->ppe_dev, flow->index, &flow->entry);
++	if (ret == -ENOENT || ret == -ESTALE) {
++		atomic_long_inc(&ft->flow_stale_stats);
++		mutex_unlock(&ft->lock);
++		return 0;
++	}
++	if (ret) {
++		atomic_long_inc(&ft->flow_readback_failures);
++		mutex_unlock(&ft->lock);
++		return ret;
++	}
++
++	ret = ppe_ft_flow_collect_stats(ft, flow, &f->stats);
++
++	mutex_unlock(&ft->lock);
++
++	return ret;
++}
++
++static const char *ppe_ft_reason_name(bool cpu, int code)
++{
++	if (cpu) {
++		switch (code) {
++		case 89:
++			return "L3 flow source interface check failed";
++		case 148:
++			return "L3 route host mismatch action";
++		case 162:
++			return "L3 no-route action";
++		case 163:
++			return "L3 no-route next-hop invalid action";
++		case 167:
++			return "L3 flow miss action";
++		default:
++			return NULL;
++		}
++	}
++
++	switch (code) {
++	case 0:
++		return "None (no drop reason)";
++	case 73:
++		return "L3 no-route action drop";
++	case 74:
++		return "L3 no-route next-hop invalid action drop";
++	case 77:
++		return "L3 flow action drop";
++	case 78:
++		return "L3 flow miss action drop";
++	case 80:
++		return "L2 MTU checking fail drop";
++	case 122:
++		return "pause frame";
++	default:
++		return NULL;
++	}
++}

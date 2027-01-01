@@ -1,0 +1,645 @@
+From: JiaY-shi <shi05275@163.com>
+Date: Fri, 01 Jan 2027 21:28:46 +0800
+Subject: [PATCH] net: ppe: manage Direct Switch profiles and virtual ports
+
+Acquire and release hardware ring resources, bind enqueue profiles to
+destinations and remove their flows before returning virtual ports.
+
+Link: https://github.com/VIKINGYFY/immortalwrt/issues/247
+
+Split from:
+  0663-01-net-ppe-own-direct-switch-ring-and-queue-transport.patch
+    [PATCH] net: ppe: own Direct Switch ring and queue transport
+  0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch
+    [PATCH] net: ppe: select Direct Switch queues per destination flow
+
+Merged from:
+  0663-01-net-ppe-own-direct-switch-ring-and-queue-transport.patch
+    [PATCH] net: ppe: own Direct Switch ring and queue transport
+  0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch
+    [PATCH] net: ppe: select Direct Switch queues per destination flow
+
+Previous sources (0663-01-net-ppe-own-direct-switch-ring-and-queue-transport.patch):
+  Split from:
+    0663-net-ppe-direct-switch-transport.patch - [PATCH] net: ethernet: qualcomm: implement Direct Switch ring transport
+    0673-net-ppe-ds-producer-lifecycle.patch - [PATCH] net: ethernet: qualcomm: quiesce and resume Direct Switch producers
+    0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+    0701-net-ppe-flush-Direct-Switch-queues-before-ring-teardown.patch - [PATCH] net: ppe: flush Direct Switch queues before ring teardown
+  Merged from:
+    0663-net-ppe-direct-switch-transport.patch - [PATCH] net: ethernet: qualcomm: implement Direct Switch ring transport
+    0673-net-ppe-ds-producer-lifecycle.patch - [PATCH] net: ethernet: qualcomm: quiesce and resume Direct Switch producers
+    0688-net-ppe-ds-add-optional-ring-progress-statistics.patch - [PATCH] net: ppe: add optional Direct Switch progress statistics
+    0698-net-ethernet-qualcomm-ppe-select-datapath-parameters-from-match-data.patch - [PATCH] net: ethernet: qualcomm: ppe: select datapath parameters from match data
+    0701-net-ppe-flush-Direct-Switch-queues-before-ring-teardown.patch - [PATCH] net: ppe: flush Direct Switch queues before ring teardown
+    0702-net-ppe-pin-Direct-Switch-nodes-to-PCIe-paths.patch - [PATCH] net: ppe: pin Direct Switch nodes to PCIe paths
+  Previous sources (0663-net-ppe-direct-switch-transport.patch):
+    Merged from:
+      0663-net-ethernet-qualcomm-ppe-add-direct-switch-ring-transport.patch
+      0664-net-ethernet-qualcomm-ppe-coalesce-DS-index-retries.patch
+      0665-net-ethernet-qualcomm-ppe-wake-stalled-DS-refill.patch
+      0666-net-ethernet-qualcomm-ppe-expose-DS-availability.patch
+    Based on work by:
+      JiaY-shi <shi05275@163.com>
+    Link: https://git.codelinaro.org/clo/qsdk/oss/lklm/nss-dp/-/tree/23928147cfb6f55638cc0a27f700831623ed679c
+    Link: https://git.codelinaro.org/clo/qsdk/oss/lklm/nss-ppe/-/tree/d53eff24bf257a8bb1b2f68beb3aa06332bfd567
+  Previous sources (0673-net-ppe-ds-producer-lifecycle.patch):
+    Merged from:
+      0673-net-ppe-ds-producer-lifecycle.patch - net: ethernet: qualcomm: quiesce and resume Direct Switch producers
+      0676-net-ppe-support-three-ipq9574-ds-nodes.patch - net: ppe: provide three Direct Switch nodes on IPQ9574
+    Previous merged from (0673-net-ppe-ds-producer-lifecycle.patch):
+      0673-net-ethernet-qualcomm-ppe-detach-quarantined-DS-clients.patch
+      0674-net-ethernet-qualcomm-ppe-continue-bounded-DS-producers.patch
+  Previous sources (0701-net-ppe-flush-Direct-Switch-queues-before-ring-teardown.patch):
+    Based on the recovery sequence in QSDK win_qsdk.common.1.0.r51:
+      nss-dp 2320bbdf0896f7d9d1ebfb518839b1b1472fa937
+      nss-ppe c21e61f095df6d2a9ac056e7780220409506f34b
+      qca-ssdk 046f4cf1e0659ec5f97f604890457c52b0f1521a
+
+Previous sources (0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
+@@ -751,3 +751,579 @@
+ 	ppe_ds_write(ds, EDMA_REG_TX_MOD_TIMER(r), EDMA_TX_MOD_TIMER);
+ 	ppe_ds_write(ds, EDMA_REG_TX_INT_CTRL(r), EDMA_TX_NE_INT_EN);
+ }
++
++static void ppe_ds_free(struct qcom_ppe_ds *ds)
++{
++	struct device *dev = ds->provider->ppe_dev->dev;
++	unsigned int rx = ds->cfg.ppe2tcl_count, tx = ds->cfg.reo2ppe_count;
++	int i;
++
++	for (i = 0; i < ds->requested_irqs; i++)
++		free_irq(ds->provider->irqs[ds->ring - 1][i], ds);
++	if (ds->napi_dev) {
++		netif_napi_del(&ds->napi);
++		free_netdev(ds->napi_dev);
++	}
++	if (ds->fill)
++		dma_free_coherent(dev, rx * sizeof(*ds->fill), ds->fill, ds->fill_dma);
++	if (ds->complete)
++		dma_free_coherent(dev, tx * sizeof(*ds->complete), ds->complete, ds->complete_dma);
++	if (ds->rx_secondary)
++		dma_free_coherent(dev, rx * 32, ds->rx_secondary, ds->rx_secondary_dma);
++	if (ds->tx_secondary)
++		dma_free_coherent(dev, tx * 32, ds->tx_secondary, ds->tx_secondary_dma);
++	/* AUTOREMOVE_CONSUMER is managed by the driver core. Explicit deletion
++	 * is valid only for stateless links and warns during consumer unbind.
++	 */
++	put_device(ds->cfg.wlan_dev);
++	kfree(ds);
++}
++
++struct qcom_ppe_ds *qcom_ppe_ds_register(const struct qcom_ppe_ds_config *cfg)
++{
++	struct ppe_ds_provider *provider;
++	struct qcom_ppe_ds *ds;
++	struct device *dev;
++	unsigned long flags;
++	int node, i, ret = -ENODEV;
++
++	if (!cfg || !cfg->wlan_dev || !cfg->ops || !cfg->ops->set_start_indices ||
++	    !cfg->ops->get_tcl_cons ||
++	    !cfg->ops->set_tcl_prod || !cfg->ops->get_reo_prod ||
++	    !cfg->ops->set_reo_cons || !cfg->ops->refill || !cfg->ops->release ||
++	    !ppe_ds_ring_valid(cfg->ppe2tcl, cfg->ppe2tcl_count) ||
++	    !ppe_ds_ring_valid(cfg->reo2ppe, cfg->reo2ppe_count) ||
++	    cfg->buffer_size < 1536 || cfg->buffer_size > 16383)
++		return ERR_PTR(-EINVAL);
++	mutex_lock(&ppe_ds_lock);
++	provider = ppe_ds_provider;
++	if (!provider || provider->removing)
++		goto unlock;
++	dev = provider->ppe_dev->dev;
++	if (!ppe_ds_identity_dma(dev) || !ppe_ds_identity_dma(cfg->wlan_dev)) {
++		ret = -EOPNOTSUPP;
++		goto unlock;
++	}
++	node = ipq_wifi_pci_index(cfg->wlan_dev->of_node, "pci17cb,1109");
++	if (node < 0) {
++		ret = node;
++		goto unlock;
++	}
++	if (node >= provider->num_nodes) {
++		ret = -ENOSPC;
++		goto unlock;
++	}
++	if (provider->nodes[node]) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	if (!try_module_get(THIS_MODULE))
++		goto unlock;
++	ds = kzalloc(sizeof(*ds), GFP_KERNEL);
++	if (!ds) {
++		ret = -ENOMEM;
++		goto put_module;
++	}
++	ds->provider = provider;
++	ds->cfg = *cfg;
++	get_device(cfg->wlan_dev);
++	ds->ring = node + 1;
++	ds->profile = PPE_DS_PROFILE_BASE - node;
++	ds->queue = PPE_DS_QUEUE_BASE + node * PPE_DS_QUEUES;
++	mutex_init(&ds->lock);
++	spin_lock_init(&ds->index_lock);
++	hrtimer_setup(&ds->poll_timer, ppe_ds_poll_retry, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	ds->napi_dev = alloc_netdev_dummy(0);
++	if (!ds->napi_dev) {
++		ret = -ENOMEM;
++		goto free_ds;
++	}
++	netif_napi_add(ds->napi_dev, &ds->napi, ppe_ds_poll);
++	ds->fill = dma_alloc_coherent(dev, cfg->ppe2tcl_count * sizeof(*ds->fill),
++				      &ds->fill_dma, GFP_KERNEL);
++	ds->complete = dma_alloc_coherent(dev, cfg->reo2ppe_count * sizeof(*ds->complete),
++					  &ds->complete_dma, GFP_KERNEL);
++	ds->rx_secondary = dma_alloc_coherent(dev, cfg->ppe2tcl_count * 32,
++					      &ds->rx_secondary_dma, GFP_KERNEL);
++	ds->tx_secondary = dma_alloc_coherent(dev, cfg->reo2ppe_count * 32,
++					      &ds->tx_secondary_dma, GFP_KERNEL);
++	if (!ds->fill || !ds->complete || !ds->rx_secondary || !ds->tx_secondary) {
++		ret = -ENOMEM;
++		goto free_ds;
++	}
++	if (ds->fill_dma > U32_MAX - cfg->ppe2tcl_count * sizeof(*ds->fill) + 1 ||
++	    ds->complete_dma > U32_MAX - cfg->reo2ppe_count * sizeof(*ds->complete) + 1 ||
++	    ds->rx_secondary_dma > U32_MAX - cfg->ppe2tcl_count * 32 + 1 ||
++	    ds->tx_secondary_dma > U32_MAX - cfg->reo2ppe_count * 32 + 1) {
++		ret = -ERANGE;
++		goto free_ds;
++	}
++	/* Managed link makes the WLAN consumer stop before supplier unbind. */
++	ds->link = device_link_add(cfg->wlan_dev, dev, DL_FLAG_AUTOREMOVE_CONSUMER);
++	if (!ds->link) {
++		ret = -EINVAL;
++		goto free_ds;
++	}
++	ppe_ds_configure(ds);
++	if (ds->faulted || ds->rx_prod >= cfg->ppe2tcl_count ||
++	    ds->fill_prod >= cfg->ppe2tcl_count || ds->tx_cons >= cfg->reo2ppe_count ||
++	    ds->complete_cons >= cfg->reo2ppe_count) {
++		ret = -EIO;
++		goto free_ds;
++	}
++	ret = cfg->ops->set_start_indices(cfg->priv, ds->rx_prod, ds->tx_cons);
++	if (ret)
++		goto free_ds;
++	for (i = 0; i < PPE_DS_IRQ_COUNT; i++) {
++		ret = request_irq(provider->irqs[node][i], ppe_ds_interrupt, 0,
++				  "qcom-ppe-ds", ds);
++		if (ret)
++			goto free_ds;
++		ds->requested_irqs++;
++	}
++	spin_lock_irqsave(&ppe_ds_fault_lock, flags);
++	provider->nodes[node] = ds;
++	spin_unlock_irqrestore(&ppe_ds_fault_lock, flags);
++	mutex_unlock(&ppe_ds_lock);
++	return ds;
++
++free_ds:
++	ppe_ds_free(ds);
++put_module:
++	module_put(THIS_MODULE);
++unlock:
++	mutex_unlock(&ppe_ds_lock);
++	return ERR_PTR(ret);
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_register);
++
++int qcom_ppe_ds_start(struct qcom_ppe_ds *ds)
++{
++	unsigned long flags;
++	int ret;
++
++	mutex_lock(&ds->lock);
++	if (ds->ever_started || ds->faulted) {
++		ret = -EINVAL;
++		goto unlock;
++	}
++	do {
++		ret = ppe_ds_refill(ds, PPE_DS_BATCH);
++		if (ret < 0)
++			goto unlock;
++		if (ds->refill_short) {
++			ret = -ENOMEM;
++			goto unlock;
++		}
++	} while (ret);
++	mutex_lock(&ppe_ds_lock);
++	ret = ppe_ds_queue_mapping(ds, true);
++	if (!ret)
++		ret = ppe_ds_enqueue(ds, true);
++	if (ret) {
++		ppe_ds_enqueue(ds, false);
++		ppe_ds_queue_mapping(ds, false);
++	}
++	mutex_unlock(&ppe_ds_lock);
++	if (ret)
++		goto unlock;
++	napi_enable(&ds->napi);
++	ds->napi_enabled = true;
++	ds->ever_started = true;
++	spin_lock_irqsave(&ds->index_lock, flags);
++	WRITE_ONCE(ds->running, true);
++	ppe_ds_update(ds, EDMA_REG_RXFILL_RING_EN(ds->ring),
++		      EDMA_RXFILL_RING_EN, EDMA_RXFILL_RING_EN);
++	ppe_ds_update(ds, EDMA_REG_RXDESC_CTRL(ds->ring),
++		      EDMA_RXDESC_RX_EN, EDMA_RXDESC_RX_EN);
++	ppe_ds_update(ds, EDMA_REG_TXDESC_CTRL(ds->ring),
++		      EDMA_TXDESC_TX_ENABLE, EDMA_TXDESC_TX_ENABLE);
++	napi_schedule(&ds->napi);
++	spin_unlock_irqrestore(&ds->index_lock, flags);
++	ret = READ_ONCE(ds->faulted) ? -EIO : 0;
++unlock:
++	mutex_unlock(&ds->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_start);
++
++static u32 ppe_ds_queue_reg(struct qcom_ppe_ds *ds, int source)
++{
++	int vp = PPE_DS_ENQ_BASE + ds->ring - 1;
++
++	return PPE_UCAST_QUEUE_MAP_TBL_ADDR +
++	       ((source << 8) + vp) * PPE_UCAST_QUEUE_MAP_TBL_INC;
++}
++
++/* No flow can select the profile before its first peer is published.
++ * Save and verify all four source profiles before enabling the redirect.
++ */
++static int ppe_ds_profile_start(struct qcom_ppe_ds *ds)
++{
++	struct ppe_device *ppe = ds->provider->ppe_dev;
++	u32 reg = PPE_FLOW_ENQUEUE_MAP(ds->profile);
++	unsigned int vp = PPE_DS_ENQ_BASE + ds->ring - 1;
++	u32 expected, val;
++	int i, ret;
++
++	ret = ppe_flowtable_ds_flush(ppe, -1, ds->profile);
++	if (ret)
++		return ret;
++	ret = regmap_read(ppe->regmap, reg, &val);
++	if (ret || (val & PPE_FLOW_ENQUEUE_VALID))
++		return ret ?: -EBUSY;
++
++	for (i = 0; i < ARRAY_SIZE(ds->saved_queues); i++) {
++		ret = regmap_read(ppe->regmap, ppe_ds_queue_reg(ds, i), &ds->saved_queues[i]);
++		if (ret)
++			return ret;
++	}
++	expected = FIELD_PREP(PPE_UCAST_QUEUE_MAP_TBL_PROFILE_ID, PPE_DS_QUEUE_PROFILE) |
++		   FIELD_PREP(PPE_UCAST_QUEUE_MAP_TBL_QUEUE_ID, ds->queue);
++	for (i = 0; i < ARRAY_SIZE(ds->saved_queues); i++) {
++		struct ppe_queue_ucast_dest dest = { .src_profile = i, .dest_port = vp };
++
++		ret = ppe_queue_ucast_base_set(ppe, dest, ds->queue, PPE_DS_QUEUE_PROFILE);
++		if (!ret)
++			ret = regmap_read(ppe->regmap, ppe_ds_queue_reg(ds, i), &val);
++		if (ret || val != expected)
++			goto restore;
++	}
++	expected = PPE_FLOW_ENQUEUE_VALID | FIELD_PREP(PPE_FLOW_ENQUEUE_VP, vp);
++	ret = regmap_write(ppe->regmap, reg, expected);
++	if (!ret)
++		ret = regmap_read(ppe->regmap, reg, &val);
++	if (!ret && val == expected) {
++		WRITE_ONCE(ds->profile_active, true);
++		return 0;
++	}
++	regmap_clear_bits(ppe->regmap, reg, PPE_FLOW_ENQUEUE_VALID);
++restore:
++	for (i = 0; i < ARRAY_SIZE(ds->saved_queues); i++)
++		regmap_write(ppe->regmap, ppe_ds_queue_reg(ds, i), ds->saved_queues[i]);
++	return ret ?: -EIO;
++}
++
++static int ppe_ds_profile_stop(struct qcom_ppe_ds *ds)
++{
++	struct ppe_device *ppe = ds->provider->ppe_dev;
++	u32 reg = PPE_FLOW_ENQUEUE_MAP(ds->profile);
++	int ret, err, i;
++	u32 val;
++
++	if (!ds->profile_active)
++		return 0;
++	ret = regmap_clear_bits(ppe->regmap, reg, PPE_FLOW_ENQUEUE_VALID);
++	if (!ret)
++		ret = regmap_read(ppe->regmap, reg, &val);
++	if (!ret && (val & PPE_FLOW_ENQUEUE_VALID))
++		ret = -EIO;
++	err = ppe_flowtable_ds_flush(ppe, -1, ds->profile);
++	if (ret || err)
++		return ret ?: err;
++	for (i = 0; i < ARRAY_SIZE(ds->saved_queues); i++) {
++		ret = regmap_write(ppe->regmap, ppe_ds_queue_reg(ds, i), ds->saved_queues[i]);
++		if (ret)
++			return ret;
++	}
++	WRITE_ONCE(ds->profile_active, false);
++	return 0;
++}
++
++/* Permanent software isolation. DMA storage and VP leases remain held
++ * when quiescence was not proven. No callback into the departing WLAN or
++ * later MMIO access through a removed supplier may survive this point.
++ */
++static void ppe_ds_detach(struct qcom_ppe_ds *ds)
++{
++	unsigned long flags;
++	int i;
++
++	if (ds->detached)
++		return;
++	if (ppe_ds_profile_stop(ds))
++		dev_err(ds->cfg.wlan_dev, "DS profile %u quarantined\n", ds->profile);
++	spin_lock_irqsave(&ds->index_lock, flags);
++	WRITE_ONCE(ds->running, false);
++	WRITE_ONCE(ds->faulted, true);
++	ppe_ds_mask(ds);
++	ppe_ds_update(ds, EDMA_REG_RXDESC_CTRL(ds->ring), EDMA_RXDESC_RX_EN, 0);
++	ppe_ds_update(ds, EDMA_REG_RXFILL_RING_EN(ds->ring), EDMA_RXFILL_RING_EN, 0);
++	ppe_ds_update(ds, EDMA_REG_TXDESC_CTRL(ds->ring), EDMA_TXDESC_TX_ENABLE, 0);
++	spin_unlock_irqrestore(&ds->index_lock, flags);
++	for (i = 0; i < ds->requested_irqs; i++)
++		free_irq(ds->provider->irqs[ds->ring - 1][i], ds);
++	ds->requested_irqs = 0;
++	hrtimer_cancel(&ds->poll_timer);
++	if (ds->napi_enabled) {
++		napi_disable(&ds->napi);
++		ds->napi_enabled = false;
++	}
++	/* The fault IRQ is the last other reader of the client callbacks. */
++	spin_lock_irqsave(&ppe_ds_fault_lock, flags);
++	ds->cfg.ops = NULL;
++	ds->cfg.priv = NULL;
++	ds->detached = true;
++	spin_unlock_irqrestore(&ppe_ds_fault_lock, flags);
++}
++
++void qcom_ppe_ds_detach(struct qcom_ppe_ds *ds)
++{
++	mutex_lock(&ds->lock);
++	ppe_ds_detach(ds);
++	mutex_unlock(&ds->lock);
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_detach);
++
++int qcom_ppe_ds_stop(struct qcom_ppe_ds *ds)
++{
++	struct regmap *map;
++	unsigned long flags;
++	u32 val;
++	int i, ret = 0, done;
++
++	mutex_lock(&ds->lock);
++	if (ds->detached) {
++		ret = -ESHUTDOWN;
++		goto unlock;
++	}
++	map = ds->provider->ppe_dev->regmap;
++	if (ds->stopped || !ds->ever_started)
++		goto unlock;
++	/* Keep installed flows functional through the CPU while quiescing DS. */
++	for (i = 0; i < PPE_VP_SLOTS; i++) {
++		if (!(ds->allocated_vps & BIT(i)))
++			continue;
++		ret = ppe_vp_queue_set(ds->provider->ppe_dev,
++				       PPE_VP_PORT_BASE + i, -1, 0);
++		if (ret)
++			goto quarantine;
++	}
++	ret = ppe_ds_profile_stop(ds);
++	if (ret)
++		goto quarantine;
++
++	/* Redirecting VPs does not release frames already in the PPE.
++	 * Leave the queues closed until the next owner has mapped them.
++	 */
++	ret = ppe_ds_flush_queues(ds);
++	if (ret)
++		goto quarantine;
++
++	spin_lock_irqsave(&ds->index_lock, flags);
++	/* A fault has already halted submissions. Do not invoke the fault
++	 * callback again while its consumer is trying to stop this handle.
++	 */
++	if (READ_ONCE(ds->running) && !READ_ONCE(ds->faulted))
++		ppe_ds_sync_locked(ds);
++	WRITE_ONCE(ds->running, false);
++	ppe_ds_mask(ds);
++	spin_unlock_irqrestore(&ds->index_lock, flags);
++	for (i = 0; i < ds->requested_irqs; i++)
++		synchronize_irq(ds->provider->irqs[ds->ring - 1][i]);
++	hrtimer_cancel(&ds->poll_timer);
++	if (ds->napi_enabled) {
++		napi_disable(&ds->napi);
++		ds->napi_enabled = false;
++	}
++
++	ppe_ds_write(ds, EDMA_REG_RXDESC_DISABLE(ds->ring), 1);
++	ret = regmap_read_poll_timeout(map, EDMA_BASE_OFFSET +
++				      EDMA_REG_RXDESC_DISABLE_DONE(ds->ring),
++				      val, val & 1, 100, 100000);
++	if (ret)
++		goto quarantine;
++	ppe_ds_write(ds, EDMA_REG_RXFILL_DISABLE(ds->ring), 1);
++	ret = regmap_read_poll_timeout(map, EDMA_BASE_OFFSET +
++				      EDMA_REG_RXFILL_DISABLE_DONE(ds->ring),
++				      val, val & 1, 100, 100000);
++	if (ret)
++		goto quarantine;
++	/* WLAN must have stopped publishing REO entries before this call.
++	 * Keep consuming completions while EDMA drains, so it cannot stall
++	 * behind a full completion ring.
++	 */
++	for (i = 0; i < 1000; i++) {
++		done = ppe_ds_complete(ds, PPE_DS_BATCH);
++		if (done < 0) {
++			ret = done;
++			goto quarantine;
++		}
++		val = ppe_ds_read(ds, EDMA_REG_TXDESC_CONS_IDX(ds->ring));
++		if (val == ds->tx_prod && !done)
++			break;
++		usleep_range(100, 200);
++	}
++	if (i == 1000) {
++		ret = -ETIMEDOUT;
++		goto quarantine;
++	}
++	ppe_ds_update(ds, EDMA_REG_TXDESC_CTRL(ds->ring), EDMA_TXDESC_TX_ENABLE, 0);
++	ppe_ds_read(ds, EDMA_REG_TXDESC_CTRL(ds->ring));
++	/* TX has no disable-done register. QSDK waits for the final completion
++	 * writeback after disabling the ring; then drains it before freeing.
++	 */
++	usleep_range(5000, 6000);
++	do {
++		done = ppe_ds_complete(ds, PPE_DS_BATCH);
++	} while (done > 0);
++	if (done < 0 || READ_ONCE(ds->faulted)) {
++		ret = -EIO;
++		goto quarantine;
++	}
++	mutex_lock(&ppe_ds_lock);
++	ret = ppe_ds_queue_mapping(ds, false);
++	mutex_unlock(&ppe_ds_lock);
++	if (ret)
++		goto quarantine;
++	ds->stopped = true;
++	goto unlock;
++quarantine:
++	WRITE_ONCE(ds->faulted, true);
++	spin_lock_irqsave(&ds->index_lock, flags);
++	WRITE_ONCE(ds->running, false);
++	ppe_ds_mask(ds);
++	spin_unlock_irqrestore(&ds->index_lock, flags);
++	for (i = 0; i < ds->requested_irqs; i++)
++		synchronize_irq(ds->provider->irqs[ds->ring - 1][i]);
++	hrtimer_cancel(&ds->poll_timer);
++	if (ds->napi_enabled) {
++		napi_disable(&ds->napi);
++		ds->napi_enabled = false;
++	}
++	dev_err(ds->cfg.wlan_dev, "PPE DS stop failed (%d); retain DMA resources\n", ret);
++unlock:
++	mutex_unlock(&ds->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_stop);
++
++int qcom_ppe_ds_unregister(struct qcom_ppe_ds *ds)
++{
++	unsigned long flags;
++	int ret, i;
++
++	ret = qcom_ppe_ds_stop(ds);
++	if (ret)
++		return ret;
++	for (i = 0; i < PPE_VP_SLOTS; i++)
++		if (ds->allocated_vps & BIT(i))
++			ppe_vp_put(ds->provider->ppe_dev, PPE_VP_PORT_BASE + i);
++	mutex_lock(&ppe_ds_lock);
++	spin_lock_irqsave(&ppe_ds_fault_lock, flags);
++	ds->provider->nodes[ds->ring - 1] = NULL;
++	spin_unlock_irqrestore(&ppe_ds_fault_lock, flags);
++	ppe_ds_free(ds);
++	mutex_unlock(&ppe_ds_lock);
++	module_put(THIS_MODULE);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_unregister);
++
++u16 qcom_ppe_ds_queue(struct qcom_ppe_ds *ds)
++{
++	return ds->queue;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_queue);
++
++int qcom_ppe_ds_vp_alloc(struct qcom_ppe_ds *ds, struct net_device *dev)
++{
++	int vp;
++
++	mutex_lock(&ds->lock);
++	if (ds->detached || ds->stopped || ds->faulted) {
++		vp = -ESHUTDOWN;
++		goto unlock;
++	}
++	/* Default fw4 flowtable priority. Other priorities remain in software
++	 * through the existing VP hook's explicit priority validation.
++	 */
++	vp = ppe_vp_get(ds->provider->ppe_dev, dev, 0);
++	if (vp >= 0) {
++		if (ds->allocated_vps & BIT(vp - PPE_VP_PORT_BASE)) {
++			ppe_vp_put(ds->provider->ppe_dev, vp);
++			vp = -EALREADY;
++		} else {
++			ds->allocated_vps |= BIT(vp - PPE_VP_PORT_BASE);
++		}
++	}
++unlock:
++	mutex_unlock(&ds->lock);
++	return vp;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_vp_alloc);
++
++int qcom_ppe_ds_vp_route(struct qcom_ppe_ds *ds, int vp, bool direct)
++{
++	int i = vp - PPE_VP_PORT_BASE, ret;
++
++	if (i < 0 || i >= PPE_VP_SLOTS)
++		return -EINVAL;
++	mutex_lock(&ds->lock);
++	if (ds->detached)
++		ret = -ESHUTDOWN;
++	else if (!(ds->allocated_vps & BIT(i)))
++		ret = -ENOENT;
++	else if (direct && (!ds->running || ds->faulted))
++		ret = -ESHUTDOWN;
++	else
++		ret = ppe_vp_queue_set(ds->provider->ppe_dev, vp,
++				       direct ? ds->queue : -1, PPE_DS_QUEUE_PROFILE);
++	mutex_unlock(&ds->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_vp_route);
++
++int qcom_ppe_ds_peer_set(struct qcom_ppe_ds *ds, int vp, const u8 *addr, bool add)
++{
++	int i = vp - PPE_VP_PORT_BASE;
++	int ret;
++
++	if (i < 0 || i >= PPE_VP_SLOTS || !is_valid_ether_addr(addr))
++		return -EINVAL;
++	guard(mutex)(&ds->lock);
++	if (ds->detached || !(ds->allocated_vps & BIT(i)))
++		return -ENODEV;
++	if (add && (!READ_ONCE(ds->running) || READ_ONCE(ds->faulted)))
++		return -ESHUTDOWN;
++	if (!ds->profile_active) {
++		if (!add)
++			return 0;
++		ret = ppe_ds_profile_start(ds);
++		if (ret)
++			return ret;
++	}
++	return ppe_flowtable_ds_peer(ds->provider->ppe_dev, vp, addr, ds->profile, add);
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_peer_set);
++
++int qcom_ppe_ds_vp_free(struct qcom_ppe_ds *ds, int vp)
++{
++	int i = vp - PPE_VP_PORT_BASE, ret;
++
++	if (i < 0 || i >= PPE_VP_SLOTS)
++		return -EINVAL;
++	mutex_lock(&ds->lock);
++	if (ds->detached) {
++		ret = -ESHUTDOWN;
++		goto unlock;
++	}
++	if (!(ds->allocated_vps & BIT(i))) {
++		ret = -ENOENT;
++		goto unlock;
++	}
++	if (ds->profile_active) {
++		ret = ppe_flowtable_ds_flush(ds->provider->ppe_dev, vp, ds->profile);
++		if (ret)
++			goto unlock;
++	}
++	ret = ppe_vp_queue_set(ds->provider->ppe_dev, vp, -1, 0);
++	if (!ret) {
++		ds->allocated_vps &= ~BIT(i);
++		ppe_vp_put(ds->provider->ppe_dev, vp);
++	}
++unlock:
++	mutex_unlock(&ds->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_vp_free);

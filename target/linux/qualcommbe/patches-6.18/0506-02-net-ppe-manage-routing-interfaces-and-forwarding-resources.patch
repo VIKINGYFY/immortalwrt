@@ -1,0 +1,691 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Fri, 01 Jan 2027 21:28:46 +0800
+Subject: [PATCH] net: ppe: manage routing interfaces and forwarding resources
+
+Manage router MACs, L3 interfaces, PPPoE sessions, VSIs, public IPs and
+next hops. Configure TCP exceptions and initialize the hardware tables.
+
+Split from:
+  0506-net-ppe-manage-ipv4-and-ipv6-hardware-flow-entries.patch
+    [PATCH] net: ppe: manage IPv4 and IPv6 hardware flow entries
+  0509-net-ethernet-qualcomm-ppe-offload-pppoe-flows.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload PPPoE flows
+  0510-net-ethernet-qualcomm-ppe-offload-flows-of-vlan-uplinks.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload flows of VLAN uplinks
+  0513-net-ppe-validate-hardware-table-transactions-and-counters.patch
+    [PATCH] net: ppe: validate hardware table transactions and counters
+
+Merged from:
+  0506-net-ppe-manage-ipv4-and-ipv6-hardware-flow-entries.patch
+    [PATCH] net: ppe: manage IPv4 and IPv6 hardware flow entries
+  0509-net-ethernet-qualcomm-ppe-offload-pppoe-flows.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload PPPoE flows
+  0510-net-ethernet-qualcomm-ppe-offload-flows-of-vlan-uplinks.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload flows of VLAN uplinks
+  0513-net-ppe-validate-hardware-table-transactions-and-counters.patch
+    [PATCH] net: ppe: validate hardware table transactions and counters
+
+Previous sources (0506-net-ppe-manage-ipv4-and-ipv6-hardware-flow-entries.patch):
+  Split from:
+    0506-net-ppe-l3-hardware-engine.patch - [PATCH] net: ethernet: qualcomm: implement L3 hardware flow tables
+    0507-net-ppe-flowtable-lifecycle.patch - [PATCH] net: ethernet: qualcomm: bind diagnose and expire netfilter flowtables
+    0508-net-ethernet-qualcomm-ppe-offload-ipv6-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload IPv6 flows
+  Merged from:
+    0506-net-ppe-l3-hardware-engine.patch - [PATCH] net: ethernet: qualcomm: implement L3 hardware flow tables
+    0507-net-ppe-flowtable-lifecycle.patch - [PATCH] net: ethernet: qualcomm: bind diagnose and expire netfilter flowtables
+    0508-net-ethernet-qualcomm-ppe-offload-ipv6-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload IPv6 flows
+  Previous sources (0506-net-ppe-l3-hardware-engine.patch):
+    Previous merged from (0506-net-ppe-l3-hardware-engine.patch):
+      0506-net-ppe-l3-hardware-engine.patch - net: ethernet: qualcomm: implement L3 hardware flow tables
+      0523-net-ethernet-qualcomm-ppe-use-source-IP-flow-keys.patch - net: ethernet: qualcomm: ppe: use source IP flow keys
+      0506-01-net-ethernet-qualcomm-ppe-add-l3-flow-engine-registers.patch
+      0506-02-net-ethernet-qualcomm-ppe-add-l3-flow-engine.patch
+  Previous sources (0507-net-ppe-flowtable-lifecycle.patch):
+    Previous merged from (0507-net-ppe-flowtable-lifecycle.patch):
+      0507-01-net-ethernet-qualcomm-ppe-offload-netfilter-flowtables.patch
+      0507-02-net-ethernet-qualcomm-ppe-expose-flowtable-diagnostics.patch
+      0507-03-net-ethernet-qualcomm-ppe-bind-netfilter-flowtables.patch
+      0507-04-net-ethernet-qualcomm-ppe-expire-flows-of-link-down-ports.patch
+
+Previous sources (0513-net-ppe-validate-hardware-table-transactions-and-counters.patch):
+  Original-author: JiaY-shi <shi05275@163.com>
+  Split from:
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+    0528-net-ethernet-qualcomm-ppe-program-flow-path-mtu.patch - [PATCH] net: ethernet: qualcomm: ppe: program the flow path MTU
+    0633-net-ethernet-qualcomm-ppe-model-and-compose-service-and-customer-vlan-tags.patch - [PATCH] net: qualcomm: ppe: compose service and customer VLAN tags
+    0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+    0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+    0651-01-net-ppe-l3-indexed-transactions.patch - [PATCH] net: ppe: serialize indexed L3 hardware transactions
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+    0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+    0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
+    0684-net-ppe-retain-unknown-mutation-ownership.patch - [PATCH] net: ppe: retain ownership after ambiguous table mutations
+    0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+    0705-net-ppe-trap-tcp-control-packets-on-flow-hits.patch - [PATCH] net: ppe: trap TCP control packets on flow hits
+    0706-net-ppe-bound-flow-byte-accounting-by-packet-deltas.patch - [PATCH] net: ppe: bound flow byte accounting by packet deltas
+  Merged from:
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+    0528-net-ethernet-qualcomm-ppe-program-flow-path-mtu.patch - [PATCH] net: ethernet: qualcomm: ppe: program the flow path MTU
+    0633-net-ethernet-qualcomm-ppe-model-and-compose-service-and-customer-vlan-tags.patch - [PATCH] net: qualcomm: ppe: compose service and customer VLAN tags
+    0645-net-ethernet-qualcomm-ppe-program-flow-priority-and-spread-qos-bands.patch - [PATCH] net: qualcomm: ppe: program flow priority across QoS bands
+    0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+    0651-01-net-ppe-l3-indexed-transactions.patch - [PATCH] net: ppe: serialize indexed L3 hardware transactions
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+    0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+    0677-net-ppe-mppe-bridge-vlan-nexthop.patch - [PATCH] net: ppe: encode MPPE bridge VLAN next hops
+    0684-net-ppe-retain-unknown-mutation-ownership.patch - [PATCH] net: ppe: retain ownership after ambiguous table mutations
+    0691-net-ppe-verify-bridge-vsi-retirement.patch - [PATCH] net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+    0705-net-ppe-trap-tcp-control-packets-on-flow-hits.patch - [PATCH] net: ppe: trap TCP control packets on flow hits
+    0706-net-ppe-bound-flow-byte-accounting-by-packet-deltas.patch - [PATCH] net: ppe: bound flow byte accounting by packet deltas
+  Previous sources (0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch):
+    Merged from:
+      0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+      0590-net-ethernet-qualcomm-ppe-use-ipq5332-mppe-config.patch - net: ethernet: qualcomm: ppe: use IPQ5332 MPPE config
+  Previous sources (0526-02-net-ppe-dsa-l3-binding.patch):
+    Original-author: Akshay Kakatkar <me@kakatkarakshay.dev>
+    Merged from:
+      0526-02-net-ppe-dsa-l3-binding.patch - net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+      0621-net-ethernet-qualcomm-ppe-support-PPPoE-over-DSA.patch - net: ethernet: qualcomm: ppe: support PPPoE over DSA
+    Previous merged from (0526-02-net-ppe-dsa-l3-binding.patch):
+      0526-02-net-ethernet-qualcomm-ppe-offload-flows-to-dsa-user-ports.patch
+      0526-03-net-ethernet-qualcomm-ppe-write-complete-L3-binding-rows.patch
+    Link: https://github.com/openwrt/openwrt/commit/142104bb90b3d7685b2a96f04f29b76cbd1e5ee9
+  Previous sources (0528-net-ethernet-qualcomm-ppe-program-flow-path-mtu.patch):
+    Original-author: Akshay Kakatkar <me@kakatkarakshay.dev>
+    Link: https://github.com/everything411/qsdk/blob/4d49909b60dd04642026da43018d26c813e079b5/qca/src/qca-ssdk/include/hsl/hppe/hppe_flow_reg.h
+    Link: https://github.com/everything411/qsdk/blob/4d49909b60dd04642026da43018d26c813e079b5/qca/src/qca-ssdk/src/adpt/hppe/adpt_hppe_flow.c
+    Link: https://github.com/everything411/qsdk/blob/4d49909b60dd04642026da43018d26c813e079b5/qca/src/qca-nss-ppe/drv/ppe_drv/ppe_drv_flow.c
+  Previous sources (0648-net-ppe-flow-ownership-readback.patch):
+    Previous merged from (0648-net-ppe-flow-ownership-readback.patch):
+      0648-net-ethernet-qualcomm-ppe-add-indexed-flow-readback.patch
+      0649-net-ethernet-qualcomm-ppe-enforce-flow-index-ownership.patch
+  Previous sources (0651-01-net-ppe-l3-indexed-transactions.patch):
+    Split from:
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    Merged from:
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+      0662-net-ethernet-qualcomm-ppe-serialize-L3-table-rows.patch - net: ethernet: qualcomm: ppe: serialize complete L3 rows
+    Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+      0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+      0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+  Previous sources (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    Merged from:
+      0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - net: ppe: own flow identity and retirement lifecycle
+      0682-net-ppe-read-flow-byte-counters-consistently.patch - net: ppe: read flow byte counters consistently
+    Previous split from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    Previous merged from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+      0683-net-ppe-drain-flow-blocks-outside-rcu-walks.patch - net: ppe: drain flow blocks outside RCU hash walks
+    Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+      0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+      0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+  Previous sources (0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch):
+    Link: https://github.com/everything411/qsdk/tree/21a8d13393aa8c7d2abf806e62a8dac2ba7af52f
+  Previous sources (0677-net-ppe-mppe-bridge-vlan-nexthop.patch):
+    Merged from:
+      0677-net-ppe-mppe-bridge-vlan-nexthop.patch - net: ppe: encode MPPE bridge VLAN next hops
+      0690-net-ppe-validate-active-bridge-vlan-mode.patch - net: ethernet: qualcomm: ppe: validate active bridge VLAN mode
+    Previous split from (0677-net-ppe-mppe-bridge-vlan-nexthop.patch):
+      0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+  Previous sources (0691-net-ppe-verify-bridge-vsi-retirement.patch):
+    Merged from:
+      0691-net-ppe-verify-bridge-vsi-retirement.patch - net: ethernet: qualcomm: ppe: verify bridge VSI retirement
+      0693-net-ppe-preserve-mac-tx-across-bridge-detach.patch - net: ethernet: qualcomm: ppe: preserve MAC TX on bridge detach
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: Akshay Kakatkar <me@kakatkarakshay.dev>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow.c
+@@ -550,3 +550,546 @@
+ 	}
+ 	return -EAGAIN;
+ }
++
++/**
++ * ppe_my_mac_set - Program a router MAC address
++ * @ppe_dev: PPE device
++ * @index: Router MAC table index
++ * @addr: MAC address
++ * @valid: Validity of the entry
++ *
++ * Packets with a matching destination MAC address take the L3 route
++ * path, including the flow table lookup.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_my_mac_set(struct ppe_device *ppe_dev, int index, const u8 *addr,
++		   bool valid)
++{
++	u32 reg = PPE_MY_MAC_TBL_ADDR + PPE_MY_MAC_TBL_INC * index;
++	u32 val[2] = {};
++	int i, ret;
++
++	if (index < 0 || index >= PPE_MY_MAC_TBL_ENTRIES)
++		return -EINVAL;
++
++	if (valid) {
++		val[0] = (u32)addr[2] << 24 | addr[3] << 16 |
++			 addr[4] << 8 | addr[5];
++		val[1] = FIELD_PREP(PPE_MY_MAC_W1_MAC_ADDR_HI,
++				    addr[0] << 8 | addr[1]);
++		val[1] |= PPE_MY_MAC_W1_VALID;
++	} else {
++		/* A recycled MY_MAC slot must not remain selected by an L3
++		 * interface which used its previous address.
++		 */
++		for (i = 0; i < PPE_IN_L3_IF_TBL_ENTRIES; i++) {
++			ret = ppe_l3_if_my_mac_set(ppe_dev, i, index, false);
++			if (ret)
++				return ret;
++		}
++
++		reg = PPE_MY_MAC_TBL_ADDR + PPE_MY_MAC_TBL_INC * index;
++	}
++
++	return regmap_bulk_write(ppe_dev->regmap, reg, val, ARRAY_SIZE(val));
++}
++
++/**
++ * ppe_l3_if_set - Configure an L3 interface
++ * @ppe_dev: PPE device
++ * @index: L3 interface index
++ * @addr: MAC address of the interface, the source MAC of routed packets
++ * leaving through it
++ * @mtu: MTU of the interface
++ * @pppoe_sid: PPPoE session ID of the interface, negative when it is
++ * not a PPPoE interface
++ *
++ * Configure the ingress side (routing enable, MTU) and the egress side
++ * (source MAC rewrite) of an L3 interface. On a PPPoE interface the
++ * ingress side terminates the session of the packets which the PPPoE
++ * session table assigned to the interface, and the egress side
++ * encapsulates the packets it transmits with the session ID.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_l3_if_set(struct ppe_device *ppe_dev, int index, const u8 *addr,
++		  int mtu, int pppoe_sid)
++{
++	u32 in[3] = {}, eg[3] = {};
++	u32 reg;
++	int ret;
++
++	mutex_lock(&ppe_dev->l3_if_lock);
++
++	reg = PPE_IN_L3_IF_TBL_ADDR + PPE_IN_L3_IF_TBL_INC * index;
++	ret = regmap_bulk_read(ppe_dev->regmap, reg, in, ARRAY_SIZE(in));
++	if (ret)
++		goto unlock;
++
++	in[0] &= ~(PPE_IN_L3_IF_W0_MRU | PPE_IN_L3_IF_W0_MTU |
++		   PPE_IN_L3_IF_W0_TTL_DEC_BYPASS |
++		   PPE_IN_L3_IF_W0_IPV4_UC_ROUTE_EN |
++		   PPE_IN_L3_IF_W0_IPV6_UC_ROUTE_EN |
++		   PPE_IN_L3_IF_W0_ICMP_TRIGGER_EN);
++	in[0] |= FIELD_PREP(PPE_IN_L3_IF_W0_MRU, mtu);
++	in[0] |= FIELD_PREP(PPE_IN_L3_IF_W0_MTU, mtu);
++	in[0] |= PPE_IN_L3_IF_W0_IPV4_UC_ROUTE_EN;
++	in[0] |= PPE_IN_L3_IF_W0_IPV6_UC_ROUTE_EN;
++	in[1] &= ~(PPE_IN_L3_IF_W1_TTL_EXCEED_CMD |
++		   PPE_IN_L3_IF_W1_TTL_EXCEED_DEACCEL |
++		   PPE_IN_L3_IF_W1_DMAC_CHECK_DIS |
++		   PPE_IN_L3_IF_W1_PPPOE_EN |
++		   PPE_IN_L3_IF_W1_MRU_IPV6);
++	in[1] |= FIELD_PREP(PPE_IN_L3_IF_W1_TTL_EXCEED_CMD,
++			    PPE_ACTION_REDIRECT_TO_CPU);
++	in[1] |= PPE_IN_L3_IF_W1_TTL_EXCEED_DEACCEL;
++	in[1] |= FIELD_PREP(PPE_IN_L3_IF_W1_MRU_IPV6, mtu);
++	in[2] &= ~(PPE_IN_L3_IF_W2_MTU_IPV6 |
++		   PPE_IN_L3_IF_W2_UDP_CSM0_CMD);
++	in[2] |= FIELD_PREP(PPE_IN_L3_IF_W2_MTU_IPV6, mtu);
++	in[2] |= FIELD_PREP(PPE_IN_L3_IF_W2_UDP_CSM0_CMD,
++			    PPE_IN_L3_IF_UDP_CSM0_MAPT_RECALCULATE);
++
++	if (pppoe_sid >= 0)
++		in[1] |= PPE_IN_L3_IF_W1_PPPOE_EN;
++
++	ret = regmap_bulk_write(ppe_dev->regmap, reg, in, ARRAY_SIZE(in));
++	if (ret)
++		goto unlock;
++
++	eg[0] = (u32)addr[2] << 24 | addr[3] << 16 | addr[4] << 8 | addr[5];
++	eg[1] = FIELD_PREP(PPE_EG_L3_IF_W1_MAC_ADDR_HI,
++			   addr[0] << 8 | addr[1]);
++
++	if (pppoe_sid >= 0) {
++		eg[1] |= FIELD_PREP(PPE_EG_L3_IF_W1_SESSION_ID, pppoe_sid);
++		eg[2] = PPE_EG_L3_IF_W2_PPPOE_EN;
++	}
++
++	reg = PPE_EG_L3_IF_TBL_ADDR + PPE_EG_L3_IF_TBL_INC * index;
++
++	ret = regmap_bulk_write(ppe_dev->regmap, reg, eg, ARRAY_SIZE(eg));
++unlock:
++	mutex_unlock(&ppe_dev->l3_if_lock);
++	return ret;
++}
++
++int ppe_l3_if_my_mac_set(struct ppe_device *ppe_dev, int index, int my_mac,
++			 bool enable)
++{
++	u32 reg = PPE_IN_L3_IF_TBL_ADDR + PPE_IN_L3_IF_TBL_INC * index;
++	u32 val[3], readback[3], mask;
++	int ret;
++
++	if (index < 0 || index >= PPE_IN_L3_IF_TBL_ENTRIES ||
++	    my_mac < 0 || my_mac >= PPE_MY_MAC_TBL_ENTRIES)
++		return -EINVAL;
++
++	mutex_lock(&ppe_dev->l3_if_lock);
++	mask = FIELD_PREP(PPE_IN_L3_IF_W1_MAC_BITMAP, BIT(my_mac));
++	ret = regmap_bulk_read(ppe_dev->regmap, reg, val, ARRAY_SIZE(val));
++	if (ret)
++		goto unlock;
++	if (!!(val[1] & mask) == enable) {
++		ret = 0;
++		goto unlock;
++	}
++
++	/* Use the SSDK table transaction, preserving route/MTU/PPPoE state.
++	 * A successful MMIO write alone does not prove that the binding stuck.
++	 */
++	val[1] = (val[1] & ~mask) | (enable ? mask : 0);
++	ret = regmap_bulk_write(ppe_dev->regmap, reg, val, ARRAY_SIZE(val));
++	if (ret)
++		goto unlock;
++	ret = regmap_bulk_read(ppe_dev->regmap, reg, readback, ARRAY_SIZE(readback));
++	if (ret)
++		goto unlock;
++	if ((readback[1] & mask) != (val[1] & mask)) {
++		dev_err_ratelimited(ppe_dev->dev,
++				    "L3 MAC binding mismatch: l3=%d mac=%d want=%08x read=%08x\n",
++				    index, my_mac, val[1], readback[1]);
++		ret = -EIO;
++		goto unlock;
++	}
++
++unlock:
++	mutex_unlock(&ppe_dev->l3_if_lock);
++	return ret;
++}
++
++int ppe_l3_if_clear(struct ppe_device *ppe_dev, int index)
++{
++	u32 val[3] = {};
++	u32 reg;
++	int ret;
++
++	mutex_lock(&ppe_dev->l3_if_lock);
++
++	reg = PPE_IN_L3_IF_TBL_ADDR + PPE_IN_L3_IF_TBL_INC * index;
++	ret = regmap_bulk_write(ppe_dev->regmap, reg, val, ARRAY_SIZE(val));
++	if (ret)
++		goto unlock;
++
++	reg = PPE_EG_L3_IF_TBL_ADDR + PPE_EG_L3_IF_TBL_INC * index;
++	ret = regmap_bulk_write(ppe_dev->regmap, reg, val, ARRAY_SIZE(val));
++unlock:
++	mutex_unlock(&ppe_dev->l3_if_lock);
++	return ret;
++}
++
++/**
++ * ppe_pppoe_session_set - Program a PPPoE session table entry
++ * @ppe_dev: PPE device
++ * @index: PPPoE session table index
++ * @enable: Whether to install or clear the entry
++ * @sid: PPPoE session ID
++ * @peer: PPPoE peer/server MAC address
++ * @l3_if: L3 interface assigned to the terminated packets
++ * @port: Physical ingress port or virtual port below the session
++ *
++ * Match SID and peer on the physical or virtual port owned by this session.
++ * Both unicast and multicast traffic resolves to the PPPoE L3 interface.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_pppoe_session_set(struct ppe_device *ppe_dev, int index,
++			  bool enable, u16 sid, const u8 *peer, int l3_if,
++			  int port)
++{
++	u32 ext2_mask = PPE_PPPOE_SESSION_EXT2_L3_IF_VALID |
++			PPE_PPPOE_SESSION_EXT2_L3_IF;
++	u32 base_reg, ext_reg, ext1_reg, ext2_reg;
++	u32 val, ext, ext1, ext2;
++	int ret = 0, err;
++
++	if (index < 0 || index >= ppe_dev->variant->num_pppoe_sessions)
++		return -EINVAL;
++	if (enable && (!peer || l3_if < 0 ||
++		       l3_if >= PPE_IN_L3_IF_TBL_ENTRIES || port < 0 ||
++		       ((unsigned int)port >= ppe_dev->num_ports &&
++			(port < PPE_VP_PORT_BASE ||
++			 port >= PPE_VP_PORT_BASE + PPE_VP_SLOTS))))
++		return -EINVAL;
++
++	base_reg = PPE_PPPOE_SESSION_ADDR + PPE_PPPOE_SESSION_INC * index;
++	ext_reg = PPE_PPPOE_SESSION_EXT_ADDR +
++		  PPE_PPPOE_SESSION_EXT_INC * index;
++	ext1_reg = PPE_PPPOE_SESSION_EXT1_ADDR +
++		   PPE_PPPOE_SESSION_EXT1_INC * index;
++	ext2_reg = PPE_PPPOE_SESSION_EXT2_ADDR +
++		   PPE_PPPOE_SESSION_EXT2_INC * index;
++
++	if (!enable) {
++		/* Invalidate first; attempt every clear and return the first error. */
++		ret = regmap_write(ppe_dev->regmap, ext_reg, 0);
++		err = regmap_update_bits(ppe_dev->regmap, ext2_reg,
++					 ext2_mask, 0);
++		if (!ret)
++			ret = err;
++		err = regmap_write(ppe_dev->regmap, ext1_reg, 0);
++		if (!ret)
++			ret = err;
++		err = regmap_write(ppe_dev->regmap, base_reg, 0);
++		if (!ret)
++			ret = err;
++		return ret;
++	}
++
++	val = FIELD_PREP(PPE_PPPOE_SESSION_SESSION_ID, sid);
++	if (port >= PPE_VP_PORT_BASE)
++		val |= FIELD_PREP(PPE_PPPOE_SESSION_PORT_TYPE, 1) |
++		       FIELD_PREP(PPE_PPPOE_SESSION_PORT_BITMAP, port);
++	else
++		val |= FIELD_PREP(PPE_PPPOE_SESSION_PORT_BITMAP, BIT(port));
++	ext = PPE_PPPOE_SESSION_EXT_MC_VALID |
++	      PPE_PPPOE_SESSION_EXT_UC_VALID |
++	      PPE_PPPOE_SESSION_EXT_SMAC_VALID |
++	      FIELD_PREP(PPE_PPPOE_SESSION_EXT_SMAC_HI,
++			 peer[4] << 8 | peer[5]);
++	ext1 = peer[0] << 24 | peer[1] << 16 | peer[2] << 8 | peer[3];
++	ext2 = PPE_PPPOE_SESSION_EXT2_L3_IF_VALID |
++	       FIELD_PREP(PPE_PPPOE_SESSION_EXT2_L3_IF, l3_if);
++
++	ret = regmap_write(ppe_dev->regmap, base_reg, val);
++	if (ret)
++		goto rollback;
++	ret = regmap_write(ppe_dev->regmap, ext1_reg, ext1);
++	if (ret)
++		goto rollback;
++	ret = regmap_update_bits(ppe_dev->regmap, ext2_reg, ext2_mask, ext2);
++	if (ret)
++		goto rollback;
++	ret = regmap_write(ppe_dev->regmap, ext_reg, ext);
++	if (!ret)
++		return 0;
++
++rollback:
++	/* Best effort: leave the row invalid and preserve tunnel EXT2 fields. */
++	regmap_write(ppe_dev->regmap, ext_reg, 0);
++	regmap_update_bits(ppe_dev->regmap, ext2_reg, ext2_mask, 0);
++	regmap_write(ppe_dev->regmap, ext1_reg, 0);
++	regmap_write(ppe_dev->regmap, base_reg, 0);
++	return ret;
++}
++
++/**
++ * ppe_vsi_l3_if_set - Bind a VSI to an L3 interface
++ * @ppe_dev: PPE device
++ * @vsi: VSI to configure
++ * @l3_if: L3 interface index, negative to unbind
++ *
++ * Routed packets classified into the VSI take this ingress L3
++ * interface instead of the one bound to their ingress port.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_vsi_l3_if_set(struct ppe_device *ppe_dev, int vsi, int l3_if)
++{
++	u32 reg = PPE_L3_VSI_ADDR + PPE_L3_VSI_INC * vsi;
++	u32 mask = PPE_L3_VSI_L3_IF_VALID | PPE_L3_VSI_L3_IF_INDEX;
++	u32 val = 0, readback;
++	int ret;
++
++	if (vsi < 0 || vsi >= PPE_VSI_TBL_ENTRIES ||
++	    l3_if >= PPE_IN_L3_IF_TBL_ENTRIES)
++		return -EINVAL;
++
++	if (l3_if >= 0)
++		val = PPE_L3_VSI_L3_IF_VALID |
++		      FIELD_PREP(PPE_L3_VSI_L3_IF_INDEX, l3_if);
++
++	ret = regmap_update_bits(ppe_dev->regmap, reg, mask, val);
++	if (ret)
++		return ret;
++	ret = regmap_read(ppe_dev->regmap, reg, &readback);
++	if (ret)
++		return ret;
++
++	return (readback & mask) == val ? 0 : -EIO;
++}
++
++/**
++ * ppe_port_l3_if_set - Bind a PPE port to an L3 interface
++ * @ppe_dev: PPE device
++ * @port: PPE port to configure
++ * @l3_if: L3 interface index, negative to unbind
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_port_l3_if_set(struct ppe_device *ppe_dev, int port, int l3_if)
++{
++	u32 reg = PPE_L3_VP_PORT_TBL_ADDR + PPE_L3_VP_PORT_TBL_INC * port;
++	u32 mask = PPE_L3_VP_PORT_W0_L3_IF_VALID |
++		   PPE_L3_VP_PORT_W0_L3_IF_INDEX;
++	u32 val[4], readback;
++	int ret;
++
++	if (port < 0 || port >= PPE_L3_VP_PORT_TBL_ENTRIES ||
++	    l3_if >= PPE_IN_L3_IF_TBL_ENTRIES)
++		return -EINVAL;
++
++	guard(mutex)(&ppe_dev->l3_if_lock);
++
++	ret = regmap_bulk_read(ppe_dev->regmap, reg, val, ARRAY_SIZE(val));
++	if (ret)
++		return ret;
++
++	val[0] &= ~mask;
++
++	if (l3_if >= 0)
++		val[0] |= PPE_L3_VP_PORT_W0_L3_IF_VALID |
++			  FIELD_PREP(PPE_L3_VP_PORT_W0_L3_IF_INDEX, l3_if);
++
++	ret = regmap_bulk_write(ppe_dev->regmap, reg, val, ARRAY_SIZE(val));
++	if (ret)
++		return ret;
++	ret = regmap_read(ppe_dev->regmap, reg, &readback);
++	if (ret)
++		return ret;
++
++	return (readback & mask) == (val[0] & mask) ? 0 : -EIO;
++}
++
++/**
++ * ppe_pub_ip_set - Program a public NAT source address
++ * @ppe_dev: PPE device
++ * @index: Public IP table index
++ * @addr: IPv4 address, the translated source of SNAT flows
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_pub_ip_set(struct ppe_device *ppe_dev, int index, __be32 addr)
++{
++	u32 reg = PPE_PUB_IP_TBL_ADDR + PPE_PUB_IP_TBL_INC * index;
++
++	return regmap_write(ppe_dev->regmap, reg, be32_to_cpu(addr));
++}
++
++/**
++ * ppe_nexthop_set - Program a next hop entry
++ * @ppe_dev: PPE device
++ * @index: Next hop table index
++ * @nh: Next hop configuration
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_nexthop_set(struct ppe_device *ppe_dev, int index,
++		    const struct ppe_flow_nexthop *nh)
++{
++	u32 reg = PPE_NEXTHOP_TBL_ADDR + PPE_NEXTHOP_TBL_INC * index;
++	u32 val[4] = {};
++
++	if (index < 0 || index >= ppe_dev->variant->num_nexthop_entries)
++		return -EINVAL;
++
++	/* QSDK bridge next hops leave the L3/VSI selector at zero. */
++	val[0] = nh->vlan_only ? 0 : PPE_NEXTHOP_W0_TYPE;
++	val[0] |= FIELD_PREP(PPE_NEXTHOP_W0_PORT, nh->port);
++	val[0] |= FIELD_PREP(PPE_NEXTHOP_W0_POST_L3_IF, nh->l3_if);
++	if (nh->svid >= 0) {
++		val[0] |= PPE_NEXTHOP_W0_STAG_FMT;
++		val[0] |= FIELD_PREP(PPE_NEXTHOP_W0_SVID, nh->svid);
++	}
++	if (nh->cvid >= 0) {
++		val[0] |= PPE_NEXTHOP_W0_CTAG_FMT;
++		val[1] = FIELD_PREP(PPE_NEXTHOP_W1_CVID, nh->cvid);
++	}
++	val[1] |= FIELD_PREP(PPE_NEXTHOP_W1_PUB_IP_INDEX, nh->pub_ip_index);
++	val[1] |= FIELD_PREP(PPE_NEXTHOP_W1_MAC_ADDR_LO,
++			     nh->mac[4] << 8 | nh->mac[5]);
++	val[2] = (u32)nh->mac[0] << 24 | nh->mac[1] << 16 |
++		 nh->mac[2] << 8 | nh->mac[3];
++	val[3] = be32_to_cpu(nh->dnat_ip);
++
++	return regmap_bulk_write(ppe_dev->regmap, reg, val, ARRAY_SIZE(val));
++}
++
++/* Let nf_flowtable observe FIN/RST and a SYN reusing a closing tuple.
++ * Stop forwarding on the old row immediately: the new handshake's ACK
++ * can arrive before GC deletes the hardware entry.
++ */
++static int ppe_flow_tcp_exceptions_init(struct ppe_device *ppe_dev)
++{
++	static const u8 flags[] = { TCPHDR_FIN, TCPHDR_SYN, TCPHDR_RST };
++	struct regmap *map = ppe_dev->regmap;
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(flags); i++) {
++		u32 shift = PPE_IPR_TCP_FLAGS_SHIFT(i);
++		u32 ex = PPE_EXCEPTION_TCP_FLAGS(i);
++		u32 mask, val;
++
++		/* A zero mask matches all TCP traffic. Program the pattern
++		 * before enabling its exception and preserve the other slot.
++		 */
++		mask = PPE_IPR_TCP_FLAGS_VALUE | PPE_IPR_TCP_FLAGS_MASK;
++		val = FIELD_PREP(PPE_IPR_TCP_FLAGS_VALUE, flags[i]) |
++		      FIELD_PREP(PPE_IPR_TCP_FLAGS_MASK, flags[i]);
++		ret = regmap_update_bits(map, PPE_IPR_TCP_FLAGS_ADDR(i),
++					 mask << shift, val << shift);
++		if (ret)
++			return ret;
++
++		mask = PPE_EXCEPTION_CMD_ACTION | PPE_EXCEPTION_CMD_DEACCEL;
++		val = FIELD_PREP(PPE_EXCEPTION_CMD_ACTION,
++				 PPE_ACTION_REDIRECT_TO_CPU) |
++		      PPE_EXCEPTION_CMD_DEACCEL;
++		ret = regmap_update_bits(map, PPE_EXCEPTION_CMD_ADDR(ex),
++					 mask, val);
++		if (ret)
++			return ret;
++
++		ret = regmap_set_bits(map, PPE_EXCEPTION_L2_HIT_ADDR(ex),
++				      PPE_EXCEPTION_HIT_EN);
++		if (ret)
++			return ret;
++		ret = regmap_set_bits(map, PPE_EXCEPTION_L3_HIT_ADDR(ex),
++				      PPE_EXCEPTION_HIT_EN);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++/**
++ * ppe_flow_hw_init - Initialize the PPE L3 flow engine
++ * @ppe_dev: PPE device
++ *
++ * Keep the flow lookup enabled but disable the hardware flow aging:
++ * the flow table users manage the lifetime of their entries.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_flow_hw_init(struct ppe_device *ppe_dev)
++{
++	u32 mask, val;
++	int type, ret;
++
++	mutex_init(&ppe_dev->flow_lock);
++	mutex_init(&ppe_dev->l3_if_lock);
++
++	/* The result register resets to command id 0, so start the rolling
++	 * id at 1: otherwise the first operation's completion poll matches
++	 * the reset value before the hardware has run.
++	 */
++	ppe_dev->flow_cmd_id = 1;
++
++	/* Flow insertion hashes on the source address for both directions.
++	 * Match lookup to it instead of inheriting firmware key selection.
++	 */
++	for (type = 0; type < 2; type++) {
++		ret = regmap_update_bits(ppe_dev->regmap,
++					 PPE_FLOW_CTRL1_ADDR + type * PPE_FLOW_CTRL1_INC,
++					 PPE_FLOW_CTRL1_KEY_SEL, 0);
++		if (ret)
++			return ret;
++	}
++
++	mask = PPE_L3_ROUTE_CTRL_IP_MRU_FAIL |
++	       PPE_L3_ROUTE_CTRL_IP_MRU_DEACCEL |
++	       PPE_L3_ROUTE_CTRL_IP_MTU_FAIL |
++	       PPE_L3_ROUTE_CTRL_IP_MTU_DEACCEL |
++	       PPE_L3_ROUTE_CTRL_IP_MTU_DF_FAIL |
++	       PPE_L3_ROUTE_CTRL_FLOW_DEACCEL_CMD;
++	val = FIELD_PREP(PPE_L3_ROUTE_CTRL_IP_MRU_FAIL,
++			 PPE_ACTION_REDIRECT_TO_CPU) |
++	      PPE_L3_ROUTE_CTRL_IP_MRU_DEACCEL |
++	      FIELD_PREP(PPE_L3_ROUTE_CTRL_IP_MTU_FAIL,
++			 PPE_ACTION_REDIRECT_TO_CPU) |
++	      PPE_L3_ROUTE_CTRL_IP_MTU_DEACCEL |
++	      FIELD_PREP(PPE_L3_ROUTE_CTRL_IP_MTU_DF_FAIL,
++			 PPE_ACTION_REDIRECT_TO_CPU) |
++	      FIELD_PREP(PPE_L3_ROUTE_CTRL_FLOW_DEACCEL_CMD,
++			 PPE_ACTION_REDIRECT_TO_CPU);
++	ret = regmap_update_bits(ppe_dev->regmap, PPE_L3_ROUTE_CTRL_ADDR,
++				 mask, val);
++	if (ret)
++		return ret;
++
++	mask = PPE_L3_ROUTE_CTRL_EXT_ROUTE_MISMATCH |
++	       PPE_L3_ROUTE_CTRL_EXT_HOST_HASH_MODE_0 |
++	       PPE_L3_ROUTE_CTRL_EXT_HOST_HASH_MODE_1;
++	val = FIELD_PREP(PPE_L3_ROUTE_CTRL_EXT_ROUTE_MISMATCH,
++			 PPE_ACTION_REDIRECT_TO_CPU);
++	ret = regmap_update_bits(ppe_dev->regmap, PPE_L3_ROUTE_CTRL_EXT_ADDR,
++				 mask, val);
++	if (ret)
++		return ret;
++
++	ret = ppe_flow_tcp_exceptions_init(ppe_dev);
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(ppe_dev->regmap, PPE_FLOW_CTRL0_ADDR,
++				 PPE_FLOW_CTRL0_FLOW_EN |
++				 PPE_FLOW_CTRL0_AGE_TIMER,
++				 PPE_FLOW_CTRL0_FLOW_EN);
++	if (ret)
++		return ret;
++
++	return 0;
++}

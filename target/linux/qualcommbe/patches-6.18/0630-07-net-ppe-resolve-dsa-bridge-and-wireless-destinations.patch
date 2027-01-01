@@ -1,0 +1,472 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Fri, 01 Jan 2027 21:28:46 +0800
+Subject: [PATCH] net: ppe: resolve DSA, bridge and wireless destinations
+
+Validate QCA4B access ports against bridge PVIDs or active VLAN uppers.
+Refresh switch paths and resolve published Direct Switch profiles before
+installing a rule.
+
+Link: https://github.com/VIKINGYFY/immortalwrt/issues/247
+
+Split from:
+  0522-net-ppe-translate-tunnel-and-virtual-port-rules.patch
+    [PATCH] net: ppe: translate tunnel and virtual port rules
+  0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch
+    [PATCH] net: ppe: select Direct Switch queues per destination flow
+  0709-net-ppe-offload-routed-QCA4B-access-ports-with-bridge-VLAN-uppers.patch
+    [PATCH] net: ppe: offload routed QCA4B access ports with bridge VLAN uppers
+
+Merged from:
+  0522-net-ppe-translate-tunnel-and-virtual-port-rules.patch
+    [PATCH] net: ppe: translate tunnel and virtual port rules
+  0630-06-net-ppe-resolve-switch-and-bridge-paths-on-refresh.patch
+    [PATCH] net: ppe: resolve switch and bridge paths on refresh
+  0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch
+    [PATCH] net: ppe: select Direct Switch queues per destination flow
+  0709-net-ppe-offload-routed-QCA4B-access-ports-with-bridge-VLAN-uppers.patch
+    [PATCH] net: ppe: offload routed QCA4B access ports with bridge VLAN uppers
+
+Previous sources (0522-net-ppe-translate-tunnel-and-virtual-port-rules.patch):
+  Split from:
+    0514-01-net-ppe-tunnel-transactions.patch - [PATCH] net: ethernet: qualcomm: implement tunnel encap and decap transactions
+    0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch - [PATCH] net: ethernet: qualcomm: implement IPIP6 and DS-Lite tunnel rows
+    0514-03-net-ethernet-qualcomm-ppe-offload-map-e-fmrs.patch - [PATCH] net: ethernet: qualcomm: ppe: offload MAP-E FMR flows
+    0514-04-net-ppe-tunnel-underlay-and-lwt.patch - [PATCH] net: ethernet: qualcomm: compose tunnel underlays and LWT routes
+    0518-net-ppe-virtual-port-forwarding.patch - [PATCH] net: ethernet: qualcomm: offload and deliver virtual port flows
+    0519-net-ppe-virtual-port-ingress.patch - [PATCH] net: ethernet: qualcomm: route and inject virtual port ingress
+    0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0524-net-ethernet-qualcomm-ppe-configure-ingress-virtual-port-L3.patch - [PATCH] net: ethernet: qualcomm: ppe: configure ingress virtual port L3
+    0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - [PATCH] net: ethernet: qualcomm: ppe: report flow rejection stages
+    0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+    0528-net-ethernet-qualcomm-ppe-program-flow-path-mtu.patch - [PATCH] net: ethernet: qualcomm: ppe: program the flow path MTU
+  Merged from:
+    0514-01-net-ppe-tunnel-transactions.patch - [PATCH] net: ethernet: qualcomm: implement tunnel encap and decap transactions
+    0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch - [PATCH] net: ethernet: qualcomm: implement IPIP6 and DS-Lite tunnel rows
+    0514-03-net-ethernet-qualcomm-ppe-offload-map-e-fmrs.patch - [PATCH] net: ethernet: qualcomm: ppe: offload MAP-E FMR flows
+    0514-04-net-ppe-tunnel-underlay-and-lwt.patch - [PATCH] net: ethernet: qualcomm: compose tunnel underlays and LWT routes
+    0518-net-ppe-virtual-port-forwarding.patch - [PATCH] net: ethernet: qualcomm: offload and deliver virtual port flows
+    0519-net-ppe-virtual-port-ingress.patch - [PATCH] net: ethernet: qualcomm: route and inject virtual port ingress
+    0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0524-net-ethernet-qualcomm-ppe-configure-ingress-virtual-port-L3.patch - [PATCH] net: ethernet: qualcomm: ppe: configure ingress virtual port L3
+    0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - [PATCH] net: ethernet: qualcomm: ppe: report flow rejection stages
+    0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+    0528-net-ethernet-qualcomm-ppe-program-flow-path-mtu.patch - [PATCH] net: ethernet: qualcomm: ppe: program the flow path MTU
+  Previous sources (0514-01-net-ppe-tunnel-transactions.patch):
+    Merged from:
+      0514-01-net-ethernet-qualcomm-ppe-recognize-tunnel-flow-rules.patch
+      0514-02-net-ethernet-qualcomm-ppe-add-tunnel-decap-transactions.patch
+      0514-03-net-ethernet-qualcomm-ppe-add-tunnel-encap-transactions.patch
+      0514-04-net-ethernet-qualcomm-ppe-add-dedicated-tunnel-ports.patch
+    Based on work by:
+      Kenneth Kasilag <kenneth@kasilag.me>
+  Previous sources (0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch):
+    Merged from:
+      0514-05-net-ethernet-qualcomm-ppe-build-ipip6-tunnel-rows.patch
+      0514-06-net-ethernet-qualcomm-ppe-offload-ds-lite-flows.patch
+    Based on work by:
+      Kenneth Kasilag <kenneth@kasilag.me>
+  Previous sources (0514-03-net-ethernet-qualcomm-ppe-offload-map-e-fmrs.patch):
+    Based on work by:
+      Kenneth Kasilag <kenneth@kasilag.me>
+  Previous sources (0514-04-net-ppe-tunnel-underlay-and-lwt.patch):
+    Merged from:
+      0514-04-net-ppe-tunnel-underlay-and-lwt.patch - net: ethernet: qualcomm: compose tunnel underlays and LWT routes
+      0682-net-ppe-avoid-rtnl-wait-in-tunnel-flow-add.patch - net: ppe: avoid waiting for RTNL during tunnel flow creation
+    Previous merged from (0514-04-net-ppe-tunnel-underlay-and-lwt.patch):
+      0514-08-net-ethernet-qualcomm-ppe-compose-tunnel-underlays.patch
+      0514-09-net-ethernet-qualcomm-ppe-offload-ip6-lwt-tunnels.patch
+  Previous sources (0518-net-ppe-virtual-port-forwarding.patch):
+    Previous merged from (0518-net-ppe-virtual-port-forwarding.patch):
+      0518-01-net-ethernet-qualcomm-ppe-offload-flows-to-virtual-ports.patch
+      0518-02-net-ethernet-qualcomm-ppe-deliver-virtual-port-flows-on-rx.patch
+  Previous sources (0519-net-ppe-virtual-port-ingress.patch):
+    Previous merged from (0519-net-ppe-virtual-port-ingress.patch):
+      0519-01-net-ethernet-qualcomm-ppe-route-virtual-port-ingress.patch
+      0519-02-net-ethernet-qualcomm-ppe-inject-virtual-port-uplink.patch
+  Previous sources (0520-net-ppe-virtual-port-redirect-ownership.patch):
+    Previous merged from (0520-net-ppe-virtual-port-redirect-ownership.patch):
+      0520-01-net-ethernet-qualcomm-ppe-intercept-virtual-port-uplink.patch
+      0520-02-net-ethernet-qualcomm-ppe-harden-virtual-port-rx-and-teardown.patch
+  Previous sources (0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch):
+    Original-author: JiaY-shi <shi05275@163.com>
+    Merged from:
+      0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+      0590-net-ethernet-qualcomm-ppe-use-ipq5332-mppe-config.patch - net: ethernet: qualcomm: ppe: use IPQ5332 MPPE config
+  Previous sources (0524-net-ethernet-qualcomm-ppe-configure-ingress-virtual-port-L3.patch):
+    Original-author: JiaY-shi <shi05275@163.com>
+  Previous sources (0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch):
+    Original-author: JiaY-shi <shi05275@163.com>
+    Merged from:
+      0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - net: ethernet: qualcomm: ppe: report flow rejection stages
+      0631-net-ethernet-qualcomm-ppe-label-drop-reason-counters.patch - net: ethernet: qualcomm: label PPE drop reason counters
+  Previous sources (0526-02-net-ppe-dsa-l3-binding.patch):
+    Original-author: Akshay Kakatkar <me@kakatkarakshay.dev>
+    Merged from:
+      0526-02-net-ppe-dsa-l3-binding.patch - net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+      0621-net-ethernet-qualcomm-ppe-support-PPPoE-over-DSA.patch - net: ethernet: qualcomm: ppe: support PPPoE over DSA
+    Previous merged from (0526-02-net-ppe-dsa-l3-binding.patch):
+      0526-02-net-ethernet-qualcomm-ppe-offload-flows-to-dsa-user-ports.patch
+      0526-03-net-ethernet-qualcomm-ppe-write-complete-L3-binding-rows.patch
+    Link: https://github.com/openwrt/openwrt/commit/142104bb90b3d7685b2a96f04f29b76cbd1e5ee9
+  Previous sources (0528-net-ethernet-qualcomm-ppe-program-flow-path-mtu.patch):
+    Original-author: Akshay Kakatkar <me@kakatkarakshay.dev>
+    Link: https://github.com/everything411/qsdk/blob/4d49909b60dd04642026da43018d26c813e079b5/qca/src/qca-ssdk/include/hsl/hppe/hppe_flow_reg.h
+    Link: https://github.com/everything411/qsdk/blob/4d49909b60dd04642026da43018d26c813e079b5/qca/src/qca-ssdk/src/adpt/hppe/adpt_hppe_flow.c
+    Link: https://github.com/everything411/qsdk/blob/4d49909b60dd04642026da43018d26c813e079b5/qca/src/qca-nss-ppe/drv/ppe_drv/ppe_drv_flow.c
+
+Previous sources (0630-06-net-ppe-resolve-switch-and-bridge-paths-on-refresh.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+  Split from:
+    0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+    0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+    0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+    0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - [PATCH] net: ppe: offload cross-tree RTL837x bridge forwarding
+    0694-net-ppe-account-bridge-stats-before-flow-removal.patch - [PATCH] net: ethernet: qualcomm: ppe: account upper stats before flow removal
+    0704-net-ppe-handle-routed-QCA4B-and-RTL837x-bridge-PVIDs.patch - [PATCH] net: ppe: handle routed QCA4B and RTL837x bridge PVIDs
+  Merged from:
+    0629-net-ethernet-qualcomm-ppe-add-qca4b-dsa-vp-offload.patch - [PATCH] net: ethernet: qualcomm: add QCA4B DSA VP offload
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+    0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+    0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch - [PATCH] net: ppe: track RTL837x bridge VLAN resource ownership
+    0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - [PATCH] net: ppe: offload cross-tree RTL837x bridge forwarding
+    0694-net-ppe-account-bridge-stats-before-flow-removal.patch - [PATCH] net: ethernet: qualcomm: ppe: account upper stats before flow removal
+    0700-net-ppe-offload-QCA4B-wireless-bridge-flows.patch - [PATCH] net: ppe: offload QCA4B to wireless bridge flows
+    0704-net-ppe-handle-routed-QCA4B-and-RTL837x-bridge-PVIDs.patch - [PATCH] net: ppe: handle routed QCA4B and RTL837x bridge PVIDs
+  Previous sources (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    Merged from:
+      0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - net: ppe: own flow identity and retirement lifecycle
+      0682-net-ppe-read-flow-byte-counters-consistently.patch - net: ppe: read flow byte counters consistently
+    Previous split from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    Previous merged from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+      0683-net-ppe-drain-flow-blocks-outside-rcu-walks.patch - net: ppe: drain flow blocks outside RCU hash walks
+    Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+      0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+      0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+  Previous sources (0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch):
+    Link: https://github.com/everything411/qsdk/tree/21a8d13393aa8c7d2abf806e62a8dac2ba7af52f
+  Previous sources (0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch):
+    Previous split from (0679-net-ppe-track-rtl837x-bridge-vlan-resources.patch):
+      0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+  Previous sources (0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch):
+    Merged from:
+      0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - net: ppe: offload cross-tree RTL837x bridge forwarding
+      0681-net-ppe-retire-bridge-flows-on-fdb-changes.patch - net: ppe: retire bridge flows after learned FDB changes
+    Previous split from (0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch):
+      0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+    Previous split from (0681-net-ppe-retire-bridge-flows-on-fdb-changes.patch):
+      0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Previous sources (0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+
+Previous sources (0709-net-ppe-offload-routed-QCA4B-access-ports-with-bridge-VLAN-uppers.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: Akshay Kakatkar <me@kakatkarakshay.dev>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -3026,3 +3026,295 @@
+ 		dev_put(flow->egress_dev);
+ 	kfree(flow);
+ }
++
++static int ppe_ft_dsa_resolve(struct net_device *dev,
++			      struct ppe_ft_dsa_path *path)
++{
++	struct ppe_ft_dsa_path resolved = { .vid = -1 };
++	struct dsa_port *dp;
++	int mode;
++
++	if (!dev || !dsa_user_dev_check(dev))
++		return -EOPNOTSUPP;
++
++	dp = dsa_port_from_netdev(dev);
++	if (IS_ERR(dp))
++		return PTR_ERR(dp);
++
++	if (!dp->cpu_dp || !dp->cpu_dp->tag_ops)
++		return -EOPNOTSUPP;
++
++	if (!edma_port_dev_check(dsa_port_to_conduit(dp)))
++		return -EOPNOTSUPP;
++
++	resolved.dp = dp;
++	switch (dp->cpu_dp->tag_ops->proto) {
++	case DSA_TAG_PROTO_QCA_4B:
++		resolved.qca4b_pvid = dsa_port_is_vlan_filtering(dp);
++		mode = PPE_FT_DSA_QCA4B;
++		break;
++	case DSA_TAG_PROTO_QCA_8021Q:
++		if (dsa_port_is_vlan_filtering(dp))
++			return -EOPNOTSUPP;
++		fallthrough;
++	case DSA_TAG_PROTO_RTL837X_8021AD:
++		mode = PPE_FT_DSA_VLAN;
++		resolved.vid = dsa_tag_8021q_standalone_vid(dp);
++		resolved.rx_proto = htons(dp->cpu_dp->tag_ops->proto ==
++					  DSA_TAG_PROTO_RTL837X_8021AD ?
++					  ETH_P_8021AD : ETH_P_8021Q);
++		resolved.tx_proto = htons(ETH_P_8021AD);
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++	if (path)
++		*path = resolved;
++	return mode;
++}
++
++/* Resolve the untagged port PVID and its local L3 endpoint. Pin the
++ * bridge and VLAN configuration under RTNL through flow publication.
++ */
++static int ppe_ft_routed_pvid(const struct ppe_ft_dsa_path *dsa,
++			      struct ppe_flow_account *account, bool *locked)
++{
++	const u16 flags = BRIDGE_VLAN_INFO_PVID | BRIDGE_VLAN_INFO_UNTAGGED;
++	struct net_device *dev = dsa->dp->user, *br, *vlan, *port_vlan;
++	struct bridge_vlan_info port, self;
++	u16 vid, proto;
++
++	if (!*locked) {
++		if (!rtnl_trylock())
++			return -EAGAIN;
++		*locked = true;
++	}
++
++	br = netdev_master_upper_dev_get(dev);
++	if (!br || !netif_is_bridge_master(br) || !br_vlan_enabled(br) ||
++	    br_port_get_stp_state(dev) != BR_STATE_FORWARDING ||
++	    br_vlan_get_proto(br, &proto) || proto != ETH_P_8021Q ||
++	    br_vlan_get_pvid(dev, &vid) || !vid ||
++	    br_vlan_get_info(dev, vid, &port) ||
++	    br_vlan_get_info(br, vid, &self) ||
++	    (port.flags & flags) != flags ||
++	    !(self.flags & BRIDGE_VLAN_INFO_BRENTRY))
++		return -EOPNOTSUPP;
++
++	if ((self.flags & flags) == flags)
++		return vid;
++
++	/* An access port strips the VLAN below a tagged bridge self port.
++	 * The routed flow rule therefore carries no wire VLAN. QCA4B uses
++	 * the physical port VP in both directions. Keep the VLAN upper for
++	 * statistics and topology invalidation, without adding a wire tag.
++	 */
++	if (!dsa->qca4b_pvid || (self.flags & flags) ||
++	    account->count != 1 || account->upper[0] != br)
++		return -EOPNOTSUPP;
++
++	rcu_read_lock();
++	vlan = __vlan_find_dev_deep_rcu(br, htons(ETH_P_8021Q), vid);
++	/* A deep lookup on a port without its own VLAN group can
++	 * return the same device through its bridge master.
++	 */
++	port_vlan = __vlan_find_dev_deep_rcu(dev, htons(ETH_P_8021Q), vid);
++	if (!vlan || vlan_dev_real_dev(vlan) != br ||
++	    !netif_running(vlan) || !netif_carrier_ok(vlan) ||
++	    vlan->reg_state != NETREG_REGISTERED ||
++	    vlan->mtu != br->mtu || !ether_addr_equal(vlan->dev_addr, br->dev_addr) ||
++	    netdev_master_upper_dev_get_rcu(vlan) ||
++	    (port_vlan && port_vlan != vlan)) {
++		rcu_read_unlock();
++		return -EOPNOTSUPP;
++	}
++	dev_hold(vlan);
++	account->upper[account->count++] = vlan;
++	rcu_read_unlock();
++
++	return vid;
++}
++
++/* Return one only when the current request and hardware owner both match. */
++static int ppe_ft_flow_refresh(struct ppe_flowtable *ft,
++			       struct ppe_ft_flow *flow, bool tunnel_flow)
++{
++	struct ppe_ft_flow *old;
++	int ret;
++
++	old = rhashtable_lookup_fast(&ft->flows, &flow->cookie, ppe_ft_params);
++	if (!old)
++		return 0;
++	ret = ppe_flow_entry_matches(ft->ppe_dev, old->index, &old->entry);
++	if (!ret && !tunnel_flow &&
++	    !memcmp(&old->rule, &flow->rule, sizeof(flow->rule))) {
++		atomic_long_inc(&ft->flow_rule_refreshes);
++		return 1;
++	}
++	if (ret && ret != -ENOENT && ret != -ESTALE) {
++		/* Do not report HW_OFFLOAD when readback cannot prove it. */
++		atomic_long_inc(&ft->flow_readback_failures);
++		return ret;
++	}
++	if (!ret) {
++		/* The cookie now describes a different request. Withdraw
++		 * the verified old owner before installing the replacement.
++		 */
++		if (!ppe_ft_flow_hw_del(ft, old, true))
++			return -EIO;
++		atomic_long_inc(&ft->flow_rule_replaces);
++	} else {
++		atomic_long_inc(&ft->flow_stale_replaces);
++	}
++	ppe_ft_flow_forget(ft, old);
++	return 0;
++}
++
++/* Keep transparent bridge semantics separate from routing. MPPE can
++ * attach a VLAN-only next hop, but the flow's source check is a port, not
++ * an L3 interface. RTL SVID/CVID ingress therefore needs an exact source VP.
++ */
++static bool ppe_ft_bridge_path(struct ppe_flowtable *ft,
++			       struct net_device *odev,
++			       struct ppe_ft_data *data,
++			       struct ppe_flow_nexthop *nh)
++{
++	struct ppe_ft_dsa_path ingress, egress;
++	struct net_device *idev, *master, *user, *wlan;
++	struct bridge_vlan_info vin, vout;
++	bool dsa, valid = false;
++	u16 vid = 0, proto;
++
++	rcu_read_lock();
++	idev = dev_get_by_index_rcu(dev_net(odev), data->ingress_ifindex);
++	if (!idev || idev == odev)
++		goto out;
++	master = netdev_master_upper_dev_get_rcu(idev);
++	if (!master || !netif_is_bridge_master(master) ||
++	    netdev_master_upper_dev_get_rcu(odev) != master ||
++	    br_port_get_stp_state(idev) != BR_STATE_FORWARDING ||
++	    br_port_get_stp_state(odev) != BR_STATE_FORWARDING ||
++	    (br_port_flag_is_set(idev, BR_ISOLATED) &&
++	     br_port_flag_is_set(odev, BR_ISOLATED)))
++		goto out;
++
++	dsa = dsa_user_dev_check(idev) || dsa_user_dev_check(odev);
++	if (!dsa) {
++		valid = !br_vlan_enabled(master) && !data->ingress_tags &&
++			nh->svid < 0 && nh->cvid < 0;
++		goto out;
++	}
++	/* A QCA4B port and a wireless interface both have exact VPs.
++	 * Their untagged bridge needs no VLAN translation. Keep switching
++	 * between two ports of the same chip with the DSA driver.
++	 */
++	if (dsa_user_dev_check(idev) != dsa_user_dev_check(odev)) {
++		user = dsa_user_dev_check(idev) ? idev : odev;
++		wlan = user == idev ? odev : idev;
++		if (!wlan->ieee80211_ptr || !ft->ppe_dev->variant->has_vports ||
++		    ppe_ft_dsa_resolve(user, NULL) != PPE_FT_DSA_QCA4B ||
++		    br_vlan_enabled(master) || data->ingress_tags ||
++		    nh->svid >= 0 || nh->cvid >= 0)
++			goto out;
++
++		/* ppe_vp_get_qca4b() checks the conduit against this PPE. */
++		goto check_fdb;
++	}
++
++	if (!ft->ppe_dev->variant->has_bridge_nexthop ||
++	    ppe_ft_dsa_resolve(idev, &ingress) != PPE_FT_DSA_VLAN ||
++	    ppe_ft_dsa_resolve(odev, &egress) != PPE_FT_DSA_VLAN ||
++	    ingress.rx_proto != htons(ETH_P_8021AD) ||
++	    egress.rx_proto != htons(ETH_P_8021AD) ||
++	    ingress.dp->ds == egress.dp->ds ||
++	    data->ingress_svid >= 0 || nh->svid >= 0)
++		goto out;
++	if (((struct edma_port_priv *)netdev_priv(dsa_port_to_conduit(ingress.dp)))->ppe_port->ppe_dev != ft->ppe_dev ||
++	    ((struct edma_port_priv *)netdev_priv(dsa_port_to_conduit(egress.dp)))->ppe_port->ppe_dev != ft->ppe_dev)
++		goto out;
++	if (br_vlan_enabled(master)) {
++		if (br_vlan_get_proto(master, &proto) || proto != ETH_P_8021Q)
++			goto out;
++		/* NF omits an implicit bridge PVID from its wire VLAN key.
++		 * RTL aware CPU transport carries that CVID independently of S.
++		 * Recover only the current authorized PVID, never VLAN 1.
++		 */
++		if (data->ingress_cvid < 0) {
++			if (br_vlan_get_pvid_rcu(idev, &vid) || !vid)
++				goto out;
++		} else {
++			vid = data->ingress_cvid;
++		}
++		if (!vid || br_vlan_get_info_rcu(idev, vid, &vin) ||
++		    br_vlan_get_info_rcu(odev, vid, &vout) ||
++		    (nh->cvid < 0 && !(vout.flags & BRIDGE_VLAN_INFO_UNTAGGED)) ||
++		    (nh->cvid >= 0 && nh->cvid != vid))
++			goto out;
++		data->ingress_cvid = vid;
++		nh->cvid = vid;
++	} else if (nh->cvid != data->ingress_cvid) {
++		goto out;
++	}
++
++check_fdb:
++	/* Only a learned unicast may bypass subsequent bridge lookups. */
++	if (br_fdb_find_port(master, data->eth.src, vid) != idev ||
++	    br_fdb_find_port(master, data->eth.dst, vid) != odev)
++		goto out;
++	valid = true;
++out:
++	rcu_read_unlock();
++	return valid;
++}
++
++/* A VLAN object owns the source VP as long as its consuming XLT survives.
++ * Existing routed flows keep the same VSI/L3 and CPU tag restoration.
++ */
++static int ppe_ft_vlan_source_vp(struct ppe_flowtable *ft, int vlan,
++				 struct net_device *dev)
++{
++	struct ppe_ft_vlan *slot = &ft->vlans[vlan];
++	int vp, ret;
++
++	if (slot->poisoned || slot->pppoe >= 0)
++		return -EBUSY;
++	if (slot->source_vp >= 0)
++		return slot->source_vp;
++	vp = ppe_vp_get_rtl837x_source(ft->ppe_dev, dev, slot->cvid);
++	if (vp < 0)
++		return vp;
++	ret = ppe_ing_xlt_source_vp_set(ft->ppe_dev,
++					ppe_ft_vlan_xlt(vlan), vp);
++	if (ret) {
++		if (ret == -EUCLEAN) {
++			slot->source_vp = vp;
++			slot->poisoned = true;
++		} else {
++			ppe_vp_put(ft->ppe_dev, vp);
++		}
++		return ret;
++	}
++	slot->source_vp = vp;
++	return vp;
++}
++
++static struct ppe_ft_ds_peer *
++ppe_ft_ds_find(struct ppe_flowtable *ft, int vp, const u8 *addr)
++{
++	struct ppe_ft_ds_peer *peer;
++
++	lockdep_assert_held(&ft->lock);
++	hash_for_each_possible(ft->ds_peers, peer, node, ether_addr_to_u64(addr))
++		if (peer->vp == vp && ether_addr_equal(peer->addr, addr))
++			return peer;
++	return NULL;
++}
++
++static u8 ppe_ft_ds_profile(struct ppe_flowtable *ft, int vp, const u8 *addr)
++{
++	struct ppe_ft_ds_peer *peer = ppe_ft_ds_find(ft, vp, addr);
++
++	if (!peer || !is_power_of_2(peer->profiles) || (peer->profiles & ft->ds_blocked))
++		return 0;
++	return __ffs(peer->profiles);
++}

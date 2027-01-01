@@ -1,0 +1,743 @@
+From: Kenneth Kasilag <kenneth@kasilag.me>
+Date: Fri, 01 Jan 2027 21:28:46 +0800
+Subject: [PATCH] net: ppe: bind flow blocks and track topology changes
+
+Register flowtable callbacks and retire only the affected block or
+device dependencies on unbind, bridge and link changes. Pair notifier
+setup with teardown.
+
+Link: https://github.com/torvalds/linux/blob/v6.18/net/netfilter/nf_flow_table_offload.c
+Link: https://github.com/VIKINGYFY/immortalwrt/issues/247
+
+Split from:
+  0507-net-ppe-bind-ipv4-and-ipv6-netfilter-flowtables.patch
+    [PATCH] net: ppe: bind IPv4 and IPv6 netfilter flowtables
+  0509-net-ethernet-qualcomm-ppe-offload-pppoe-flows.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload PPPoE flows
+  0510-net-ethernet-qualcomm-ppe-offload-flows-of-vlan-uplinks.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload flows of VLAN uplinks
+  0523-net-ppe-diagnose-tunnel-flows-and-bind-upper-devices.patch
+    [PATCH] net: ppe: diagnose tunnel flows and bind upper devices
+  0529-net-ethernet-qualcomm-ppe-release-flows-per-block.patch
+    [PATCH] net: ethernet: qualcomm: ppe: release flows owned by an unbound block
+  0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch
+    [PATCH] net: ppe: select Direct Switch queues per destination flow
+
+Merged from:
+  0507-net-ppe-bind-ipv4-and-ipv6-netfilter-flowtables.patch
+    [PATCH] net: ppe: bind IPv4 and IPv6 netfilter flowtables
+  0509-net-ethernet-qualcomm-ppe-offload-pppoe-flows.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload PPPoE flows
+  0510-net-ethernet-qualcomm-ppe-offload-flows-of-vlan-uplinks.patch
+    [PATCH] net: ethernet: qualcomm: ppe: offload flows of VLAN uplinks
+  0523-net-ppe-diagnose-tunnel-flows-and-bind-upper-devices.patch
+    [PATCH] net: ppe: diagnose tunnel flows and bind upper devices
+  0529-net-ethernet-qualcomm-ppe-release-flows-per-block.patch
+    [PATCH] net: ethernet: qualcomm: ppe: release flows owned by an unbound block
+  0630-09-net-ppe-invalidate-flows-on-block-and-topology-changes.patch
+    [PATCH] net: ppe: invalidate flows on block and topology changes
+  0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch
+    [PATCH] net: ppe: select Direct Switch queues per destination flow
+
+Previous sources (0507-net-ppe-bind-ipv4-and-ipv6-netfilter-flowtables.patch):
+  Split from:
+    0507-net-ppe-flowtable-lifecycle.patch - [PATCH] net: ethernet: qualcomm: bind diagnose and expire netfilter flowtables
+    0508-net-ethernet-qualcomm-ppe-offload-ipv6-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload IPv6 flows
+  Merged from:
+    0507-net-ppe-flowtable-lifecycle.patch - [PATCH] net: ethernet: qualcomm: bind diagnose and expire netfilter flowtables
+    0508-net-ethernet-qualcomm-ppe-offload-ipv6-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload IPv6 flows
+  Previous sources (0507-net-ppe-flowtable-lifecycle.patch):
+    Previous merged from (0507-net-ppe-flowtable-lifecycle.patch):
+      0507-01-net-ethernet-qualcomm-ppe-offload-netfilter-flowtables.patch
+      0507-02-net-ethernet-qualcomm-ppe-expose-flowtable-diagnostics.patch
+      0507-03-net-ethernet-qualcomm-ppe-bind-netfilter-flowtables.patch
+      0507-04-net-ethernet-qualcomm-ppe-expire-flows-of-link-down-ports.patch
+
+Previous sources (0523-net-ppe-diagnose-tunnel-flows-and-bind-upper-devices.patch):
+  Split from:
+    0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch - [PATCH] net: ethernet: qualcomm: implement IPIP6 and DS-Lite tunnel rows
+    0518-net-ppe-virtual-port-forwarding.patch - [PATCH] net: ethernet: qualcomm: offload and deliver virtual port flows
+    0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - [PATCH] net: ethernet: qualcomm: ppe: report flow rejection stages
+    0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+  Merged from:
+    0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch - [PATCH] net: ethernet: qualcomm: implement IPIP6 and DS-Lite tunnel rows
+    0518-net-ppe-virtual-port-forwarding.patch - [PATCH] net: ethernet: qualcomm: offload and deliver virtual port flows
+    0520-net-ppe-virtual-port-redirect-ownership.patch - [PATCH] net: ethernet: qualcomm: own virtual port redirects and RX teardown
+    0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - [PATCH] net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+    0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - [PATCH] net: ethernet: qualcomm: ppe: report flow rejection stages
+    0526-02-net-ppe-dsa-l3-binding.patch - [PATCH] net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+  Previous sources (0514-02-net-ppe-ipv4-over-ipv6-tunnels.patch):
+    Merged from:
+      0514-05-net-ethernet-qualcomm-ppe-build-ipip6-tunnel-rows.patch
+      0514-06-net-ethernet-qualcomm-ppe-offload-ds-lite-flows.patch
+    Based on work by:
+      Kenneth Kasilag <kenneth@kasilag.me>
+  Previous sources (0518-net-ppe-virtual-port-forwarding.patch):
+    Previous merged from (0518-net-ppe-virtual-port-forwarding.patch):
+      0518-01-net-ethernet-qualcomm-ppe-offload-flows-to-virtual-ports.patch
+      0518-02-net-ethernet-qualcomm-ppe-deliver-virtual-port-flows-on-rx.patch
+  Previous sources (0520-net-ppe-virtual-port-redirect-ownership.patch):
+    Previous merged from (0520-net-ppe-virtual-port-redirect-ownership.patch):
+      0520-01-net-ethernet-qualcomm-ppe-intercept-virtual-port-uplink.patch
+      0520-02-net-ethernet-qualcomm-ppe-harden-virtual-port-rx-and-teardown.patch
+  Previous sources (0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch):
+    Original-author: JiaY-shi <shi05275@163.com>
+    Merged from:
+      0522-net-ethernet-qualcomm-ppe-add-IPQ5332-MPPE-resource-limits.patch - net: ethernet: qualcomm: ppe: add IPQ5332 MPPE resource limits
+      0590-net-ethernet-qualcomm-ppe-use-ipq5332-mppe-config.patch - net: ethernet: qualcomm: ppe: use IPQ5332 MPPE config
+  Previous sources (0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch):
+    Original-author: JiaY-shi <shi05275@163.com>
+    Merged from:
+      0525-net-ethernet-qualcomm-ppe-report-flow-rejection-stages.patch - net: ethernet: qualcomm: ppe: report flow rejection stages
+      0631-net-ethernet-qualcomm-ppe-label-drop-reason-counters.patch - net: ethernet: qualcomm: label PPE drop reason counters
+  Previous sources (0526-02-net-ppe-dsa-l3-binding.patch):
+    Original-author: Akshay Kakatkar <me@kakatkarakshay.dev>
+    Merged from:
+      0526-02-net-ppe-dsa-l3-binding.patch - net: ethernet: qualcomm: program complete L3 bindings for DSA flows
+      0621-net-ethernet-qualcomm-ppe-support-PPPoE-over-DSA.patch - net: ethernet: qualcomm: ppe: support PPPoE over DSA
+    Previous merged from (0526-02-net-ppe-dsa-l3-binding.patch):
+      0526-02-net-ethernet-qualcomm-ppe-offload-flows-to-dsa-user-ports.patch
+      0526-03-net-ethernet-qualcomm-ppe-write-complete-L3-binding-rows.patch
+    Link: https://github.com/openwrt/openwrt/commit/142104bb90b3d7685b2a96f04f29b76cbd1e5ee9
+
+Previous sources (0529-net-ethernet-qualcomm-ppe-release-flows-per-block.patch):
+  Original-author: Akshay Kakatkar <me@kakatkarakshay.dev>
+
+Previous sources (0630-09-net-ppe-invalidate-flows-on-block-and-topology-changes.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+  Split from:
+    0612-net-ethernet-qualcomm-ppe-share-identical-next-hops.patch - [PATCH] net: ethernet: qualcomm: ppe: share identical next hops
+    0617-net-ethernet-qualcomm-ppe-report-ipv4-ipv6-flow-counts.patch - [PATCH] net: ethernet: qualcomm: ppe: report IPv4 and IPv6 flow counts
+    0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+    0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - [PATCH] net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+    0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+    0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+    0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - [PATCH] net: ppe: offload cross-tree RTL837x bridge forwarding
+    0699-net-ppe-keep-rtl837x-conduit-vlan-parsing-active.patch - [PATCH] net: ppe: keep RTL837x conduit VLAN parsing active
+  Merged from:
+    0612-net-ethernet-qualcomm-ppe-share-identical-next-hops.patch - [PATCH] net: ethernet: qualcomm: ppe: share identical next hops
+    0617-net-ethernet-qualcomm-ppe-report-ipv4-ipv6-flow-counts.patch - [PATCH] net: ethernet: qualcomm: ppe: report IPv4 and IPv6 flow counts
+    0648-net-ppe-flow-ownership-readback.patch - [PATCH] net: ethernet: qualcomm: enforce and inspect flow table ownership
+    0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - [PATCH] net: ppe: own flow identity and retirement lifecycle
+    0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - [PATCH] net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+    0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch - [PATCH] net: ethernet: qualcomm: ppe: offload transparent bridge flows
+    0671-net-ethernet-qualcomm-ppe-scope-topology-invalidation.patch - [PATCH] net: ethernet: qualcomm: ppe: scope topology invalidation
+    0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - [PATCH] net: ppe: offload cross-tree RTL837x bridge forwarding
+    0699-net-ppe-keep-rtl837x-conduit-vlan-parsing-active.patch - [PATCH] net: ppe: keep RTL837x conduit VLAN parsing active
+  Previous sources (0648-net-ppe-flow-ownership-readback.patch):
+    Previous merged from (0648-net-ppe-flow-ownership-readback.patch):
+      0648-net-ethernet-qualcomm-ppe-add-indexed-flow-readback.patch
+      0649-net-ethernet-qualcomm-ppe-enforce-flow-index-ownership.patch
+  Previous sources (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+    Merged from:
+      0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch - net: ppe: own flow identity and retirement lifecycle
+      0682-net-ppe-read-flow-byte-counters-consistently.patch - net: ppe: read flow byte counters consistently
+    Previous split from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+    Previous merged from (0651-03-net-ppe-flow-identity-lifetime-and-diagnostics.patch):
+      0651-net-ppe-flow-identity-and-topology.patch - net: ethernet: qualcomm: own DSA and PPPoE flow identity and topology
+      0683-net-ppe-drain-flow-blocks-outside-rcu-walks.patch - net: ppe: drain flow blocks outside RCU hash walks
+    Previous merged from (0651-net-ppe-flow-identity-and-topology.patch):
+      0651-net-ethernet-qualcomm-ppe-define-flow-identity-and-transport.patch
+      0652-net-ethernet-qualcomm-ppe-manage-dsa-pppoe-flow-lifecycle.patch
+  Previous sources (0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch):
+    Merged from:
+      0654-net-ethernet-qualcomm-ppe-account-offloaded-bridge-and-vlan-traffic.patch - net: ethernet: qualcomm: ppe: account offloaded bridge and VLAN traffic
+      0674-net-ppe-drop-quarantined-egress-reference.patch - net: ppe: release quarantined flow egress references
+  Previous sources (0668-net-ethernet-qualcomm-ppe-offload-transparent-bridge-flows.patch):
+    Link: https://github.com/everything411/qsdk/tree/21a8d13393aa8c7d2abf806e62a8dac2ba7af52f
+  Previous sources (0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch):
+    Merged from:
+      0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch - net: ppe: offload cross-tree RTL837x bridge forwarding
+      0681-net-ppe-retire-bridge-flows-on-fdb-changes.patch - net: ppe: retire bridge flows after learned FDB changes
+    Previous split from (0680-net-ppe-offload-cross-tree-rtl837x-bridging.patch):
+      0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+    Previous split from (0681-net-ppe-retire-bridge-flows-on-fdb-changes.patch):
+      0677-net-ppe-mppe-rtl837x-bridge-full.patch ([PATCH] net: ppe: offload cross-tree RTL837x bridge flows on MPPE)
+
+Previous sources (0708-net-ppe-select-Direct-Switch-queues-per-destination-flow.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+
+Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+Signed-off-by: JiaY-shi <shi05275@163.com>
+Signed-off-by: Akshay Kakatkar <me@kakatkarakshay.dev>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -5159,3 +5159,572 @@
+ 						    ppe_dev->debugfs_root, ft,
+ 						    &ppe_ft_resource_stats_fops);
+ }
++
++static int ppe_ft_block_cb(enum tc_setup_type type, void *type_data,
++			   void *cb_priv)
++{
++	struct ppe_ft_block *fb = cb_priv;
++	struct ppe_flowtable *ft = fb->ft;
++	struct flow_cls_offload *f = type_data;
++	int ret;
++
++	if (type != TC_SETUP_CLSFLOWER)
++		return -EOPNOTSUPP;
++
++	switch (f->command) {
++	case FLOW_CLS_REPLACE:
++		ret = ppe_ft_flow_replace(ft, f, fb->block);
++		atomic_long_inc(&ft->replace_calls);
++		if (ret == -EOPNOTSUPP)
++			atomic_long_inc(&ft->replace_unsupported);
++		else if (ret)
++			atomic_long_inc(&ft->replace_failed);
++		return ret;
++	case FLOW_CLS_DESTROY:
++		atomic_long_inc(&ft->destroy_calls);
++		return ppe_ft_flow_destroy(ft, f);
++	case FLOW_CLS_STATS:
++		return ppe_ft_flow_stats(ft, f);
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++/**
++ * ppe_flowtable_port_carrier - Report the link state of a PPE port
++ * @ppe_dev: PPE device
++ * @port: PPE port whose link changed
++ * @up: Link state
++ *
++ * Flows egressing a link-down port stop reporting activity, so the
++ * flowtable expires them instead of trusting their hit counters.
++ */
++void ppe_flowtable_port_carrier(struct ppe_device *ppe_dev, int port, bool up)
++{
++	if (WARN_ON_ONCE(port < 0 || port >= PPE_PORT_ID_COUNT))
++		return;
++
++	if (up)
++		set_bit(port, ppe_dev->carrier_ok);
++	else
++		clear_bit(port, ppe_dev->carrier_ok);
++}
++
++/* Netfilter unbinds a block before its old rules can issue destroy
++ * callbacks. Release only that block's entries, including its VP hooks,
++ * while other tables keep their routed or bridged hardware forwarding.
++ */
++static void ppe_ft_block_release(void *cb_priv)
++{
++	struct ppe_ft_block *fb = cb_priv;
++
++	ppe_ft_flow_drain(fb->ft, fb->block);
++	kfree(fb);
++}
++
++/**
++ * ppe_flowtable_setup_tc - Bind a flow block to a PPE port
++ * @dev: PPE port net device
++ * @type_data: Flow block offload request
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_flowtable_setup_tc(struct net_device *dev, void *type_data)
++{
++	struct edma_port_priv *port_priv = netdev_priv(dev);
++	struct ppe_flowtable *ft = port_priv->ppe_port->ppe_dev->flowtable;
++	struct flow_block_offload *f = type_data;
++	struct flow_block_cb *block_cb;
++	struct ppe_ft_block *fb;
++
++	if (!ft)
++		return -EOPNOTSUPP;
++
++	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
++		return -EOPNOTSUPP;
++
++	f->driver_block_list = &ft->block_cb_list;
++
++	switch (f->command) {
++	case FLOW_BLOCK_BIND:
++		block_cb = flow_block_cb_lookup(f->block, ppe_ft_block_cb,
++						ft);
++		if (block_cb) {
++			flow_block_cb_incref(block_cb);
++			return 0;
++		}
++
++		fb = kzalloc(sizeof(*fb), GFP_KERNEL);
++		if (!fb)
++			return -ENOMEM;
++		fb->ft = ft;
++		fb->block = f->block;
++
++		block_cb = flow_block_cb_alloc(ppe_ft_block_cb, ft, fb,
++					       ppe_ft_block_release);
++		if (IS_ERR(block_cb)) {
++			kfree(fb);
++			return PTR_ERR(block_cb);
++		}
++
++		flow_block_cb_incref(block_cb);
++		flow_block_cb_add(block_cb, f);
++		list_add_tail(&block_cb->driver_list, &ft->block_cb_list);
++		return 0;
++	case FLOW_BLOCK_UNBIND:
++		block_cb = flow_block_cb_lookup(f->block, ppe_ft_block_cb, ft);
++		if (!block_cb)
++			return -ENOENT;
++
++		if (!flow_block_cb_decref(block_cb)) {
++			flow_block_cb_remove(block_cb, f);
++			list_del(&block_cb->driver_list);
++		}
++
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++/* Match retained path devices and accounting uppers before withdrawing
++ * flows across a topology change. The bounded owner walk covers bridge,
++ * routed and NAT entries without disturbing unrelated device paths.
++ */
++static bool ppe_ft_path_uses(const struct ppe_ft_flow *flow,
++			     const struct net_device *dev)
++{
++	int i;
++
++	if (flow->path_dev[0] == dev || flow->path_dev[1] == dev)
++		return true;
++	for (i = 0; i < flow->rx_account.count; i++)
++		if (flow->rx_account.upper[i] == dev)
++			return true;
++	for (i = 0; i < flow->tx_account.count; i++)
++		if (flow->tx_account.upper[i] == dev)
++			return true;
++	return false;
++}
++
++static void ppe_ft_dev_invalidate(struct ppe_flowtable *ft,
++				  const struct net_device *dev)
++{
++	struct ppe_ft_flow *flow;
++	int i;
++
++	mutex_lock(&ft->lock);
++	ft->topology_seq++;
++	for (i = 0; i < ft->ppe_dev->variant->num_flow_entries; i++) {
++		flow = ft->flow_owners[i];
++		if (!flow || !list_empty(&flow->zombie_node) ||
++		    !ppe_ft_path_uses(flow, dev))
++			continue;
++		ppe_ft_invalidate_locked(ft, flow);
++	}
++	mutex_unlock(&ft->lock);
++}
++
++/* FDB notifications can run in atomic context. Recheck learned peers in
++ * process context under the same RTNL -> flow lock order as publication.
++ * A move or deletion retires only bridge flows whose current peer lookup
++ * no longer agrees; learning another host must not flush active traffic.
++ */
++static void ppe_ft_fdb_work(struct work_struct *work)
++{
++	struct ppe_flowtable *ft = container_of(work, struct ppe_flowtable,
++						 fdb_work);
++	struct net_device *idev, *odev, *master;
++	struct ppe_ft_flow *flow;
++	bool valid;
++	u16 vid;
++	int i;
++
++	rtnl_lock();
++	mutex_lock(&ft->lock);
++	for (i = 0; i < ft->ppe_dev->variant->num_flow_entries; i++) {
++		flow = ft->flow_owners[i];
++		if (!flow || !list_empty(&flow->zombie_node) ||
++		    flow->entry.fwd_type != PPE_FLOW_FWD_TYPE_BRIDGE)
++			continue;
++		idev = flow->path_dev[0];
++		odev = flow->path_dev[1];
++		if (!idev || !odev)
++			continue;
++		rcu_read_lock();
++		master = netdev_master_upper_dev_get_rcu(idev);
++		vid = master && br_vlan_enabled(master) ?
++			(flow->vlan >= 0 ? ft->vlans[flow->vlan].cvid :
++			 flow->rule.data.ingress_cvid) : 0;
++		valid = master && netif_is_bridge_master(master) &&
++			netdev_master_upper_dev_get_rcu(odev) == master &&
++			br_fdb_find_port(master, flow->rule.data.eth.src, vid) == idev &&
++			br_fdb_find_port(master, flow->rule.data.eth.dst, vid) == odev;
++		rcu_read_unlock();
++		if (!valid)
++			ppe_ft_invalidate_locked(ft, flow);
++	}
++	mutex_unlock(&ft->lock);
++	rtnl_unlock();
++}
++
++static int ppe_ft_fdb_event(struct notifier_block *nb,
++			    unsigned long event, void *ptr)
++{
++	struct ppe_flowtable *ft = container_of(nb, struct ppe_flowtable,
++						 fdb_nb);
++	struct switchdev_notifier_fdb_info *info = ptr;
++
++	if ((event == SWITCHDEV_FDB_ADD_TO_DEVICE ||
++	     event == SWITCHDEV_FDB_DEL_TO_DEVICE) && !info->is_local)
++		schedule_work(&ft->fdb_work);
++	return NOTIFY_DONE;
++}
++
++/* Retire hardware bypasses before a bridge policy change completes.
++ * RTNL excludes publication of another transparent flow until the bridge
++ * software state commits; nf_flowtable also retires its cached SW path.
++ */
++static int ppe_ft_bridge_event(struct notifier_block *nb,
++			       unsigned long event, void *ptr)
++{
++	struct ppe_flowtable *ft = container_of(nb, struct ppe_flowtable,
++						 bridge_nb);
++	struct net_device *dev = switchdev_notifier_info_to_dev(ptr);
++	struct switchdev_notifier_port_obj_info *obj = ptr;
++	struct switchdev_notifier_port_attr_info *attr = ptr;
++
++	switch (event) {
++	case SWITCHDEV_PORT_OBJ_ADD:
++	case SWITCHDEV_PORT_OBJ_DEL:
++		if (obj->obj->id == SWITCHDEV_OBJ_ID_PORT_VLAN)
++			ppe_ft_dev_invalidate(ft, dev);
++		break;
++	case SWITCHDEV_PORT_ATTR_SET:
++		switch (attr->attr->id) {
++		case SWITCHDEV_ATTR_ID_PORT_STP_STATE:
++		case SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS:
++		case SWITCHDEV_ATTR_ID_BRIDGE_VLAN_FILTERING:
++		case SWITCHDEV_ATTR_ID_BRIDGE_VLAN_PROTOCOL:
++			ppe_ft_dev_invalidate(ft, dev);
++			break;
++		default:
++			break;
++		}
++		break;
++	}
++	return NOTIFY_DONE;
++}
++
++static bool ppe_ft_has_rtl837x_users(struct net_device *dev)
++{
++	struct net_device *upper;
++	struct list_head *iter;
++
++	/* DSA links its user ports before setting the conduit's dsa_ptr.
++	 * The attached users already carry the selected tagging protocol.
++	 */
++	guard(rcu)();
++	netdev_for_each_upper_dev_rcu(dev, upper, iter) {
++		struct dsa_port *dp = dsa_port_from_netdev(upper);
++
++		if (!IS_ERR(dp) && dp->cpu_dp && dp->cpu_dp->tag_ops &&
++		    dp->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_RTL837X_8021AD)
++			return true;
++	}
++
++	return false;
++}
++
++static void ppe_ft_sync_rtl837x_conduit(struct ppe_flowtable *ft,
++					struct net_device *dev, bool registered)
++{
++	struct edma_port_priv *priv;
++	int port, ret;
++	bool active;
++
++	if (!dev || !edma_port_dev_check(dev))
++		return;
++
++	priv = netdev_priv(dev);
++	if (priv->ppe_port->ppe_dev != ft->ppe_dev)
++		return;
++
++	port = priv->ppe_port->port_id;
++	active = registered && ppe_ft_has_rtl837x_users(dev);
++
++	guard(mutex)(&ft->lock);
++	if (active == test_bit(port, &ft->rtl837x_conduits))
++		return;
++
++	if (!active) {
++		if (ppe_ft_core_port_put(ft, port, true))
++			return;
++		clear_bit(port, &ft->rtl837x_conduits);
++		ppe_ft_core_port_put(ft, 0, false);
++		return;
++	}
++
++	/* Parse the conduit S-tag for RSS, and keep it on CPU delivery so
++	 * DSA can still identify the ingress switch and port.
++	 */
++	ret = ppe_ft_core_port_get(ft, 0, false);
++	if (!ret) {
++		ret = ppe_ft_core_port_get(ft, port, true);
++		if (!ret) {
++			set_bit(port, &ft->rtl837x_conduits);
++			return;
++		}
++		ppe_ft_core_port_put(ft, 0, false);
++	}
++	netdev_warn(dev, "failed to configure RTL837x conduit VLAN roles: %d\n",
++		    ret);
++}
++
++static int ppe_ft_account_event(struct notifier_block *nb,
++				unsigned long event, void *ptr)
++{
++	struct ppe_flowtable *ft = container_of(nb, struct ppe_flowtable,
++						 account_nb);
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++	struct rhashtable_iter iter;
++	struct ppe_ft_flow *flow;
++
++	/* Conduit users own the parser independently of offloaded flows.
++	 * REGISTER also covers a conduit already present during replay.
++	 */
++	if (event == NETDEV_REGISTER || event == NETDEV_CHANGEUPPER ||
++	    event == NETDEV_UNREGISTER)
++		ppe_ft_sync_rtl837x_conduit(ft, dev, event != NETDEV_UNREGISTER);
++
++	/* A failed upper-link notification can roll back the link before
++	 * DSA unregisters the user, without a separate unlink event.
++	 */
++	if (event == NETDEV_UNREGISTER && dsa_user_dev_check(dev)) {
++		struct dsa_port *dp = dsa_port_from_netdev(dev);
++
++		if (!IS_ERR(dp) && dp->cpu_dp)
++			ppe_ft_sync_rtl837x_conduit(ft, dsa_port_to_conduit(dp),
++						    true);
++	}
++
++	switch (event) {
++	case NETDEV_UNREGISTER:
++	case NETDEV_DOWN:
++	case NETDEV_CHANGEUPPER:
++	case NETDEV_CHANGEADDR:
++	case NETDEV_CHANGEMTU:
++	case NETDEV_CHANGEINFODATA:
++		ppe_ft_dev_invalidate(ft, dev);
++		break;
++	case NETDEV_CHANGE:
++		if (!netif_carrier_ok(dev))
++			ppe_ft_dev_invalidate(ft, dev);
++		break;
++	}
++
++	if (event != NETDEV_UNREGISTER)
++		return NOTIFY_DONE;
++
++	mutex_lock(&ft->lock);
++	rhashtable_walk_enter(&ft->flows, &iter);
++	rhashtable_walk_start(&iter);
++	while ((flow = rhashtable_walk_next(&iter))) {
++		if (IS_ERR(flow)) {
++			if (PTR_ERR(flow) == -EAGAIN)
++				continue;
++			break;
++		}
++		ppe_flow_account_prune(&flow->rx_account, dev);
++		ppe_flow_account_prune(&flow->tx_account, dev);
++	}
++	rhashtable_walk_stop(&iter);
++	rhashtable_walk_exit(&iter);
++	mutex_unlock(&ft->lock);
++
++	return NOTIFY_DONE;
++}
++
++/**
++ * ppe_flowtable_setup - Set up the flowtable offload state
++ * @ppe_dev: PPE device
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++int ppe_flowtable_setup(struct ppe_device *ppe_dev)
++{
++	struct net_device *ppp_dev;
++	struct ppe_flowtable *ft;
++	int ret;
++
++	ft = kzalloc(sizeof(*ft), GFP_KERNEL);
++	if (!ft)
++		return -ENOMEM;
++
++	ft->ppe_dev = ppe_dev;
++	ft->nexthops = kcalloc(ppe_dev->variant->num_nexthop_entries,
++			       sizeof(*ft->nexthops), GFP_KERNEL);
++	if (!ft->nexthops) {
++		kfree(ft);
++		return -ENOMEM;
++	}
++	ft->flow_owners = kcalloc(ppe_dev->variant->num_flow_entries,
++				  sizeof(*ft->flow_owners), GFP_KERNEL);
++	if (!ft->flow_owners) {
++		kfree(ft->nexthops);
++		kfree(ft);
++		return -ENOMEM;
++	}
++
++	/* The reserved L3 interface regions have compile-time sizes on
++	 * a runtime base (the port count); refuse a layout that would
++	 * overrun the interface tables.
++	 */
++	if (WARN_ON(ppe_ft_vp_l3_if(ft, PPE_VP_PORT_BASE + PPE_VP_SLOTS) >
++			    PPE_IN_L3_IF_TBL_ENTRIES)) {
++		kfree(ft->flow_owners);
++		kfree(ft->nexthops);
++		kfree(ft);
++		return -ERANGE;
++	}
++
++	mutex_init(&ft->lock);
++	atomic_set(&ft->ipv4_flows, 0);
++	atomic_set(&ft->ipv6_flows, 0);
++	INIT_LIST_HEAD(&ft->block_cb_list);
++	INIT_LIST_HEAD(&ft->active_flows);
++	INIT_LIST_HEAD(&ft->zombies);
++
++	ret = rhashtable_init(&ft->flows, &ppe_ft_params);
++	if (ret) {
++		kfree(ft->flow_owners);
++		kfree(ft->nexthops);
++		kfree(ft);
++		return ret;
++	}
++
++	hash_init(ft->ds_peers);
++	hash_init(ft->hosts);
++	ft->ppp_nb.notifier_call = ppe_ft_ppp_event;
++	ft->account_nb.notifier_call = ppe_ft_account_event;
++	ft->bridge_nb.notifier_call = ppe_ft_bridge_event;
++	ft->fdb_nb.notifier_call = ppe_ft_fdb_event;
++	INIT_WORK(&ft->fdb_work, ppe_ft_fdb_work);
++	ppe_dev->flowtable = ft;
++
++	ret = register_netdevice_notifier(&ft->account_nb);
++	if (!ret) {
++		ret = register_switchdev_blocking_notifier(&ft->bridge_nb);
++		if (ret)
++			unregister_netdevice_notifier(&ft->account_nb);
++	}
++	if (!ret) {
++		ret = ppp_register_channel_notifier(&ft->ppp_nb);
++		if (ret) {
++			unregister_switchdev_blocking_notifier(&ft->bridge_nb);
++			unregister_netdevice_notifier(&ft->account_nb);
++		}
++	}
++	if (!ret) {
++		ret = register_switchdev_notifier(&ft->fdb_nb);
++		if (ret) {
++			ppp_unregister_channel_notifier(&ft->ppp_nb);
++			unregister_switchdev_blocking_notifier(&ft->bridge_nb);
++			unregister_netdevice_notifier(&ft->account_nb);
++		}
++	}
++	if (ret) {
++		ppe_dev->flowtable = NULL;
++		rhashtable_destroy(&ft->flows);
++		kfree(ft->flow_owners);
++		kfree(ft->nexthops);
++		kfree(ft);
++		return ret;
++	}
++
++	/* The notifier reports only future channel transitions; adopt the
++	 * PPP devices that connected before it was registered (probe
++	 * deferral, driver load after the WAN came up). A session the
++	 * racing notifier already published is recognized as connected
++	 * and skipped.
++	 */
++	rtnl_lock();
++	for_each_netdev(&init_net, ppp_dev) {
++		if (ppp_dev->type == ARPHRD_PPP)
++			ppe_ft_pppoe_connect(ft, ppp_dev);
++	}
++	rtnl_unlock();
++
++	return 0;
++}
++
++static void ppe_ft_flow_free(void *ptr, void *arg)
++{
++	ppe_ft_flow_release(ptr);
++}
++
++/**
++ * ppe_flowtable_destroy - Tear down the flowtable offload state
++ * @ppe_dev: PPE device
++ *
++ * Flow blocks must already be unbound. Drain any rules which survived
++ * unbind through the ordinary destroy transaction before releasing tables.
++ */
++void ppe_flowtable_destroy(struct ppe_device *ppe_dev)
++{
++	struct ppe_flowtable *ft = ppe_dev->flowtable;
++	struct ppe_ft_flow *flow, *flow_tmp;
++	struct ppe_ft_ds_peer *peer;
++	struct ppe_ft_host *host;
++	struct hlist_node *tmp;
++	int i;
++
++	if (!ft)
++		return;
++
++	WARN_ON(!list_empty(&ft->block_cb_list));
++	unregister_switchdev_notifier(&ft->fdb_nb);
++	cancel_work_sync(&ft->fdb_work);
++	unregister_switchdev_blocking_notifier(&ft->bridge_nb);
++	unregister_netdevice_notifier(&ft->account_nb);
++	ppp_unregister_channel_notifier(&ft->ppp_nb);
++	ppe_ft_flow_drain(ft, NULL);
++	mutex_lock(&ft->lock);
++	for (i = 0; i < PPE_FT_PPPOE_SESSIONS; i++) {
++		if (!ft->pppoe[i].ref.refcnt)
++			continue;
++		if (ppe_ft_pppoe_deactivate(ft, i))
++			continue;
++		ppe_ft_vlan_put(ft, ft->pppoe[i].vlan);
++		memset(&ft->pppoe[i], 0, sizeof(ft->pppoe[i]));
++	}
++	mutex_unlock(&ft->lock);
++
++	debugfs_remove(ft->debugfs_resources);
++	debugfs_remove(ft->debugfs_reasons);
++	debugfs_remove(ft->debugfs_active);
++	debugfs_remove(ft->debugfs);
++	ppe_dev->flowtable = NULL;
++	rhashtable_free_and_destroy(&ft->flows, ppe_ft_flow_free, NULL);
++	list_for_each_entry_safe(flow, flow_tmp, &ft->zombies, zombie_node) {
++		list_del(&flow->zombie_node);
++		ppe_ft_flow_release(flow);
++	}
++
++	hash_for_each_safe(ft->ds_peers, i, tmp, peer, node) {
++		hash_del(&peer->node);
++		kfree(peer);
++	}
++	hash_for_each_safe(ft->hosts, i, tmp, host, node) {
++		hash_del(&host->node);
++		kfree(host);
++	}
++
++	for (i = 0; i < PPE_FT_TUNNELS; i++)
++		if (ft->tunnels[i].dev)
++			dev_put(ft->tunnels[i].dev);
++
++	kfree(ft->flow_owners);
++	kfree(ft->nexthops);
++	kfree(ft);
++}
