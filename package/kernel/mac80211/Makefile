@@ -22,7 +22,7 @@ PKG_HASH:=6ec76a4cb0988b5382b2fc5053610a56ada90b8ef6a5a4f2807cd433badb9454
 PKG_SOURCE:=backports-$(PKG_SOURCE_VERSION).tar.zst
 PKG_BUILD_DIR:=$(KERNEL_BUILD_DIR)/$(if $(BUILD_VARIANT),$(PKG_NAME)-$(BUILD_VARIANT)/)backports-$(PKG_SOURCE_VERSION)
 PKG_BUILD_PARALLEL:=1
-PKG_PREPARED_DEPENDS += CONFIG_ATH11K_NSS_WIFI CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware
+PKG_PREPARED_DEPENDS += CONFIG_ATH11K_NSS_WIFI
 PKG_BUILD_DEPENDS:=ATH11K_NSS_WIFI:nss-wifi-drv
 
 # Share ath11k host fixes across targets; add NSS integration only on AX.
@@ -352,7 +352,6 @@ define Build/Patch
 	$(if $(QUILT),rm -rf $(PKG_BUILD_DIR)/patches; mkdir -p $(PKG_BUILD_DIR)/patches)
 	$(call PatchDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/build,build/)
 	$(call PatchDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/subsys,subsys/)
-	$(if $(CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware),$(call PatchDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/airoha,airoha/))
 	$(call PatchDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/ath,ath/)
 	$(call PatchDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/ath5k,ath5k/)
 	$(call PatchDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/ath9k,ath9k/)
@@ -371,7 +370,6 @@ endef
 define Quilt/Refresh/Package
 	$(call Quilt/RefreshDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/build,build/)
 	$(call Quilt/RefreshDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/subsys,subsys/)
-	$(if $(CONFIG_PACKAGE_airoha-en7581-mt7916-npu-firmware),$(call Quilt/RefreshDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/airoha,airoha/))
 	$(call Quilt/RefreshDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/ath,ath/)
 	$(call Quilt/RefreshDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/ath5k,ath5k/)
 	$(call Quilt/RefreshDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/ath9k,ath9k/)
