@@ -1,30 +1,31 @@
 From: Julius Bairaktaris <julius@bairaktaris.de>
-Date: Mon, 28 Dec 2026 21:52:33 +0800
-Subject: [PATCH] wifi: ath11k: apply AP isolation in the NSS firmware
+Date: Fri, 01 Jan 2027 21:27:49 +0800
+Subject: [PATCH] wifi: ath11k: propagate AP isolation to NSS
 
-The NSS firmware forwards frames between the stations of an access point
-vdev, where mac80211's AP isolation does not reach. Send the vdev the
-client isolation command when AP isolation changes and whenever the vdev
-is registered, so a vdev registered again after a firmware restart does
-not start over forwarding.
+Apply the isolation policy at virtual device registration and when the
+BSS configuration changes.
 
-A vdev the command fails for keeps forwarding between stations that are
-meant to be isolated, so it is taken off the firmware instead, which
-stops its traffic, and the failure is logged.
+Split from:
+  913-ath11k-apply-AP-isolation-in-the-NSS-firmware.patch
+    [PATCH] wifi: ath11k: apply AP isolation in the NSS firmware
+  925-ath11k-complete-reset-for-the-radios-actually-restarted.patch
+    [PATCH] wifi: ath11k: complete reset for the radios actually restarted
 
-Rebase this NSS integration onto the shared mac80211/ath11k patch
-series while preserving the local host-path fixes.
+Merged from:
+  913-ath11k-apply-AP-isolation-in-the-NSS-firmware.patch
+    [PATCH] wifi: ath11k: apply AP isolation in the NSS firmware
+  925-ath11k-complete-reset-for-the-radios-actually-restarted.patch
+    [PATCH] wifi: ath11k: complete reset for the radios actually restarted
 
-Refresh against NSS VDEV registration error propagation.
-
-Refresh the patch after the shared ath11k fixes.
+Previous sources (925-ath11k-complete-reset-for-the-radios-actually-restarted.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
 
 Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/wireless/ath/ath11k/mac.c
 +++ b/drivers/net/wireless/ath/ath11k/mac.c
-@@ -3528,6 +3528,36 @@ static bool ath11k_mac_supports_station_
+@@ -3528,6 +3528,36 @@
  		chandef->chan->band == NL80211_BAND_6GHZ;
  }
  
@@ -61,25 +62,14 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static void ath11k_mac_op_bss_info_changed(struct ieee80211_hw *hw,
  					   struct ieee80211_vif *vif,
  					   struct ieee80211_bss_conf *info,
-@@ -3887,6 +3917,9 @@ static void ath11k_mac_op_bss_info_chang
+@@ -3887,6 +3917,10 @@
  			   vif->addr, arvif->arp_ns_offload.ipv4_addr);
  	}
  
 +	if (changed & BSS_CHANGED_AP_ISOLATE)
 +		ath11k_nss_vdev_isolate(arvif, vif);
 +
++out:
  	mutex_unlock(&ar->conf_mutex);
- }
- 
-@@ -7273,6 +7306,11 @@ static int ath11k_nss_vdev_register(stru
- 
- 	arvif->nss_ifnum = ret;
- 
-+	/* A firmware restart registers the vdev again, and its isolation
-+	 * starts over with it.
-+	 */
-+	ath11k_nss_vdev_isolate(arvif, vif);
-+
- 	return 0;
  }
  

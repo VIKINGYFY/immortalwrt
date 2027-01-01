@@ -1,54 +1,27 @@
 From: Julius Bairaktaris <julius@bairaktaris.de>
-Date: Mon, 28 Dec 2026 21:52:33 +0800
-Subject: [PATCH] wifi: ath11k: tell the NSS firmware how frames are protected
+Date: Fri, 01 Jan 2027 21:27:49 +0800
+Subject: [PATCH] wifi: ath11k: synchronize NSS peer protection and keys
 
-The firmware builds the transmit descriptor, and the descriptor carries
-the encryption the hardware is to apply. It takes that from the virtual
-device, not from the frame, so nothing tells it until this does: left
-unsaid the encryption is none, and a station that has just installed a
-pairwise key discards every frame that follows. The symptom is an
-association that authenticates and never authorises.
-
-The firmware also drops what a peer it holds unauthorised sends, other
-than the key exchange. The peer is authorised there when mac80211
-authorises the station and unauthorised when mac80211 takes it back to
-associated, so the firmware follows the station's port rather than its
-keys: an open network installs no key, and a station whose 802.1X port
-closes keeps its keys but must stop passing data.
-
-Rebase this NSS integration onto the shared mac80211/ath11k patch
-series while preserving the local host-path fixes.
-
-Refresh against NSS VDEV registration error propagation.
-
-Keep the final implementation of this responsibility directly; subsequent
-repairs listed below are integrated without intermediate replacements.
-
-Keep peer zero distinct from an absent peer when mirroring a cipher.
-
-Refresh the patch after the shared ath11k fixes.
+Send unicast and group cipher changes to the firmware while holding the
+correct peer reference.
 
 Split from:
-  919-ath11k-unwind-NSS-vdevs-and-check-peer-authorization.patch - ath11k: unwind NSS vdevs and propagate peer authorization errors
+  905-ath11k-tell-the-NSS-firmware-how-frames-are-protected.patch
+    [PATCH] wifi: ath11k: tell the NSS firmware how frames are protected
 
-Merged from:
-  905-ath11k-tell-the-NSS-firmware-how-frames-are-protected.patch - ath11k: tell the NSS firmware how frames are protected
-  919-ath11k-unwind-NSS-vdevs-and-check-peer-authorization.patch - ath11k: unwind NSS vdevs and propagate peer authorization errors
+Previous sources (905-ath11k-tell-the-NSS-firmware-how-frames-are-protected.patch):
+  Split from:
+    919-ath11k-unwind-NSS-vdevs-and-check-peer-authorization.patch - ath11k: unwind NSS vdevs and propagate peer authorization errors
+  Merged from:
+    905-ath11k-tell-the-NSS-firmware-how-frames-are-protected.patch - ath11k: tell the NSS firmware how frames are protected
+    919-ath11k-unwind-NSS-vdevs-and-check-peer-authorization.patch - ath11k: unwind NSS vdevs and propagate peer authorization errors
 
 Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/wireless/ath/ath11k/mac.c
 +++ b/drivers/net/wireless/ath/ath11k/mac.c
-@@ -6,6 +6,7 @@
- 
- #include <net/mac80211.h>
- #include <linux/soc/qcom/nss_wifi.h>
-+/* nss_wifi_vdev_security() */
- #include <net/cfg80211.h>
- #include <linux/etherdevice.h>
- #include <linux/bitfield.h>
-@@ -4553,6 +4554,7 @@ static int ath11k_mac_op_set_key(struct
+@@ -4554,6 +4554,7 @@
  	const u8 *peer_addr;
  	int ret = 0;
  	u32 flags = 0;
@@ -56,7 +29,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	/* BIP needs to be done in software */
  	if (key->cipher == WLAN_CIPHER_SUITE_AES_CMAC ||
-@@ -4699,6 +4701,10 @@ static int ath11k_mac_op_set_key(struct
+@@ -4700,6 +4701,10 @@
  	spin_lock_bh(&ab->base_lock);
  	peer = ath11k_peer_find(ab, arvif->vdev_id, peer_addr);
  	if (peer && cmd == SET_KEY) {
@@ -67,7 +40,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		peer->keys[key->keyidx] = key;
  		if (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) {
  			peer->ucast_keyidx = key->keyidx;
-@@ -4747,6 +4753,33 @@ static int ath11k_mac_op_set_key(struct
+@@ -4748,6 +4753,33 @@
  
  	spin_unlock_bh(&ab->base_lock);
  
@@ -101,7 +74,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  exit:
  	mutex_unlock(&ar->conf_mutex);
  	return ret;
-@@ -10340,6 +10373,8 @@ static int ath11k_mac_op_sta_state(struc
+@@ -10410,6 +10442,8 @@
  	enum ieee80211_ap_reg_power power_type;
  	struct cur_regulatory_info *reg_info;
  	struct ath11k_peer *peer;
@@ -110,7 +83,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	bool use_4addr;
  	int ret = 0;
  
-@@ -10409,9 +10444,30 @@ static int ath11k_mac_op_sta_state(struc
+@@ -10479,9 +10513,30 @@
  		spin_lock_bh(&ar->ab->base_lock);
  
  		peer = ath11k_peer_find(ar->ab, arvif->vdev_id, sta->addr);
@@ -142,7 +115,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		spin_unlock_bh(&ar->ab->base_lock);
  
  		if (vif->type == NL80211_IFTYPE_STATION && arvif->is_up) {
-@@ -10453,9 +10509,21 @@ static int ath11k_mac_op_sta_state(struc
+@@ -10523,9 +10578,21 @@
  		peer = ath11k_peer_find(ar->ab, arvif->vdev_id, sta->addr);
  		if (peer)
  			peer->is_authorized = false;
@@ -164,7 +137,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		if (arsta->ptk_clear_pending)
  			ret = ath11k_mac_clear_ptk(arvif, sta);
  	} else if (old_state == IEEE80211_STA_ASSOC &&
-@@ -10469,6 +10537,7 @@ static int ath11k_mac_op_sta_state(struc
+@@ -10539,6 +10606,7 @@
  				    sta->addr);
  	}
  

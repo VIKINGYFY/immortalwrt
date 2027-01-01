@@ -1,28 +1,55 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Mon, 28 Dec 2026 21:52:33 +0800
-Subject: [PATCH] wifi: ath11k: complete reset for the radios actually restarted
+Date: Fri, 01 Jan 2027 21:27:49 +0800
+Subject: [PATCH] wifi: ath11k: complete NSS recovery only for restarted radios
 
-NSS defers mac80211 restart until the shared rings are available.
-An idle radio or an entire idle PCI instance has no restart callback.
-Waiting for every physical radio leaves reset pending and delays
-the next fault by the full reset timeout.
+Retire peers during crash flush and complete the reset once each radio
+that actually restarted has reported recovery.
 
-Track each queued restart once, including a radio stopped during
-reconfiguration. Hold one bit while submitting the batch so early
-callbacks cannot finish it. Arm the completion before starting the
-reset and release the redundant reference even on a timeout.
+Split from:
+  924-ath11k-offload-WDS-with-NSS-address-lifetimes.patch
+    [PATCH] wifi: ath11k: offload NSS WDS and recover its sessions
+  925-ath11k-complete-reset-for-the-radios-actually-restarted.patch
+    [PATCH] wifi: ath11k: complete reset for the radios actually restarted
 
-Avoid sending BSS commands while the firmware is down. Discard
-late management frames on a detached radio and consume replayed
-default rules without changing the current regulatory domain.
+Merged from:
+  924-ath11k-offload-WDS-with-NSS-address-lifetimes.patch
+    [PATCH] wifi: ath11k: offload NSS WDS and recover its sessions
+  925-ath11k-complete-reset-for-the-radios-actually-restarted.patch
+    [PATCH] wifi: ath11k: complete reset for the radios actually restarted
 
-Refresh the patch after the shared ath11k fixes.
+Previous sources (924-ath11k-offload-WDS-with-NSS-address-lifetimes.patch):
+  Previous merged from (924-ath11k-offload-WDS-with-NSS-address-lifetimes.patch):
+    QSDK R50 0044-001-ath11k-add-WDS-offload-changes-to-NSS-driver-interface.patch
+      [PATCH 1/2] ath11k: add WDS offload changes to NSS driver interface
+    QSDK R50 0044-002-ath11k-add-WDS-offload-support-on-NSS-offload-for-STA-mode.patch
+      [PATCH] ath11k: add WDS offload support on NSS offload for STA mode
+    QSDK R50 0063-002-ath11k-add-support-for-ext-vdev-in-NSS-for-AP_VLAN-vif-handling.patch
+      [PATCH 2/3] ath11k: add support for ext vdev in NSS for AP_VLAN vif handling
+    QSDK R50 0063-003-ath11k-add-AP_VLAN-vif-support-for-WDS-offload-in-NSS-offload.patch
+      [PATCH 3/3] ath11k: add AP_VLAN vif support for WDS offload in NSS offload
+    QSDK R50 0077-ath11k-nss-mcbc-exception.patch
+      [PATCH] ath11k: NSS MCBC Exception added for STA
+    QSDK R50 0112-ath11k-sync-wds_ast_entry-updates.patch
+      [PATCH] ath11k: sync wds ast entry on peer/entry deletions
+    QSDK R50 0128-ath11k-fix-support-for-ext-vdev-in-NSS-for-AP_VLAN-v.patch
+      [PATCH] ath11k: fix support for ext vdev in NSS for AP_VLAN vif during recovery
+    QSDK R50 0154-ath11k-fix-incorrect-ast-index-assignment-for-wds-peer.patch
+      [PATCH] ath11k: fix incorrect ast index assignment for wds peer
+    QSDK R50 0067-002-ath11k-add-dynamic-VLAN-support-in-NSS-offload.patch
+      [PATCH 3/3] ath11k: add dynamic VLAN support in NSS offload
 
+Signed-off-by: Sathishkumar Muruganandam <murugana@codeaurora.org>
+Signed-off-by: Kaviarasu Sanjeevi <kaviaras@qti.qualcomm.com>
+Signed-off-by: Karthikeyan Kathirvel <kathirve@codeaurora.org>
+Signed-off-by: Rameshkumar Sundaram <ramess@codeaurora.org>
+Signed-off-by: Aditya Kumar Singh <quic_adisi@quicinc.com>
+Signed-off-by: Raj Kumar Bhagat <quic_rajkbhag@quicinc.com>
+Signed-off-by: Seevalamuthu Mariappan <seevalam@codeaurora.org>
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/drivers/net/wireless/ath/ath11k/core.c
 +++ b/drivers/net/wireless/ath/ath11k/core.c
-@@ -2655,9 +2655,25 @@ void ath11k_core_pre_reconfigure_recover
+@@ -2655,9 +2655,25 @@
  	reinit_completion(&ab->driver_recovery);
  }
  
@@ -48,7 +75,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	struct ath11k *ar;
  	struct ath11k_pdev *pdev;
  	int i;
-@@ -2676,17 +2692,15 @@ static void ath11k_core_post_reconfigure
+@@ -2676,17 +2692,15 @@
  		case ATH11K_STATE_ON:
  			ar->state = ATH11K_STATE_RESTARTING;
  			ath11k_core_halt(ar);
@@ -72,7 +99,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			break;
  		case ATH11K_STATE_RESTARTED:
  			ar->state = ATH11K_STATE_WEDGED;
-@@ -2703,6 +2717,8 @@ static void ath11k_core_post_reconfigure
+@@ -2703,6 +2717,8 @@
  
  		mutex_unlock(&ar->conf_mutex);
  	}
@@ -81,7 +108,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	complete(&ab->driver_recovery);
  }
  
-@@ -2720,10 +2736,9 @@ static void ath11k_core_restart(struct w
+@@ -2720,10 +2736,9 @@
  		return;
  	}
  
@@ -94,7 +121,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  		ath11k_core_post_reconfigure_recovery(ab, true);
  
  	complete(&ab->restart_completed);
-@@ -2771,13 +2786,12 @@ static void ath11k_core_reset(struct wor
+@@ -2771,13 +2786,12 @@
  		 */
  		ath11k_warn(ab, "already resetting count %d\n", reset_count);
  
@@ -109,7 +136,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			return;
  		}
  
-@@ -2788,8 +2802,14 @@ static void ath11k_core_reset(struct wor
+@@ -2788,8 +2802,14 @@
  
  	ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset starting\n");
  
@@ -128,7 +155,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
 --- a/drivers/net/wireless/ath/ath11k/core.h
 +++ b/drivers/net/wireless/ath/ath11k/core.h
-@@ -1085,7 +1085,7 @@ struct ath11k_base {
+@@ -1085,7 +1085,7 @@
  	struct workqueue_struct *workqueue_aux;
  	struct work_struct reset_work;
  	atomic_t reset_count;
@@ -137,7 +164,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	atomic_t recovery_start_count;
  	bool is_reset;
  	struct completion reset_complete;
-@@ -1354,6 +1354,7 @@ int ath11k_core_suspend_late(struct ath1
+@@ -1354,6 +1354,7 @@
  void ath11k_core_pre_reconfigure_recovery(struct ath11k_base *ab);
  bool ath11k_core_coldboot_cal_support(struct ath11k_base *ab);
  void ath11k_core_queue_reset(struct ath11k_base *ab);
@@ -147,7 +174,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  						    const char *filename);
 --- a/drivers/net/wireless/ath/ath11k/mac.c
 +++ b/drivers/net/wireless/ath/ath11k/mac.c
-@@ -3580,6 +3580,11 @@ static void ath11k_mac_op_bss_info_chang
+@@ -3580,6 +3580,11 @@
  
  	mutex_lock(&ar->conf_mutex);
  
@@ -159,42 +186,33 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (changed & BSS_CHANGED_BEACON_INT) {
  		arvif->beacon_interval = info->beacon_int;
  
-@@ -3920,6 +3925,7 @@ static void ath11k_mac_op_bss_info_chang
- 	if (changed & BSS_CHANGED_AP_ISOLATE)
- 		ath11k_nss_vdev_isolate(arvif, vif);
- 
-+out:
- 	mutex_unlock(&ar->conf_mutex);
+@@ -9859,13 +9864,32 @@
+ 	return ret;
  }
  
-@@ -6948,7 +6954,7 @@ static void ath11k_mac_wait_reconfigure(
- {
- 	int recovery_start_count;
- 
--	if (!ab->is_reset)
-+	if (ab->nss_offload || !READ_ONCE(ab->is_reset))
- 		return;
- 
- 	recovery_start_count = atomic_inc_return(&ab->recovery_start_count);
-@@ -7101,6 +7107,8 @@ static int ath11k_mac_op_start(struct ie
- 	return 0;
- 
- err:
-+	if (ar->ab->nss_offload)
-+		ath11k_core_reset_done(ar->ab, ar->pdev_idx);
- 	ar->state = ATH11K_STATE_OFF;
- 	mutex_unlock(&ar->conf_mutex);
- 
-@@ -7123,6 +7131,8 @@ static void ath11k_mac_op_stop(struct ie
- 			   ret);
- 
- 	clear_bit(ATH11K_CAC_RUNNING, &ar->dev_flags);
-+	if (ar->ab->nss_offload)
-+		ath11k_core_reset_done(ar->ab, ar->pdev_idx);
- 	ar->state = ATH11K_STATE_OFF;
- 	mutex_unlock(&ar->conf_mutex);
- 
-@@ -9880,7 +9890,6 @@ ath11k_mac_op_reconfig_complete(struct i
++static void ath11k_nss_reconfig_ap(struct ath11k *ar)
++{
++	char *env[] = { "NSS_WIFI_AP_RECOVER=1", NULL };
++	struct ath11k_vif *arvif;
++
++	if (!ar->ab->nss_offload)
++		return;
++
++	/* Recreated NSS peers cannot resume the old encrypted TX state.
++	 * Let the AP authenticator establish fresh sessions after recovery.
++	 */
++	list_for_each_entry(arvif, &ar->arvifs, list) {
++		if (arvif->is_up && arvif->vdev_type == WMI_VDEV_TYPE_AP &&
++		    (arvif->rsnie_present || arvif->wpaie_present)) {
++			kobject_uevent_env(&ar->hw->wiphy->dev.kobj, KOBJ_CHANGE, env);
++			break;
++		}
++	}
++}
++
+ static void
+ ath11k_mac_op_reconfig_complete(struct ieee80211_hw *hw,
+ 				enum ieee80211_reconfig_type reconfig_type)
  {
  	struct ath11k *ar = hw->priv;
  	struct ath11k_base *ab = ar->ab;
@@ -202,7 +220,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	struct ath11k_vif *arvif;
  
  	if (reconfig_type != IEEE80211_RECONFIG_TYPE_RESTART)
-@@ -9898,21 +9907,8 @@ ath11k_mac_op_reconfig_complete(struct i
+@@ -9883,27 +9907,18 @@
  		    ar->alpha2[0] != 0 && ar->alpha2[1] != 0)
  			ath11k_reg_set_cc(ar);
  
@@ -221,12 +239,23 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 -				ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset success\n");
 -			}
 -		}
+-		if (ar->ab->hw_params.support_fw_mac_sequence) {
 +		ath11k_core_reset_done(ab, ar->pdev_idx);
 +
- 		/* NSS owns data sequence numbers and packet numbers. A reset
- 		 * loses that state, so stations must negotiate fresh keys.
- 		 */
-@@ -9937,7 +9933,9 @@ ath11k_mac_update_bss_chan_survey(struct
++		/* NSS owns data sequence numbers and packet numbers. A reset
++		 * loses that state, so stations must negotiate fresh keys.
++		 */
++		if (ab->hw_params.support_fw_mac_sequence || ab->nss_offload) {
+ 			list_for_each_entry(arvif, &ar->arvifs, list) {
+ 				if (arvif->is_up && arvif->vdev_type == WMI_VDEV_TYPE_STA)
+ 					ieee80211_hw_restart_disconnect(arvif->vif);
+ 			}
+ 		}
++		ath11k_nss_reconfig_ap(ar);
+ 	}
+ 
+ 	mutex_unlock(&ar->conf_mutex);
+@@ -9918,7 +9933,9 @@
  
  	lockdep_assert_held(&ar->conf_mutex);
  
@@ -237,9 +266,31 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	    ar->rx_channel != channel)
  		return;
  
+@@ -10541,6 +10558,8 @@
+ 
+ 	if (ab->hw_params.vdev_start_delay &&
+ 	    arvif->is_started &&
++	    !(ab->nss_offload &&
++	      test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags)) &&
+ 	    arvif->vdev_type != WMI_VDEV_TYPE_AP) {
+ 		ret = ath11k_mac_stop_vdev_early(ar->hw, vif);
+ 		if (ret) {
+@@ -10552,6 +10571,12 @@
+ 	ath11k_dp_peer_cleanup(ar, arvif->vdev_id, sta->addr);
+ 
+ 	ret = ath11k_peer_delete(ar, arvif->vdev_id, sta->addr);
++	/* There is no firmware peer to delete after an NSS WLAN crash.
++	 * Retire host/NSS state and let mac80211 finish station teardown.
++	 */
++	if (ret == -ESHUTDOWN && ab->nss_offload &&
++	    test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags))
++		ret = 0;
+ 	if (ret)
+ 		ath11k_warn(ab, "Failed to delete peer: %pM for VDEV: %d\n",
+ 			    sta->addr, arvif->vdev_id);
 --- a/drivers/net/wireless/ath/ath11k/qmi.c
 +++ b/drivers/net/wireless/ath/ath11k/qmi.c
-@@ -3462,7 +3462,7 @@ static void ath11k_qmi_driver_event_work
+@@ -3462,7 +3462,7 @@
  			set_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
  			set_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
  
@@ -248,7 +299,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  				ath11k_core_pre_reconfigure_recovery(ab);
  			break;
  		case ATH11K_QMI_EVENT_REQUEST_MEM:
-@@ -3488,7 +3488,7 @@ static void ath11k_qmi_driver_event_work
+@@ -3488,7 +3488,7 @@
  		case ATH11K_QMI_EVENT_FW_INIT_DONE:
  			clear_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
  			if (test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags)) {
@@ -259,7 +310,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  				break;
 --- a/drivers/net/wireless/ath/ath11k/reg.c
 +++ b/drivers/net/wireless/ath/ath11k/reg.c
-@@ -749,17 +749,6 @@ int ath11k_reg_handle_chan_list(struct a
+@@ -749,17 +749,6 @@
  
  	pdev_idx = reg_info->phy_id;
  
@@ -277,7 +328,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	if (pdev_idx >= ab->num_radios) {
  		/* Process the event for phy0 only if single_pdev_only
  		 * is true. If pdev_idx is valid but not 0, discard the
-@@ -775,16 +764,19 @@ int ath11k_reg_handle_chan_list(struct a
+@@ -775,16 +764,19 @@
  		goto fallback;
  	}
  
@@ -303,7 +354,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
  	ar = ab->pdevs[pdev_idx].ar;
  	vdev_type = ath11k_reg_get_ar_vdev_type(ar);
-@@ -839,8 +831,6 @@ fallback:
+@@ -839,8 +831,6 @@
  	/* TODO: This is rare, but still should also be handled */
  	WARN_ON(1);
  
@@ -314,7 +365,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  
 --- a/drivers/net/wireless/ath/ath11k/wmi.c
 +++ b/drivers/net/wireless/ath/ath11k/wmi.c
-@@ -7776,6 +7776,13 @@ static void ath11k_mgmt_rx_event(struct
+@@ -7776,6 +7776,13 @@
  	rcu_read_lock();
  	ar = ath11k_mac_get_ar_by_pdev_id(ab, rx_ev.pdev_id);
  

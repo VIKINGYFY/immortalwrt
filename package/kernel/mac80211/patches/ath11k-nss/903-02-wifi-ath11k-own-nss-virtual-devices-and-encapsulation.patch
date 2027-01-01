@@ -1,0 +1,331 @@
+From: Julius Bairaktaris <julius@bairaktaris.de>
+Date: Fri, 01 Jan 2027 21:27:49 +0800
+Subject: [PATCH] wifi: ath11k: own NSS virtual devices and encapsulation
+
+Register and unregister virtual devices with their final encapsulation
+mode. Keep Ethernet mode when a monitor is present and unwind partially
+created interfaces.
+
+Split from:
+  903-ath11k-hand-data-frames-to-the-NSS-firmware.patch
+    [PATCH] wifi: ath11k: hand data frames to the NSS firmware
+  909-ath11k-offload-802.11s-to-the-NSS-firmware.patch
+    [PATCH] wifi: ath11k: offload 802.11s to the NSS firmware
+  913-ath11k-apply-AP-isolation-in-the-NSS-firmware.patch
+    [PATCH] wifi: ath11k: apply AP isolation in the NSS firmware
+  915-ath11k-keep-NSS-vdevs-on-ethernet-with-a-monitor-interface.patch
+    [PATCH] wifi: ath11k: keep NSS vdevs on ethernet with a monitor interface
+  924-ath11k-offload-WDS-with-NSS-address-lifetimes.patch
+    [PATCH] wifi: ath11k: offload NSS WDS and recover its sessions
+  925-ath11k-complete-reset-for-the-radios-actually-restarted.patch
+    [PATCH] wifi: ath11k: complete reset for the radios actually restarted
+
+Merged from:
+  903-ath11k-hand-data-frames-to-the-NSS-firmware.patch
+    [PATCH] wifi: ath11k: hand data frames to the NSS firmware
+  909-ath11k-offload-802.11s-to-the-NSS-firmware.patch
+    [PATCH] wifi: ath11k: offload 802.11s to the NSS firmware
+  913-ath11k-apply-AP-isolation-in-the-NSS-firmware.patch
+    [PATCH] wifi: ath11k: apply AP isolation in the NSS firmware
+  915-ath11k-keep-NSS-vdevs-on-ethernet-with-a-monitor-interface.patch
+    [PATCH] wifi: ath11k: keep NSS vdevs on ethernet with a monitor interface
+  924-ath11k-offload-WDS-with-NSS-address-lifetimes.patch
+    [PATCH] wifi: ath11k: offload NSS WDS and recover its sessions
+  925-ath11k-complete-reset-for-the-radios-actually-restarted.patch
+    [PATCH] wifi: ath11k: complete reset for the radios actually restarted
+
+Previous sources (903-ath11k-hand-data-frames-to-the-NSS-firmware.patch):
+  Merged from:
+    4c9b3d431524785d26278f9586684f33dd952e53 - mac80211: ath11k: drop an EAPOL frame behind the first MSDU of an A-MSDU
+    903-ath11k-hand-data-frames-to-the-NSS-firmware.patch - ath11k: hand data frames to the NSS firmware
+    925-ath11k-scope-AP-VLAN-host-mode-to-the-selected-buses.patch - wifi: ath11k: scope AP VLAN host mode to the selected buses
+  Previous merged from (903-ath11k-hand-data-frames-to-the-NSS-firmware.patch):
+    903-ath11k-hand-data-frames-to-the-NSS-firmware.patch - ath11k: hand data frames to the NSS firmware
+    906-ath11k-pass-an-offloaded-key-exchange-to-mac80211.patch - ath11k: pass an offloaded key exchange to mac80211
+
+Previous sources (915-ath11k-keep-NSS-vdevs-on-ethernet-with-a-monitor-interface.patch):
+  Split from:
+    919-ath11k-unwind-NSS-vdevs-and-check-peer-authorization.patch - ath11k: unwind NSS vdevs and propagate peer authorization errors
+  Merged from:
+    915-ath11k-keep-NSS-vdevs-on-ethernet-with-a-monitor-interface.patch - ath11k: keep NSS vdevs on ethernet with a monitor interface
+    916-ath11k-convert-station-vdev-802.11-frames-for-the-NSS-firmware.patch - ath11k: convert station vdev 802.11 frames for the NSS firmware
+    919-ath11k-unwind-NSS-vdevs-and-check-peer-authorization.patch - ath11k: unwind NSS vdevs and propagate peer authorization errors
+
+Previous sources (924-ath11k-offload-WDS-with-NSS-address-lifetimes.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+  Previous merged from (924-ath11k-offload-WDS-with-NSS-address-lifetimes.patch):
+    QSDK R50 0044-001-ath11k-add-WDS-offload-changes-to-NSS-driver-interface.patch
+      [PATCH 1/2] ath11k: add WDS offload changes to NSS driver interface
+    QSDK R50 0044-002-ath11k-add-WDS-offload-support-on-NSS-offload-for-STA-mode.patch
+      [PATCH] ath11k: add WDS offload support on NSS offload for STA mode
+    QSDK R50 0063-002-ath11k-add-support-for-ext-vdev-in-NSS-for-AP_VLAN-vif-handling.patch
+      [PATCH 2/3] ath11k: add support for ext vdev in NSS for AP_VLAN vif handling
+    QSDK R50 0063-003-ath11k-add-AP_VLAN-vif-support-for-WDS-offload-in-NSS-offload.patch
+      [PATCH 3/3] ath11k: add AP_VLAN vif support for WDS offload in NSS offload
+    QSDK R50 0077-ath11k-nss-mcbc-exception.patch
+      [PATCH] ath11k: NSS MCBC Exception added for STA
+    QSDK R50 0112-ath11k-sync-wds_ast_entry-updates.patch
+      [PATCH] ath11k: sync wds ast entry on peer/entry deletions
+    QSDK R50 0128-ath11k-fix-support-for-ext-vdev-in-NSS-for-AP_VLAN-v.patch
+      [PATCH] ath11k: fix support for ext vdev in NSS for AP_VLAN vif during recovery
+    QSDK R50 0154-ath11k-fix-incorrect-ast-index-assignment-for-wds-peer.patch
+      [PATCH] ath11k: fix incorrect ast index assignment for wds peer
+    QSDK R50 0067-002-ath11k-add-dynamic-VLAN-support-in-NSS-offload.patch
+      [PATCH 3/3] ath11k: add dynamic VLAN support in NSS offload
+
+Previous sources (925-ath11k-complete-reset-for-the-radios-actually-restarted.patch):
+  Original-author: ViKing <viking.yfy@qq.com>
+
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Sathishkumar Muruganandam <murugana@codeaurora.org>
+Signed-off-by: Kaviarasu Sanjeevi <kaviaras@qti.qualcomm.com>
+Signed-off-by: Karthikeyan Kathirvel <kathirve@codeaurora.org>
+Signed-off-by: Rameshkumar Sundaram <ramess@codeaurora.org>
+Signed-off-by: Aditya Kumar Singh <quic_adisi@quicinc.com>
+Signed-off-by: Raj Kumar Bhagat <quic_rajkbhag@quicinc.com>
+Signed-off-by: Seevalamuthu Mariappan <seevalam@codeaurora.org>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -5358,6 +5358,8 @@
+ 	return ret;
+ }
+ 
++static void ath11k_nss_vdev_unregister(struct ath11k_vif *arvif);
++
+ static void ath11k_mac_op_sta_set_4addr(struct ieee80211_hw *hw,
+ 					struct ieee80211_vif *vif,
+ 					struct ieee80211_sta *sta, bool enabled)
+@@ -5367,6 +5369,29 @@
+ 	struct ath11k_sta *arsta = ath11k_sta_to_arsta(sta);
+ 	int ret;
+ 
++	if (ar->ab->nss_offload && vif->type == NL80211_IFTYPE_AP_VLAN) {
++		struct ath11k_vif *vlan = ath11k_vif_to_arvif(vif);
++		struct ath11k_peer *peer;
++
++		cancel_work_sync(&vlan->nss_wds_work);
++		if (!enabled) {
++			mutex_lock(&ar->conf_mutex);
++			ath11k_nss_vdev_unregister(vlan);
++			vlan->nss_parent = NULL;
++			mutex_unlock(&ar->conf_mutex);
++			return;
++		}
++		vlan->nss_parent = arsta->arvif;
++		vlan->vdev_id = arsta->arvif->vdev_id;
++		ether_addr_copy(vlan->nss_wds_peer, sta->addr);
++		spin_lock_bh(&ar->ab->base_lock);
++		peer = ath11k_peer_find(ar->ab, vlan->vdev_id, sta->addr);
++		vlan->nss_wds_generation = peer ? peer->nss_generation : 0;
++		spin_unlock_bh(&ar->ab->base_lock);
++		ieee80211_queue_work(ar->hw, &vlan->nss_wds_work);
++		return;
++	}
++
+ 	mutex_lock(&ar->conf_mutex);
+ 
+ 	if (arsta->use_4addr_set == enabled)
+@@ -6986,6 +7011,8 @@
+ 	return 0;
+ 
+ err:
++	if (ar->ab->nss_offload)
++		ath11k_core_reset_done(ar->ab, ar->pdev_idx);
+ 	ar->state = ATH11K_STATE_OFF;
+ 	mutex_unlock(&ar->conf_mutex);
+ 
+@@ -7008,6 +7035,8 @@
+ 			   ret);
+ 
+ 	clear_bit(ATH11K_CAC_RUNNING, &ar->dev_flags);
++	if (ar->ab->nss_offload)
++		ath11k_core_reset_done(ar->ab, ar->pdev_idx);
+ 	ar->state = ATH11K_STATE_OFF;
+ 	mutex_unlock(&ar->conf_mutex);
+ 
+@@ -7117,6 +7146,91 @@
+ 	return 0;
+ }
+ 
++/* Give the NSS firmware a virtual device for this interface.
++ *
++ * The firmware addresses a transmitted frame to a virtual device and names
++ * the same device on a frame it hands up, so the network device is what the
++ * registration binds the number to. Frames across it are ethernet, which is
++ * what the hardware encapsulation and decapsulation this driver has already
++ * been told to use produce.
++ */
++/*
++ * The mode the WLAN firmware is given for one direction of a vdev, which the
++ * NSS firmware has to declare as well. An NSS access point or station vdev
++ * is ethernet whatever mac80211 grants: every frame reaches the NSS firmware
++ * as ethernet, and the NSS vdev keeps the mode it was registered with while
++ * mac80211 withdraws the offload for as long as a monitor interface exists.
++ */
++static u8 ath11k_nss_vdev_mode(struct ath11k_base *ab,
++			       struct ieee80211_vif *vif, u32 offload_flag)
++{
++	if (vif->offload_flags & offload_flag ||
++	    (ab->nss_offload && (vif->type == NL80211_IFTYPE_AP ||
++				 vif->type == NL80211_IFTYPE_STATION)))
++		return ATH11K_HW_TXRX_ETHERNET;
++	if (test_bit(ATH11K_FLAG_RAW_MODE, &ab->dev_flags))
++		return ATH11K_HW_TXRX_RAW;
++	return ATH11K_HW_TXRX_NATIVE_WIFI;
++}
++
++static void ath11k_nss_vdev_unregister(struct ath11k_vif *arvif)
++{
++	struct wireless_dev *wdev;
++
++	if (arvif->nss_ifnum < 0)
++		return;
++	wdev = ieee80211_vif_to_wdev(arvif->vif);
++	if (wdev && wdev->netdev)
++		nss_wifi_vdev_unregister(wdev->netdev);
++	arvif->nss_ifnum = -1;
++}
++
++/* The firmware owns the radio's rings, so an interface it does not take
++ * cannot carry data at all and is refused.
++ */
++static int ath11k_nss_vdev_register(struct ath11k_vif *arvif,
++				    struct ieee80211_vif *vif)
++{
++	struct ath11k *ar = arvif->ar;
++	struct wireless_dev *wdev;
++	int ret;
++
++	wdev = ieee80211_vif_to_wdev(vif);
++	if (!wdev || !wdev->netdev)
++		return 0;
++
++	if (vif->type == NL80211_IFTYPE_MESH_POINT)
++		ret = nss_wifi_mesh_register(ar->ab->nss_soc, wdev->netdev,
++					     ar->pdev_idx, arvif->vdev_id,
++					     vif->addr,
++					     ath11k_nss_vdev_mode(ar->ab, vif,
++								  IEEE80211_OFFLOAD_ENCAP_ENABLED),
++					     &ath11k_nss_mesh_ops, arvif);
++	else
++		ret = nss_wifi_vdev_register(ar->ab->nss_soc, wdev->netdev,
++					     ar->pdev_idx, arvif->vdev_id,
++					     vif->addr,
++					     vif->type == NL80211_IFTYPE_AP,
++					     ath11k_nss_vdev_mode(ar->ab, vif,
++								  IEEE80211_OFFLOAD_ENCAP_ENABLED),
++					     ath11k_nss_vdev_mode(ar->ab, vif,
++								  IEEE80211_OFFLOAD_DECAP_ENABLED));
++	if (ret < 0) {
++		ath11k_warn(ar->ab, "failed to give vdev %d to the NSS firmware: %d\n",
++			    arvif->vdev_id, ret);
++		return ret;
++	}
++
++	arvif->nss_ifnum = ret;
++
++	/* A firmware restart registers the vdev again, and its isolation
++	 * starts over with it.
++	 */
++	ath11k_nss_vdev_isolate(arvif, vif);
++
++	return 0;
++}
++
+ static void ath11k_mac_op_update_vif_offload(struct ieee80211_hw *hw,
+ 					     struct ieee80211_vif *vif)
+ {
+@@ -7127,19 +7241,14 @@
+ 	int ret;
+ 
+ 	param_id = WMI_VDEV_PARAM_TX_ENCAP_TYPE;
+-	if (ath11k_frame_mode != ATH11K_HW_TXRX_ETHERNET ||
++	if (ab->host_ap_vlan || ath11k_frame_mode != ATH11K_HW_TXRX_ETHERNET ||
+ 	    (vif->type != NL80211_IFTYPE_STATION &&
+ 	     vif->type != NL80211_IFTYPE_AP))
+ 		vif->offload_flags &= ~(IEEE80211_OFFLOAD_ENCAP_ENABLED |
+ 					IEEE80211_OFFLOAD_DECAP_ENABLED);
+ 
+-	if (vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED)
+-		param_value = ATH11K_HW_TXRX_ETHERNET;
+-	else if (test_bit(ATH11K_FLAG_RAW_MODE, &ab->dev_flags))
+-		param_value = ATH11K_HW_TXRX_RAW;
+-	else
+-		param_value = ATH11K_HW_TXRX_NATIVE_WIFI;
+-
++	param_value = ath11k_nss_vdev_mode(ab, vif,
++					   IEEE80211_OFFLOAD_ENCAP_ENABLED);
+ 	ret = ath11k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,
+ 					    param_id, param_value);
+ 	if (ret) {
+@@ -7157,13 +7266,8 @@
+ 	}
+ 
+ 	param_id = WMI_VDEV_PARAM_RX_DECAP_TYPE;
+-	if (vif->offload_flags & IEEE80211_OFFLOAD_DECAP_ENABLED)
+-		param_value = ATH11K_HW_TXRX_ETHERNET;
+-	else if (test_bit(ATH11K_FLAG_RAW_MODE, &ab->dev_flags))
+-		param_value = ATH11K_HW_TXRX_RAW;
+-	else
+-		param_value = ATH11K_HW_TXRX_NATIVE_WIFI;
+-
++	param_value = ath11k_nss_vdev_mode(ab, vif,
++					   IEEE80211_OFFLOAD_DECAP_ENABLED);
+ 	ret = ath11k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,
+ 					    param_id, param_value);
+ 	if (ret) {
+@@ -7372,6 +7476,10 @@
+ 
+ 	arvif->ar = ar;
+ 	arvif->vif = vif;
++	arvif->nss_ifnum = -1;
++
++	if (ab->nss_offload && vif->type == NL80211_IFTYPE_STATION)
++		vif->offload_flags |= IEEE80211_OFFLOAD_ENCAP_4ADDR;
+ 
+ 	INIT_LIST_HEAD(&arvif->list);
+ 	INIT_WORK(&arvif->bcn_tx_work, ath11k_mac_bcn_tx_work);
+@@ -7457,6 +7565,12 @@
+ 
+ 	ath11k_mac_op_update_vif_offload(hw, vif);
+ 
++	if (ab->nss_offload) {
++		ret = ath11k_nss_vdev_register(arvif, vif);
++		if (ret)
++			goto err_vdev_del;
++	}
++
+ 	nss = get_num_chains(ar->cfg_tx_chainmask) ? : 1;
+ 	ret = ath11k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,
+ 					    WMI_VDEV_PARAM_NSS, nss);
+@@ -7575,6 +7689,7 @@
+ 	return 0;
+ 
+ err_peer_del:
++	ath11k_nss_vdev_unregister(arvif);
+ 	if (arvif->vdev_type == WMI_VDEV_TYPE_AP) {
+ 		fbret = ath11k_peer_delete(ar, arvif->vdev_id, vif->addr);
+ 		if (fbret) {
+@@ -7585,6 +7700,7 @@
+ 	}
+ 
+ err_vdev_del:
++	ath11k_nss_vdev_unregister(arvif);
+ 	ath11k_mac_vdev_delete(ar, arvif);
+ 	spin_lock_bh(&ar->data_lock);
+ 	list_del(&arvif->list);
+@@ -7644,6 +7760,11 @@
+ 				    arvif->vdev_id, ret);
+ 	}
+ 
++	/* Before the vdev goes, so the firmware stops naming an interface
++	 * whose peers are already gone.
++	 */
++	ath11k_nss_vdev_unregister(arvif);
++
+ 	ret = ath11k_mac_vdev_delete(ar, arvif);
+ 	if (ret) {
+ 		ath11k_warn(ab, "failed to delete vdev %d: %d\n",
