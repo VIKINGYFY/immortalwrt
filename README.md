@@ -30,8 +30,6 @@ https://github.com/JiaY-shi/openwrt.git
 
 https://github.com/JuliusBairaktaris/openwrt-ppe-nss.git
 
-https://github.com/pbs05/ponwrt.git
-
 https://github.com/perceival/openwrt-flint3.git
 
 ## Star History
