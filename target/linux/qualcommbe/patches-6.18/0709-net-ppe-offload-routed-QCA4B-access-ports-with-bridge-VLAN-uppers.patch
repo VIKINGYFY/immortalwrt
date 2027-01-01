@@ -1,0 +1,101 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Fri, 01 Jan 2027 09:39:17 +0800
+Subject: [PATCH] net: ppe: offload routed QCA4B access ports with bridge VLAN uppers
+
+A VLAN-aware bridge can terminate an untagged access port on a tagged
+local VLAN interface. Netfilter removes this VLAN from the wire path.
+The QCA4B VP still identifies the switch port, so neither a VLAN push
+nor an ingress VLAN match is needed.
+
+Validate the matching direct VLAN upper under RTNL and retain it for
+accounting and invalidation. Require the access port to forward on its
+untagged PVID and the bridge to be a member. Preserve the existing
+untagged bridge PVID path and reject ambiguous or stacked endpoints.
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -3073,14 +3073,14 @@
+ 	return mode;
+ }
+ 
+-/* For routed untagged traffic on a VLAN-aware DSA bridge,
+- * the port and the local bridge must agree on the implicit VLAN.
+- * Pin that decision through publication, as for bridge flows.
++/* Resolve the untagged port PVID and its local L3 endpoint. Pin the
++ * bridge and VLAN configuration under RTNL through flow publication.
+  */
+-static int ppe_ft_routed_pvid(struct dsa_port *dp, bool *locked)
++static int ppe_ft_routed_pvid(const struct ppe_ft_dsa_path *dsa,
++			      struct ppe_flow_account *account, bool *locked)
+ {
+ 	const u16 flags = BRIDGE_VLAN_INFO_PVID | BRIDGE_VLAN_INFO_UNTAGGED;
+-	struct net_device *dev = dp->user, *br;
++	struct net_device *dev = dsa->dp->user, *br, *vlan, *port_vlan;
+ 	struct bridge_vlan_info port, self;
+ 	u16 vid, proto;
+ 
+@@ -3097,10 +3097,41 @@
+ 	    br_vlan_get_pvid(dev, &vid) || !vid ||
+ 	    br_vlan_get_info(dev, vid, &port) ||
+ 	    br_vlan_get_info(br, vid, &self) ||
+-	    (port.flags & flags) != flags || (self.flags & flags) != flags ||
++	    (port.flags & flags) != flags ||
+ 	    !(self.flags & BRIDGE_VLAN_INFO_BRENTRY))
+ 		return -EOPNOTSUPP;
+ 
++	if ((self.flags & flags) == flags)
++		return vid;
++
++	/* An access port strips the VLAN below a tagged bridge self port.
++	 * The routed flow rule therefore carries no wire VLAN. QCA4B uses
++	 * the physical port VP in both directions. Keep the VLAN upper for
++	 * statistics and topology invalidation, without adding a wire tag.
++	 */
++	if (!dsa->qca4b_pvid || (self.flags & flags) ||
++	    account->count != 1 || account->upper[0] != br)
++		return -EOPNOTSUPP;
++
++	rcu_read_lock();
++	vlan = __vlan_find_dev_deep_rcu(br, htons(ETH_P_8021Q), vid);
++	/* A deep lookup on a port without its own VLAN group can
++	 * return the same device through its bridge master.
++	 */
++	port_vlan = __vlan_find_dev_deep_rcu(dev, htons(ETH_P_8021Q), vid);
++	if (!vlan || vlan_dev_real_dev(vlan) != br ||
++	    !netif_running(vlan) || !netif_carrier_ok(vlan) ||
++	    vlan->reg_state != NETREG_REGISTERED ||
++	    vlan->mtu != br->mtu || !ether_addr_equal(vlan->dev_addr, br->dev_addr) ||
++	    netdev_master_upper_dev_get_rcu(vlan) ||
++	    (port_vlan && port_vlan != vlan)) {
++		rcu_read_unlock();
++		return -EOPNOTSUPP;
++	}
++	dev_hold(vlan);
++	account->upper[account->count++] = vlan;
++	rcu_read_unlock();
++
+ 	return vid;
+ }
+ 
+@@ -3849,7 +3880,8 @@
+ 				vp_ret = -EOPNOTSUPP;
+ 				if (!routed_ip || data.ingress_cvid >= 0)
+ 					goto put_idev;
+-				vp_ret = ppe_ft_routed_pvid(dsa.dp, &bridge_rtnl);
++				vp_ret = ppe_ft_routed_pvid(&dsa, &flow->rx_account,
++							    &bridge_rtnl);
+ 				if (vp_ret < 0)
+ 					goto put_idev;
+ 				if (!dsa.qca4b_pvid)
+@@ -3931,7 +3963,8 @@
+ 					ret = -EOPNOTSUPP;
+ 					if (!routed_ip || nh.cvid >= 0)
+ 						goto err_prelock_ivp;
+-					ret = ppe_ft_routed_pvid(dsa.dp, &bridge_rtnl);
++					ret = ppe_ft_routed_pvid(&dsa, &flow->tx_account,
++								 &bridge_rtnl);
+ 					if (ret < 0)
+ 						goto err_prelock_ivp;
+ 				}
