@@ -1,0 +1,311 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Fri, 01 Jan 2027 21:27:49 +0800
+Subject: [PATCH] wifi: ath11k: track transmit buffers by descriptor ID
+
+Use per-ring buffer tables for lookup, completion, cleanup and removal
+of vif references. Keep allocation and teardown together.
+
+Link: https://lore.kernel.org/all/20260917064825.12747-1-jtornosm@redhat.com/
+Link: https://lore.kernel.org/all/20230501130725.7171-1-quic_tamizhr@quicinc.com/ [1]
+
+Split from:
+  0992-02-ath11k-txq-aql-scheduling.patch
+    [PATCH] wifi: ath11k: implement airtime-aware TXQ scheduling and completion budgets
+  0992-04-ath11k-tx-completion-and-tcl-batching.patch
+    [PATCH] wifi: ath11k: batch TX completions and TCL submissions
+  0992-06-wifi-ath11k-replace-the-TX-buffer-IDR-with-a-table.patch
+    [PATCH] wifi: ath11k: replace the TX buffer IDR with a table
+
+Merged from:
+  0992-02-ath11k-txq-aql-scheduling.patch
+    [PATCH] wifi: ath11k: implement airtime-aware TXQ scheduling and completion budgets
+  0992-04-ath11k-tx-completion-and-tcl-batching.patch
+    [PATCH] wifi: ath11k: batch TX completions and TCL submissions
+  0992-06-wifi-ath11k-replace-the-TX-buffer-IDR-with-a-table.patch
+    [PATCH] wifi: ath11k: replace the TX buffer IDR with a table
+
+Previous sources (0992-02-ath11k-txq-aql-scheduling.patch):
+  ath11k_dp_tx_free_txbuf(), reached for the HTT REINJ and INSPECT statuses,
+  frees the frame with dev_kfree_skb_any(), unlike every other tx completion
+  path in dp_tx.c, and so does ath11k_dp_free() for the frames in flight when
+  firmware recovery tears the rings down. This leaks the tx status clone and
+  idr entry mac80211 keeps for a frame whose socket asked for status, as
+  commit 29d15589f084 ("wifi: ath11k: Cleanup mac80211 references on failure
+  during tx_complete") fixed on three sibling paths. With
+  NL80211_EXT_FEATURE_AQL, set by the next patch, it also keeps the frame's
+  airtime charge, which ieee80211_restart_hw() does not reset, and an access
+  category at its limit is never scheduled again.
+  Merged from:
+    992-03-wifi-ath11k-implement-custom-wake_tx_queue-with-flow-control.patch
+    992-04-wifi-ath11k-free-tx-skbs-through-ieee80211_free_txsk.patch
+    992-05-wifi-ath11k-enable-airtime-queue-limits.patch
+    992-06-wifi-ath11k-report-the-pending-tx-MSDU-count-in-soc_.patch
+    992-07-wifi-ath11k-report-tx-airtime-and-enable-airtime-fai.patch
+    992-08-wifi-ath11k-schedule-TXQs-from-the-driver.patch
+    992-09-wifi-ath11k-run-the-TXQ-scheduler-on-tx-completion.patch
+    992-10-wifi-ath11k-charge-received-airtime-to-the-station-d.patch
+    992-11-wifi-ath11k-stop-a-scheduling-round-when-the-hardwar.patch
+    992-12-wifi-ath11k-budget-the-tx-completion-handler.patch
+  Based on work by:
+    Jose Ignacio Tornos Martinez <jtornosm@redhat.com>
+    Julius Bairaktaris <julius@bairaktaris.de>
+
+Previous sources (0992-04-ath11k-tx-completion-and-tcl-batching.patch):
+  Merged from:
+    992-15-wifi-ath11k-batch-TX-completion-frees-and-peer-lookups.patch
+    992-16-wifi-ath11k-fill-the-TCL-ring-once-per-dequeue-run.patch
+  Based on work by:
+    Julius Bairaktaris <julius@bairaktaris.de>
+
+Signed-off-by: Jose Ignacio Tornos Martinez <jtornosm@redhat.com>
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/wireless/ath/ath11k/dp.c
++++ b/drivers/net/wireless/ath/ath11k/dp.c
+@@ -1004,17 +1004,21 @@
+ 	ath11k_dp_update_vdev_search(arvif);
+ }
+ 
+-static int ath11k_dp_tx_pending_cleanup(int buf_id, void *skb, void *ctx)
++static void ath11k_dp_tx_pending_cleanup(struct ath11k_base *ab,
++					 struct dp_tx_ring *tx_ring)
+ {
+-	struct ath11k_base *ab = ctx;
+-	struct sk_buff *msdu = skb;
++	struct sk_buff *msdu;
++	u32 id;
+ 
+-	dma_unmap_single(ab->dev, ATH11K_SKB_CB(msdu)->paddr, msdu->len,
+-			 DMA_TO_DEVICE);
+-
+-	dev_kfree_skb_any(msdu);
+-
+-	return 0;
++	for (id = 0; tx_ring->bufs && id < DP_TX_IDR_SIZE - 1; id++) {
++		msdu = tx_ring->bufs[id];
++		if (!msdu)
++			continue;
++
++		dma_unmap_single(ab->dev, ATH11K_SKB_CB(msdu)->paddr,
++				 msdu->len, DMA_TO_DEVICE);
++		dev_kfree_skb_any(msdu);
++	}
+ }
+ 
+ void ath11k_dp_free(struct ath11k_base *ab)
+@@ -1031,9 +1035,8 @@
+ 
+ 	for (i = 0; i < ab->hw_params.hal_params->num_tx_rings; i++) {
+ 		spin_lock_bh(&dp->tx_ring[i].tx_idr_lock);
+-		idr_for_each(&dp->tx_ring[i].txbuf_idr,
+-			     ath11k_dp_tx_pending_cleanup, ab);
+-		idr_destroy(&dp->tx_ring[i].txbuf_idr);
++		ath11k_dp_tx_pending_cleanup(ab, &dp->tx_ring[i]);
++		ath11k_dp_tx_bufs_free(&dp->tx_ring[i]);
+ 		spin_unlock_bh(&dp->tx_ring[i].tx_idr_lock);
+ 		kfree(dp->tx_ring[i].tx_status);
+ 		dp->tx_ring[i].tx_status = NULL;
+@@ -1082,8 +1085,11 @@
+ 	size = sizeof(struct hal_wbm_release_ring) * DP_TX_COMP_RING_SIZE;
+ 
+ 	for (i = 0; i < ab->hw_params.hal_params->num_tx_rings; i++) {
+-		idr_init(&dp->tx_ring[i].txbuf_idr);
++		ret = ath11k_dp_tx_bufs_init(&dp->tx_ring[i]);
++		if (ret)
++			goto fail_cmn_srng_cleanup;
+ 		spin_lock_init(&dp->tx_ring[i].tx_idr_lock);
++		spin_lock_init(&dp->tx_ring[i].wake_tx_lock);
+ 		dp->tx_ring[i].tcl_data_ring_id = i;
+ 
+ 		dp->tx_ring[i].tx_status_head = 0;
+@@ -1104,6 +1110,7 @@
+ 
+ fail_cmn_srng_cleanup:
+ 	for (i = 0; i < ab->hw_params.hal_params->num_tx_rings; i++) {
++		ath11k_dp_tx_bufs_free(&dp->tx_ring[i]);
+ 		kfree(dp->tx_ring[i].tx_status);
+ 		dp->tx_ring[i].tx_status = NULL;
+ 	}
+--- a/drivers/net/wireless/ath/ath11k/dp.h
++++ b/drivers/net/wireless/ath/ath11k/dp.h
+@@ -89,8 +89,11 @@
+ 	u8 tcl_data_ring_id;
+ 	struct dp_srng tcl_data_ring;
+ 	struct dp_srng tcl_comp_ring;
+-	struct idr txbuf_idr;
+-	/* Protects txbuf_idr and num_pending */
++	/* Buffers by the id their descriptor carries, and the ids not in use */
++	struct sk_buff **bufs;
++	u32 *free_ids;
++	u32 num_free;
++	/* Protects bufs and free_ids */
+ 	spinlock_t tx_idr_lock;
+ 	struct hal_wbm_release_ring *tx_status;
+ 	int tx_status_head;
+--- a/drivers/net/wireless/ath/ath11k/dp_tx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_tx.c
+@@ -79,6 +79,75 @@
+ 	}
+ }
+ 
++/* The ids a ring hands out, as a table indexed by id with a stack of the free
++ * ones: the completion's cookie names the buffer directly. Callers of the id
++ * helpers hold tx_idr_lock.
++ */
++int ath11k_dp_tx_bufs_init(struct dp_tx_ring *tx_ring)
++{
++	u32 id;
++
++	tx_ring->bufs = kvcalloc(DP_TX_IDR_SIZE - 1, sizeof(*tx_ring->bufs),
++				 GFP_KERNEL);
++	tx_ring->free_ids = kvcalloc(DP_TX_IDR_SIZE - 1,
++				     sizeof(*tx_ring->free_ids), GFP_KERNEL);
++	if (!tx_ring->bufs || !tx_ring->free_ids) {
++		ath11k_dp_tx_bufs_free(tx_ring);
++		return -ENOMEM;
++	}
++
++	tx_ring->num_free = 0;
++	for (id = DP_TX_IDR_SIZE - 1; id--;)
++		tx_ring->free_ids[tx_ring->num_free++] = id;
++
++	return 0;
++}
++
++void ath11k_dp_tx_bufs_free(struct dp_tx_ring *tx_ring)
++{
++	kvfree(tx_ring->bufs);
++	kvfree(tx_ring->free_ids);
++	tx_ring->bufs = NULL;
++	tx_ring->free_ids = NULL;
++	tx_ring->num_free = 0;
++}
++
++static int ath11k_dp_tx_buf_get_id(struct dp_tx_ring *tx_ring,
++				   struct sk_buff *skb)
++{
++	u32 id;
++
++	if (unlikely(!tx_ring->num_free))
++		return -ENOSPC;
++
++	id = tx_ring->free_ids[--tx_ring->num_free];
++	tx_ring->bufs[id] = skb;
++
++	return id;
++}
++
++static struct sk_buff *ath11k_dp_tx_buf_put_id(struct dp_tx_ring *tx_ring,
++					       u32 id)
++{
++	struct sk_buff *skb;
++
++	if (unlikely(id >= DP_TX_IDR_SIZE - 1))
++		return NULL;
++
++	skb = tx_ring->bufs[id];
++	if (unlikely(!skb))
++		return NULL;
++
++	tx_ring->bufs[id] = NULL;
++	tx_ring->free_ids[tx_ring->num_free++] = id;
++
++	return skb;
++}
++
++/* A caller that passes @held_ring holds that TCL ring's lock with an access
++ * open, and ends the access itself once it has queued its last frame; the frame
++ * goes on that ring or not at all.
++ */
+ int ath11k_dp_tx(struct ath11k *ar, struct ath11k_vif *arvif,
+ 		 struct ath11k_sta *arsta, struct sk_buff *skb)
+ {
+@@ -121,8 +190,7 @@
+ 	tx_ring = &dp->tx_ring[ti.ring_id];
+ 
+ 	spin_lock_bh(&tx_ring->tx_idr_lock);
+-	ret = idr_alloc(&tx_ring->txbuf_idr, skb, 0,
+-			DP_TX_IDR_SIZE - 1, GFP_ATOMIC);
++	ret = ath11k_dp_tx_buf_get_id(tx_ring, skb);
+ 	spin_unlock_bh(&tx_ring->tx_idr_lock);
+ 
+ 	if (unlikely(ret < 0)) {
+@@ -276,8 +344,8 @@
+ 
+ fail_remove_idr:
+ 	spin_lock_bh(&tx_ring->tx_idr_lock);
+-	idr_remove(&tx_ring->txbuf_idr,
+-		   FIELD_GET(DP_TX_DESC_ID_MSDU_ID, ti.desc_id));
++	ath11k_dp_tx_buf_put_id(tx_ring,
++				FIELD_GET(DP_TX_DESC_ID_MSDU_ID, ti.desc_id));
+ 	spin_unlock_bh(&tx_ring->tx_idr_lock);
+ 
+ 	if (tcl_ring_retry)
+@@ -295,7 +363,7 @@
+ 	struct ath11k_skb_cb *skb_cb;
+ 
+ 	spin_lock(&tx_ring->tx_idr_lock);
+-	msdu = idr_remove(&tx_ring->txbuf_idr, msdu_id);
++	msdu = ath11k_dp_tx_buf_put_id(tx_ring, msdu_id);
+ 	spin_unlock(&tx_ring->tx_idr_lock);
+ 
+ 	if (unlikely(!msdu)) {
+@@ -327,7 +395,7 @@
+ 	struct ath11k_peer *peer;
+ 
+ 	spin_lock(&tx_ring->tx_idr_lock);
+-	msdu = idr_remove(&tx_ring->txbuf_idr, ts->msdu_id);
++	msdu = ath11k_dp_tx_buf_put_id(tx_ring, ts->msdu_id);
+ 	spin_unlock(&tx_ring->tx_idr_lock);
+ 
+ 	if (unlikely(!msdu)) {
+@@ -749,7 +817,7 @@
+ 		}
+ 
+ 		spin_lock(&tx_ring->tx_idr_lock);
+-		msdu = idr_remove(&tx_ring->txbuf_idr, msdu_id);
++		msdu = ath11k_dp_tx_buf_put_id(tx_ring, msdu_id);
+ 		if (unlikely(!msdu)) {
+ 			ath11k_warn(ab, "tx completion for unknown msdu_id %d\n",
+ 				    msdu_id);
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -7334,15 +7334,20 @@
+ 	return ret;
+ }
+ 
+-static int ath11k_mac_vif_unref(int buf_id, void *skb, void *ctx)
++static void ath11k_mac_vif_unref(struct dp_tx_ring *tx_ring,
++				 struct ieee80211_vif *vif)
+ {
+-	struct ieee80211_vif *vif = ctx;
+-	struct ath11k_skb_cb *skb_cb = ATH11K_SKB_CB(skb);
++	struct ath11k_skb_cb *skb_cb;
++	u32 id;
+ 
+-	if (skb_cb->vif == vif)
+-		skb_cb->vif = NULL;
+-
+-	return 0;
++	for (id = 0; id < DP_TX_IDR_SIZE - 1; id++) {
++		if (!tx_ring->bufs[id])
++			continue;
++
++		skb_cb = ATH11K_SKB_CB(tx_ring->bufs[id]);
++		if (skb_cb->vif == vif)
++			skb_cb->vif = NULL;
++	}
+ }
+ 
+ static void ath11k_mac_op_remove_interface(struct ieee80211_hw *hw,
+@@ -7408,8 +7413,7 @@
+ 
+ 	for (i = 0; i < ab->hw_params.hal_params->num_tx_rings; i++) {
+ 		spin_lock_bh(&ab->dp.tx_ring[i].tx_idr_lock);
+-		idr_for_each(&ab->dp.tx_ring[i].txbuf_idr,
+-			     ath11k_mac_vif_unref, vif);
++		ath11k_mac_vif_unref(&ab->dp.tx_ring[i], vif);
+ 		spin_unlock_bh(&ab->dp.tx_ring[i].tx_idr_lock);
+ 	}
+ 
