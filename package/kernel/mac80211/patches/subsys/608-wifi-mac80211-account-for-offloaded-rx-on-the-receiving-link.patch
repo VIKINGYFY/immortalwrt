@@ -1,23 +1,28 @@
 From: ViKing <viking.yfy@qq.com>
-Date: Fri, 25 Dec 2026 12:36:23 +0800
-Subject: [PATCH] wifi: mac80211: account for hardware-forwarded RX MSDUs
+Date: Fri, 01 Jan 2027 21:27:49 +0800
+Subject: [PATCH] wifi: mac80211: account for offloaded RX on the receiving link
 
-Let RSS drivers update the per-CPU station statistics for MSDUs that
-bypass the host RX path. Reuse fast RX accounting so offloaded traffic
-and host-delivered frames contribute to the same counters, last receive
-time and rate. Restrict the helper to non-MLO stations.
+Share fast RX statistics with hardware-forwarded MSDUs. Use the default
+link for single-link peers and resolve the reported MLD link under RCU.
+Skip samples without a valid link, TID or per-CPU statistics.
+
+Merged from:
+  608-mac80211-account-for-hardware-forwarded-RX-MSDUs.patch
+    [PATCH] wifi: mac80211: account for hardware-forwarded RX MSDUs
+  612-mac80211-account-for-offloaded-RX-on-the-receiving-link.patch
+    [PATCH] wifi: mac80211: account for offloaded RX on the receiving link
 
 Signed-off-by: ViKing <viking.yfy@qq.com>
 
 --- a/include/net/mac80211.h
 +++ b/include/net/mac80211.h
-@@ -5497,6 +5497,20 @@ void ieee80211_free_hw(struct ieee80211_
+@@ -5497,6 +5497,20 @@
  void ieee80211_restart_hw(struct ieee80211_hw *hw);
  
  /**
 + * ieee80211_sta_rx_offload - account for an MSDU forwarded by hardware
-+ * @pubsta: non-MLO station on a device using per-CPU RX statistics
-+ * @status: receive status including the rate
++ * @pubsta: station on a device using per-CPU RX statistics
++ * @status: receive status including rate and, for MLO, a valid link ID
 + * @len: length of the decapsulated MSDU
 + * @tid: QoS TID or IEEE80211_NUM_TIDS for non-QoS data
 + *
@@ -34,7 +39,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
   * Use this function to hand received frames to mac80211. The receive
 --- a/net/mac80211/rx.c
 +++ b/net/mac80211/rx.c
-@@ -5013,7 +5013,7 @@ void ieee80211_check_fast_rx_iface(struc
+@@ -5013,7 +5013,7 @@
  }
  
  static struct ieee80211_sta_rx_stats *
@@ -43,7 +48,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			       struct link_sta_info *link_sta,
  			       struct ieee80211_rx_status *status,
  			       int orig_len)
-@@ -5021,13 +5021,13 @@ ieee80211_fast_rx_stats_update(struct ie
+@@ -5021,13 +5021,13 @@
  	struct ieee80211_sta_rx_stats *stats;
  
  	stats = &link_sta->rx_stats;
@@ -59,7 +64,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			ewma_signal_add(&link_sta->rx_stats_avg.signal,
  					-status->signal);
  	}
-@@ -5043,7 +5043,7 @@ ieee80211_fast_rx_stats_update(struct ie
+@@ -5043,7 +5043,7 @@
  				continue;
  
  			stats->chain_signal_last[i] = signal;
@@ -68,7 +73,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  				ewma_signal_add(&link_sta->rx_stats_avg.chain_signal[i],
  						-signal);
  		}
-@@ -5063,6 +5063,23 @@ ieee80211_fast_rx_stats_update(struct ie
+@@ -5063,6 +5063,29 @@
  	return stats;
  }
  
@@ -78,11 +83,17 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +{
 +	struct sta_info *sta = container_of(pubsta, struct sta_info, sta);
 +	struct ieee80211_sta_rx_stats *stats;
++	struct link_sta_info *link = &sta->deflink;
 +
-+	if (pubsta->mlo || !sta->deflink.pcpu_rx_stats || tid > IEEE80211_NUM_TIDS)
++	if (pubsta->mlo) {
++		if (!status->link_valid || status->link_id >= ARRAY_SIZE(sta->link))
++			return;
++		link = rcu_dereference(sta->link[status->link_id]);
++	}
++	if (!link || !link->pcpu_rx_stats || tid > IEEE80211_NUM_TIDS)
 +		return;
 +
-+	stats = ieee80211_fast_rx_stats_update(true, &sta->deflink, status, len);
++	stats = ieee80211_fast_rx_stats_update(true, link, status, len);
 +	u64_stats_update_begin(&stats->syncp);
 +	u64_stats_inc(&stats->msdu[tid]);
 +	u64_stats_update_end(&stats->syncp);
@@ -92,7 +103,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static void ieee80211_rx_8023(struct ieee80211_rx_data *rx,
  			      struct ieee80211_fast_rx *fast_rx,
  			      int orig_len)
-@@ -5085,7 +5102,7 @@ static void ieee80211_rx_8023(struct iee
+@@ -5085,7 +5108,7 @@
  		link_sta = &sta->deflink;
  	}
  
@@ -101,7 +112,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  					       orig_len);
  
  	skb->dev = fast_rx->dev;
-@@ -5239,7 +5256,7 @@ static bool ieee80211_invoke_fast_rx(str
+@@ -5239,7 +5262,7 @@
  		goto drop;
  
  	if (status->rx_flags & IEEE80211_RX_AMSDU) {
