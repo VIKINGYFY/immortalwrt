@@ -1,0 +1,146 @@
+From: Lorenzo Bianconi <lorenzo@kernel.org>
+Date: Fri, 01 Jan 2027 23:56:42 +0800
+Subject: [PATCH] netfilter: flowtable: offload the DSCP field
+
+Record DSCP for both directions at flow creation, match it when
+offloading and apply it to software-forwarded IPv4 and IPv6 packets.
+Refresh the context for bridge forwarding and VLAN upper tracking
+without changing the upstream additions.
+
+Link: https://github.com/immortalwrt/immortalwrt/blob/b84931d5b1951dbbf320bb0f5d0c0e8dfbba4948/target/linux/airoha/patches-6.18/915-01-net-netfilter-flowtable-Add-the-capability-to-offloa.patch
+Link: https://lore.kernel.org/netdev/6408cdca652b1f85e5b8582c283203d11f4dedcb.1779086987.git.lorenzo@kernel.org/
+
+Signed-off-by: Lorenzo Bianconi <lorenzo@kernel.org>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -32,6 +32,7 @@
+ 		struct flow_dissector_key_ipv4_addrs	ipv4;
+ 		struct flow_dissector_key_ipv6_addrs	ipv6;
+ 	};
++	struct flow_dissector_key_ip			ip;
+ 	struct flow_dissector_key_keyid			enc_key_id;
+ 	union {
+ 		struct flow_dissector_key_ipv4_addrs	enc_ipv4;
+@@ -147,6 +148,7 @@
+ 					in_vlan_ingress:2,
+ 					num_uppers:3;
+ 	u16				mtu;
++	u8				dscp;
+ 	union {
+ 		struct {
+ 			struct dst_entry *dst_cache;
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -511,6 +511,7 @@
+ 	struct flow_offload *flow;
+ 	unsigned int thoff, mtu;
+ 	struct iphdr *iph;
++	u8 dscp;
+ 
+ 	dir = tuplehash->tuple.dir;
+ 	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
+@@ -549,6 +550,12 @@
+ 	iph = ip_hdr(skb);
+ 	nf_flow_nat_ip(flow, skb, thoff, dir, iph);
+ 
++	dscp = FIELD_GET(INET_DSCP_MASK, ipv4_get_dsfield(iph));
++	if (tuplehash->tuple.dscp != dscp)
++		ipv4_change_dsfield(iph, INET_ECN_MASK,
++				    FIELD_PREP(INET_DSCP_MASK,
++					       tuplehash->tuple.dscp));
++
+ 	/* A transparent bridge does not consume an L3 hop. */
+ 	if (!flow_table->type || flow_table->type->family != NFPROTO_BRIDGE)
+ 		ip_decrease_ttl(iph);
+@@ -827,6 +834,7 @@
+ 	struct flow_offload *flow;
+ 	unsigned int thoff, mtu;
+ 	struct ipv6hdr *ip6h;
++	u8 dscp;
+ 
+ 	dir = tuplehash->tuple.dir;
+ 	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
+@@ -864,6 +872,12 @@
+ 	ip6h = ipv6_hdr(skb);
+ 	nf_flow_nat_ipv6(flow, skb, dir, ip6h);
+ 
++	dscp = FIELD_GET(INET_DSCP_MASK, ipv6_get_dsfield(ip6h));
++	if (tuplehash->tuple.dscp != dscp)
++		ipv6_change_dsfield(ip6h, INET_ECN_MASK,
++				    FIELD_PREP(INET_DSCP_MASK,
++					       tuplehash->tuple.dscp));
++
+ 	/* A transparent bridge does not consume an L3 hop. */
+ 	if (!flow_table->type || flow_table->type->family != NFPROTO_BRIDGE)
+ 		ip6h->hop_limit--;
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -104,6 +104,7 @@
+ 	NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_BASIC, basic);
+ 	NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_IPV4_ADDRS, ipv4);
+ 	NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_IPV6_ADDRS, ipv6);
++	NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_IP, ip);
+ 	NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_TCP, tcp);
+ 	NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_PORTS, tp);
+ 
+@@ -191,6 +192,10 @@
+ 	match->dissector.used_keys |= BIT_ULL(key->control.addr_type);
+ 	mask->basic.n_proto = 0xffff;
+ 
++	key->ip.tos = FIELD_PREP(INET_DSCP_MASK, tuple->dscp);
++	mask->ip.tos = 0xff;
++	match->dissector.used_keys |= BIT_ULL(FLOW_DISSECTOR_KEY_IP);
++
+ 	switch (tuple->l4proto) {
+ 	case IPPROTO_TCP:
+ 		key->tcp.flags = 0;
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -9,6 +9,7 @@
+ #include <linux/if_vlan.h>
+ #include <linux/netfilter/nf_conntrack_common.h>
+ #include <linux/netfilter/nf_tables.h>
++#include <net/dsfield.h>
+ #include <net/ip.h>
+ #include <net/flow.h>
+ #include <net/netfilter/nf_tables.h>
+@@ -21,6 +22,27 @@
+ 	struct nft_flowtable	*flowtable;
+ };
+ 
++static void nft_flow_set_dscp(const struct nft_pktinfo *pkt,
++			      struct flow_offload *flow,
++			      enum ip_conntrack_dir dir)
++{
++	struct flow_offload_tuple *tuple = &flow->tuplehash[dir].tuple;
++	struct sk_buff *skb = pkt->skb;
++
++	switch (skb->protocol) {
++	case htons(ETH_P_IP):
++		tuple->dscp = FIELD_GET(INET_DSCP_MASK,
++					ipv4_get_dsfield(ip_hdr(skb)));
++		break;
++	case htons(ETH_P_IPV6):
++		tuple->dscp = FIELD_GET(INET_DSCP_MASK,
++					ipv6_get_dsfield(ipv6_hdr(skb)));
++		break;
++	default:
++		break;
++	}
++}
++
+ static bool nft_flow_offload_skip(struct sk_buff *skb, int family)
+ {
+ 	if (skb_sec_path(skb))
+@@ -137,6 +159,9 @@
+ 	if (!flow)
+ 		goto err_flow_alloc;
+ 
++	nft_flow_set_dscp(pkt, flow, dir);
++	nft_flow_set_dscp(pkt, flow, !dir);
++
+ 	if (routing)
+ 		flow_offload_route_init(flow, &route);
+ 	else

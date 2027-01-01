@@ -33,8 +33,6 @@ define Device/airoha_an7583-evb-multievb
   ARTIFACT/preloader.bin := an7583-preloader rfb
   ARTIFACT/bl31-uboot.fip := an7583-bl31-uboot rfb
   ARTIFACTS := preloader.bin bl31-uboot.fip
-  DEVICE_PACKAGES += -kmod-airoha-pon-frontend -kmod-airoha-xpon \
-    -airoha-ponctl -airoha-pond -luci-app-pon -luci-i18n-pon-zh-cn
 endef
 TARGET_DEVICES += airoha_an7583-evb-multievb
 
@@ -46,15 +44,13 @@ define Device/nokia_xg-040g-mf-common
   PAGESIZE := 2048
   UBINIZE_OPTS := -E 5
   DEVICE_PACKAGES := kmod-phy-airoha-en8811h \
-	kmod-regulator-userspace-consumer kmod-usb-ledtrig-usbport \
-	kmod-airoha-en7572 kmod-airoha-xpon airoha-ponctl airoha-pond \
-	luci-app-pon luci-i18n-pon-zh-cn i2c-tools \
-	$(AIROHA_USB_STORAGE_PACKAGES)
+	kmod-regulator-userspace-consumer kmod-usb-ledtrig-usbport
 endef
 
 define Device/nokia_xg-040g-mf
   $(call Device/nokia_xg-040g-mf-common)
   DEVICE_DTS := an7583-nokia_xg-040g-mf
+  DEVICE_DTS_CONFIG := config@1
   IMAGE_SIZE := 131968k
   KERNEL_SIZE := 8192k
   IMAGES += factory-kernel.bin factory-rootfs.bin
@@ -64,7 +60,10 @@ define Device/nokia_xg-040g-mf
 endef
 TARGET_DEVICES += nokia_xg-040g-mf
 
-define Device/an7583-ubi-images
+define Device/nokia_xg-040g-mf-ubi
+  $(call Device/nokia_xg-040g-mf-common)
+  DEVICE_VARIANT := (UBI)
+  DEVICE_DTS := an7583-nokia_xg-040g-mf-ubi
   UBOOTENV_IN_UBI := 1
   KERNEL_IN_UBI := 1
   KERNEL := kernel-bin | libdeflate-gzip
@@ -76,40 +75,6 @@ define Device/an7583-ubi-images
 	fit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb external-static-with-rootfs | \
 	append-metadata
   DEVICE_PACKAGES += fitblk
-endef
-
-define Device/fiberhome_hg5x80a-ubi
-  $(call Device/FitImageLzma)
-  DEVICE_VENDOR := FiberHome
-  DEVICE_VARIANT := (UBI)
-  BLOCKSIZE := 128k
-  PAGESIZE := 2048
-  DEVICE_PACKAGES := -airoha-an7583-npu-firmware airoha-an7583-clanker-npu-firmware
-  DEVICE_PACKAGES += kmod-phy-motorcomm kmod-usb3 kmod-airoha-paged-bosa \
-	kmod-airoha-xpon airoha-ponctl airoha-pond i2c-tools nand-utils ubi-utils
-endef
-
-define Device/fiberhome_hg5380a-ubi
-  $(call Device/fiberhome_hg5x80a-ubi)
-  DEVICE_MODEL := HG5380A
-  DEVICE_DTS := an7583-fiberhome-hg5380a-ubi
-  $(call Device/an7583-ubi-images)
-endef
-TARGET_DEVICES += fiberhome_hg5380a-ubi
-
-define Device/fiberhome_hg5580a-ubi
-  $(call Device/fiberhome_hg5x80a-ubi)
-  DEVICE_MODEL := HG5580A
-  DEVICE_DTS := an7583-fiberhome-hg5580a-ubi
-  $(call Device/an7583-ubi-images)
-endef
-TARGET_DEVICES += fiberhome_hg5580a-ubi
-
-define Device/nokia_xg-040g-mf-ubi
-  $(call Device/nokia_xg-040g-mf-common)
-  DEVICE_VARIANT := (UBI)
-  DEVICE_DTS := an7583-nokia_xg-040g-mf-ubi
-  $(call Device/an7583-ubi-images)
   ARTIFACT/bl31-uboot.fip := an7583-bl31-uboot nokia_xg-040g-mf
   ARTIFACT/preloader.bin := an7583-preloader nokia_xg-040g-mf
   ARTIFACTS := bl31-uboot.fip preloader.bin

@@ -1,6 +1,7 @@
+From beb56181a370b003b12f657239b510435cae2c9d Mon Sep 17 00:00:00 2001
 From: Christian Marangi <ansuelsmth@gmail.com>
-Date: Sun, 15 Nov 2026 11:25:34 +0800
-Subject: [PATCH net-next v15 12/12] net: airoha: add phylink support
+Date: Fri, 17 Jan 2025 13:23:13 +0100
+Subject: [PATCH] net: airoha: add phylink support
 
 Add phylink support for each GDM port. For GDM1 add the internal interface
 mode as the only supported mode. For GDM2/3/4 add the required
@@ -14,31 +15,52 @@ Update and provide a .get/set_link_ksettings function that use phylink
 for ethtool OPs now that we fully support phylink.
 
 Signed-off-by: Christian Marangi <ansuelsmth@gmail.com>
-
-Signed-off-by: ViKing <viking.yfy@qq.com>
+---
+ drivers/net/ethernet/airoha/Kconfig       |   1 +
+ drivers/net/ethernet/airoha/airoha_eth.c  | 193 +++++++++++++++++++++-
+ drivers/net/ethernet/airoha/airoha_eth.h  |   7 +-
+ drivers/net/ethernet/airoha/airoha_regs.h |  12 ++
+ 4 files changed, 206 insertions(+), 7 deletions(-)
 
 --- a/drivers/net/ethernet/airoha/Kconfig
 +++ b/drivers/net/ethernet/airoha/Kconfig
-@@ -20,6 +20,8 @@ config NET_AIROHA
+@@ -20,6 +20,7 @@ config NET_AIROHA
  	depends on NET_DSA || !NET_DSA
  	select NET_AIROHA_NPU
  	select PAGE_POOL
-+	select PCS_AIROHA
 +	select PHYLINK
  	help
  	  This driver supports the gigabit ethernet MACs in the
  	  Airoha SoC family.
 --- a/drivers/net/ethernet/airoha/airoha_eth.c
 +++ b/drivers/net/ethernet/airoha/airoha_eth.c
-@@ -6,6 +6,7 @@
- #include <linux/of.h>
- #include <linux/of_net.h>
+@@ -8,6 +8,7 @@
  #include <linux/of_reserved_mem.h>
-+#include <linux/pcs/pcs.h>
  #include <linux/platform_device.h>
  #include <linux/tcp.h>
++#include <linux/pcs/pcs.h>
  #include <linux/u64_stats_sync.h>
-@@ -2200,10 +2201,18 @@ static int airoha_dev_open(struct net_de
+ #include <net/dst_metadata.h>
+ #include <net/ip6_checksum.h>
+@@ -1941,7 +1942,7 @@ static void airoha_update_hw_stats(struc
+ 	u32 val, i = 0;
+ 	u64 data;
+ 
+-	spin_lock(&port->stats_lock);
++	spin_lock(&port->lock);
+ 
+ 	/* Read relevant MIB for GDM with multiple port attached */
+ 	if (port->id == AIROHA_GDM3_IDX || port->id == AIROHA_GDM4_IDX)
+@@ -2135,7 +2136,7 @@ static void airoha_update_hw_stats(struc
+ 
+ 	u64_stats_update_end(&dev->stats.syncp);
+ 
+-	spin_unlock(&port->stats_lock);
++	spin_unlock(&port->lock);
+ }
+ 
+ static void airoha_update_netdev_features(struct airoha_gdm_dev *dev)
+@@ -2200,6 +2201,14 @@ static int airoha_dev_open(struct net_de
  		return -EBUSY;
  	}
  
@@ -53,35 +75,17 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	netif_tx_start_all_queues(netdev);
  	err = airoha_set_vip_for_gdm_port(dev, true);
  	if (err)
--		return err;
-+		goto err_phy_stop;
+@@ -2246,6 +2255,9 @@ static int airoha_dev_stop(struct net_de
+ 	if (netdev->features & NETIF_F_LRO)
+ 		airoha_dev_lro_disable(dev);
  
- 	/* It seems GDM3 and GDM4 needs SPORT enabled to correctly work */
- 	if (netdev_uses_dsa(netdev) || port->id > 2)
-@@ -2226,6 +2235,13 @@ static int airoha_dev_open(struct net_de
- 		airoha_dev_lro_enable(dev);
- 
- 	return 0;
-+
-+err_phy_stop:
-+	netif_tx_stop_all_queues(netdev);
 +	phylink_stop(dev->phylink);
 +	phylink_disconnect_phy(dev->phylink);
 +
-+	return err;
+ 	return 0;
  }
  
- static int airoha_dev_stop(struct net_device *netdev)
-@@ -2233,6 +2249,8 @@ static int airoha_dev_stop(struct net_de
- 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
- 	struct airoha_gdm_port *port = dev->port;
- 
-+	phylink_stop(dev->phylink);
-+
- 	netif_tx_disable(netdev);
- 	airoha_set_vip_for_gdm_port(dev, false);
- 
-@@ -2836,6 +2854,24 @@ airoha_ethtool_get_rmon_stats(struct net
+@@ -2836,6 +2848,24 @@ airoha_ethtool_get_rmon_stats(struct net
  	} while (u64_stats_fetch_retry(&dev->stats.syncp, start));
  }
  
@@ -106,7 +110,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static int airoha_qdma_set_chan_tx_sched(struct net_device *netdev,
  					 int channel, enum tx_sched_mode mode,
  					 const u16 *weights, u8 n_weights)
-@@ -3703,7 +3739,8 @@ static const struct ethtool_ops airoha_e
+@@ -3703,7 +3733,8 @@ static const struct ethtool_ops airoha_e
  	.get_drvinfo		= airoha_ethtool_get_drvinfo,
  	.get_eth_mac_stats      = airoha_ethtool_get_mac_stats,
  	.get_rmon_stats		= airoha_ethtool_get_rmon_stats,
@@ -116,7 +120,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  	.get_link		= ethtool_op_get_link,
  };
  
-@@ -3759,6 +3796,155 @@ bool airoha_is_valid_gdm_dev(struct airo
+@@ -3759,6 +3790,155 @@ bool airoha_is_valid_gdm_dev(struct airo
  	return false;
  }
  
@@ -135,6 +139,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	struct airoha_gdm_port *port = dev->port;
 +	struct airoha_eth *eth = dev->eth;
 +	u32 frag_size_tx, frag_size_rx;
++	u32 mask, val;
 +
 +	/* TX/RX frag is configured only for GDM4 */
 +	if (port->id != AIROHA_GDM4_IDX)
@@ -153,35 +158,34 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 +	default:
 +		frag_size_tx = 1;
 +		frag_size_rx = 0;
-+		break;
 +	}
 +
-+	mutex_lock(&port->link_lock);
++	spin_lock(&port->lock);
 +
 +	/* Configure TX/RX frag based on speed */
 +	if (dev->nbq == 1) {
-+		airoha_fe_rmw(eth, REG_FE_GDM4_TMBI_FRAG,
-+			      GDM4_SGMII1_TX_FRAG_SIZE_MASK,
-+			      FIELD_PREP(GDM4_SGMII1_TX_FRAG_SIZE_MASK,
-+					 frag_size_tx));
-+
-+		airoha_fe_rmw(eth, REG_FE_GDM4_RMBI_FRAG,
-+			      GDM4_SGMII1_RX_FRAG_SIZE_MASK,
-+			      FIELD_PREP(GDM4_SGMII1_RX_FRAG_SIZE_MASK,
-+					 frag_size_rx));
-+	} else {
-+		airoha_fe_rmw(eth, REG_FE_GDM4_TMBI_FRAG,
-+			      GDM4_SGMII0_TX_FRAG_SIZE_MASK,
-+			      FIELD_PREP(GDM4_SGMII0_TX_FRAG_SIZE_MASK,
-+					 frag_size_tx));
-+
-+		airoha_fe_rmw(eth, REG_FE_GDM4_RMBI_FRAG,
-+			      GDM4_SGMII0_RX_FRAG_SIZE_MASK,
-+			      FIELD_PREP(GDM4_SGMII0_RX_FRAG_SIZE_MASK,
-+					 frag_size_rx));
++		mask = GDM4_SGMII1_TX_FRAG_SIZE_MASK;
++		val = FIELD_PREP(GDM4_SGMII1_TX_FRAG_SIZE_MASK,
++				 frag_size_tx);
++	}  else {
++		mask = GDM4_SGMII0_TX_FRAG_SIZE_MASK;
++		val = FIELD_PREP(GDM4_SGMII0_TX_FRAG_SIZE_MASK,
++				 frag_size_tx);
 +	}
++	airoha_fe_rmw(eth, REG_FE_GDM4_TMBI_FRAG, mask, val);
 +
-+	mutex_unlock(&port->link_lock);
++	if (dev->nbq == 1) {
++		mask = GDM4_SGMII1_RX_FRAG_SIZE_MASK;
++		val = FIELD_PREP(GDM4_SGMII1_RX_FRAG_SIZE_MASK,
++				 frag_size_rx);
++	} else {
++		mask = GDM4_SGMII0_RX_FRAG_SIZE_MASK;
++		val = FIELD_PREP(GDM4_SGMII0_RX_FRAG_SIZE_MASK,
++				 frag_size_rx);
++	}
++	airoha_fe_rmw(eth, REG_FE_GDM4_RMBI_FRAG, mask, val);
++
++	spin_unlock(&port->lock);
 +}
 +
 +/* Nothing to do in MAC, everything is handled in PCS */
@@ -272,7 +276,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  static int airoha_alloc_gdm_device(struct airoha_eth *eth,
  				   struct airoha_gdm_port *port,
  				   int nbq, struct device_node *np)
-@@ -3822,7 +4008,7 @@ static int airoha_alloc_gdm_device(struc
+@@ -3822,7 +4002,7 @@ static int airoha_alloc_gdm_device(struc
  	dev->nbq = nbq;
  	port->devs[index] = dev;
  
@@ -281,17 +285,16 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  }
  
  static int airoha_alloc_gdm_port(struct airoha_eth *eth,
-@@ -3857,7 +4043,8 @@ static int airoha_alloc_gdm_port(struct
+@@ -3857,7 +4037,7 @@ static int airoha_alloc_gdm_port(struct
  		return -ENOMEM;
  
  	port->id = id;
 -	spin_lock_init(&port->stats_lock);
 +	spin_lock_init(&port->lock);
-+	mutex_init(&port->link_lock);
  	eth->ports[p] = port;
  
  	err = airoha_metadata_dst_alloc(port);
-@@ -4054,6 +4241,8 @@ error_napi_stop:
+@@ -4054,6 +4234,8 @@ error_napi_stop:
  			netdev = netdev_from_priv(dev);
  			if (netdev->reg_state == NETREG_REGISTERED)
  				unregister_netdev(netdev);
@@ -300,7 +303,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  			of_node_put(netdev->dev.of_node);
  		}
  		airoha_metadata_dst_free(port);
-@@ -4092,6 +4281,7 @@ static void airoha_remove(struct platfor
+@@ -4092,6 +4274,7 @@ static void airoha_remove(struct platfor
  
  			netdev = netdev_from_priv(dev);
  			unregister_netdev(netdev);
@@ -320,7 +323,7 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
  };
  
  struct airoha_gdm_port {
-@@ -619,8 +622,10 @@ struct airoha_gdm_port {
+@@ -619,8 +622,8 @@ struct airoha_gdm_port {
  	int id;
  	int users;
  
@@ -328,8 +331,6 @@ Signed-off-by: ViKing <viking.yfy@qq.com>
 -	spinlock_t stats_lock;
 +	/* protect concurrent hw_stats and frag register accesses */
 +	spinlock_t lock;
-+	/* protect concurrent GDM4 register access */
-+	struct mutex link_lock;
  
  	struct metadata_dst *dsa_meta[AIROHA_MAX_DSA_PORTS];
  };
