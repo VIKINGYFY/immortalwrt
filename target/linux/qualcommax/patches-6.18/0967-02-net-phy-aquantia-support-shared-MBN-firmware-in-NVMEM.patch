@@ -1,0 +1,154 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Fri, 01 Jan 2027 20:26:39 +0800
+Subject: [PATCH] net: phy: aquantia: support shared MBN firmware in NVMEM
+
+Prefer a private raw CLD. If the board also describes a shared MBN
+slot, allow its use when the private slot is missing, empty or fails
+the file CRC. Never share a raw CLD or retry a mailbox failure with
+the shared image.
+
+Validate the MBN image and code lengths against the payload cell.
+Pass only the declared code through the CLD CRC and section checks.
+Release the header buffer before reading the payload.
+
+Link: https://github.com/VIKINGYFY/OpenWRT-CI/issues/452#issuecomment-8277806620
+
+Split from:
+  0967-net-phy-aquantia-load-an-optional-MBN-payload-from-NVMEM.patch
+    [PATCH] net: phy: aquantia: load an optional MBN payload from NVMEM
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+
+--- a/drivers/net/phy/aquantia/aquantia_firmware.c
++++ b/drivers/net/phy/aquantia/aquantia_firmware.c
+@@ -156,6 +156,9 @@
+ 	u32 primary_offset = 0;
+ 	int ret;
+ 
++	if (size < sizeof(u16))
++		return -EBADMSG;
++
+ 	/* extract saved CRC at the end of the fw
+ 	 * CRC is saved in big-endian as PHY is BE
+ 	 */
+@@ -168,7 +171,7 @@
+ 	if (read_crc != calculated_crc) {
+ 		phydev_err(phydev, "bad firmware CRC: file 0x%04x calculated 0x%04x\n",
+ 			   read_crc, calculated_crc);
+-		return -EINVAL;
++		return -EBADMSG;
+ 	}
+ 
+ 	/* Get the primary offset to extract DRAM and IRAM sections. */
+@@ -293,30 +296,98 @@
+ 	return 0;
+ }
+ 
+-static int aqr_firmware_load_nvmem(struct phy_device *phydev)
++#define AQR_MBN_HEADER_SIZE	40
++
++static u8 *aqr_fw_read_cell(struct device *dev, const char *name, size_t *size)
+ {
+ 	struct nvmem_cell *cell;
++	u8 *buf;
++
++	cell = nvmem_cell_get(dev, name);
++	if (IS_ERR(cell))
++		return ERR_CAST(cell);
++
++	buf = nvmem_cell_read(cell, size);
++	nvmem_cell_put(cell);
++
++	return buf;
++}
++
++/* A private CLD always takes priority over a shared MBN. */
++static int aqr_fw_load_private(struct phy_device *phydev)
++{
+ 	size_t size;
+ 	u8 *buf;
+ 	int ret;
+ 
+-	cell = nvmem_cell_get(&phydev->mdio.dev, "firmware");
+-	if (IS_ERR(cell))
+-		return PTR_ERR(cell);
++	buf = aqr_fw_read_cell(&phydev->mdio.dev, "firmware", &size);
++	if (IS_ERR(buf))
++		return PTR_ERR(buf);
++
++	if (!memchr_inv(buf, 0xff, size) || !memchr_inv(buf, 0, size))
++		ret = -ENODATA;
++	else
++		ret = aqr_fw_boot(phydev, buf, size, AQR_FW_SRC_NVMEM);
++	kfree(buf);
++
++	return ret;
++}
++
++static int aqr_firmware_load_nvmem(struct phy_device *phydev)
++{
++	struct device *dev = &phydev->mdio.dev;
++	const char *name = "firmware";
++	u32 image_size, code_size;
++	bool mbn, shared;
++	size_t size;
++	u8 *buf;
++	int ret = 0;
+ 
+-	buf = nvmem_cell_read(cell, &size);
+-	if (IS_ERR(buf)) {
+-		ret = PTR_ERR(buf);
+-		goto exit;
++	mbn = device_property_match_string(dev, "nvmem-cell-names",
++					   "firmware-mbn") >= 0;
++	shared = mbn && device_property_match_string(dev, "nvmem-cell-names",
++						     "firmware-mbn-header") >= 0;
++	if (shared) {
++		ret = aqr_fw_load_private(phydev);
++		/* The optional partition may have no provider. Only try the
++		 * shared image before any mailbox transfer has started.
++		 */
++		if (ret != -ENOENT && ret != -ENODEV && ret != -EPROBE_DEFER &&
++		    ret != -ENODATA && ret != -EBADMSG)
++			return ret;
++
++		name = "firmware-mbn-header";
++	}
++
++	buf = aqr_fw_read_cell(dev, name, &size);
++	if (IS_ERR(buf))
++		return PTR_ERR(buf);
++
++	if (!mbn || size < AQR_MBN_HEADER_SIZE ||
++	    get_unaligned_le32(buf) != 0x13 || get_unaligned_le32(buf + 4) != 3) {
++		/* A raw CLD in the shared slot belongs to another PHY. */
++		if (!shared)
++			ret = aqr_fw_boot(phydev, buf, size, AQR_FW_SRC_NVMEM);
++		kfree(buf);
++		return ret;
+ 	}
+ 
+-	ret = aqr_fw_boot(phydev, buf, size, AQR_FW_SRC_NVMEM);
+-	if (ret)
+-		phydev_err(phydev, "firmware loading failed: %d\n", ret);
++	image_size = get_unaligned_le32(buf + 16);
++	code_size = get_unaligned_le32(buf + 20);
++	kfree(buf);
++	if (code_size < sizeof(u16) || code_size > image_size)
++		return -EINVAL;
+ 
++	buf = aqr_fw_read_cell(dev, "firmware-mbn", &size);
++	if (IS_ERR(buf))
++		return PTR_ERR(buf);
++
++	/* Exclude slot padding and any MBN trailer from the CLD CRC. */
++	if (image_size > size)
++		ret = -EINVAL;
++	else
++		ret = aqr_fw_boot(phydev, buf, code_size, AQR_FW_SRC_NVMEM);
+ 	kfree(buf);
+-exit:
+-	nvmem_cell_put(cell);
+ 
+ 	return ret;
+ }
